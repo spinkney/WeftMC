@@ -441,6 +441,46 @@ model {
             self.assertIn("relative to", rec_txt)
             self.assertNotIn("Apply sum_to_zero_vector", rec_txt)
 
+    def test_external_cpp_user_header_derivative_specialization(self):
+        hdr_code = """
+#pragma once
+#include <stan/math.hpp>
+
+template <typename T, stan::require_arithmetic_t<T>* = nullptr>
+inline double sq_ext(const T& x, std::ostream* pstream__) {
+  return static_cast<double>(x) * static_cast<double>(x);
+}
+
+inline stan::math::var sq_ext(const stan::math::var& x, std::ostream* pstream__) {
+  const double xv = x.val();
+  stan::math::var res(xv * xv);
+  stan::math::reverse_pass_callback([x, res, xv]() mutable {
+    x.adj() += 2.0 * xv * res.adj();
+  });
+  return res;
+}
+"""
+        stan_ext = """
+functions {
+  real sq_ext(real x);
+}
+parameters {
+  real x;
+}
+model {
+  target += -0.5 * sq_ext(x - 1.5);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            hp = Path(tmp) / "sq_ext.hpp"
+            sp = Path(tmp) / "ext_m.stan"
+            hp.write_text(hdr_code)
+            sp.write_text(stan_ext)
+            tgt = StanTarget(sp, "{}", user_header=hp, seed=7)
+            lp, grad = tgt.model.log_density_gradient(np.array([2.5]), propto=False, jacobian=True)
+            self.assertAlmostEqual(float(lp), -0.5, places=12)
+            self.assertAlmostEqual(float(grad[0]), -1.0, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

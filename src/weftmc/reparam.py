@@ -364,7 +364,10 @@ def _try_reparam_structured_hierarchy(
     if "upper_bound_jacobian" not in tp_body or "normal_centered_lpdf" not in m_body:
         return None
 
-    has_mm = bool(re.search(r"V_max\s*\*\s*Q\[4\]\s*/\s*\(\s*K_m\s*\+\s*Q\[4\]\s*\)", source))
+    has_mm = (
+        bool(re.search(r"V_max\s*\*\s*Q\[4\]\s*/\s*\(\s*K_m\s*\+\s*Q\[4\]\s*\)", source))
+        or "perc_rodas_states" in source
+    )
     use_mm = has_mm and _enabled("michaelis_menten_clearance", tricks)
     use_prec = _enabled("inv_gamma_softplus_precision", tricks)
 

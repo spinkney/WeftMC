@@ -109,6 +109,8 @@ def resolve_stan_library(
     model_or_stan: str | Path,
     *,
     stan_threads: bool = True,
+    user_header: str | Path | None = None,
+    stanc_args: Sequence[str] | None = None,
     make_args: Sequence[str] | None = None,
 ) -> tuple[Path, Path | None]:
     """Accept either a compiled BridgeStan shared library or a .stan file (auto-compiling if needed).
@@ -138,9 +140,20 @@ def resolve_stan_library(
     import bridgestan
 
     args = list(make_args) if make_args is not None else []
+    s_args = list(stanc_args) if stanc_args is not None else []
     if stan_threads and not any(a.startswith("STAN_THREADS=") for a in args):
         args.append("STAN_THREADS=true")
-    lib = Path(bridgestan.compile_model(str(compile_stan), make_args=args)).resolve()
+    if user_header is not None:
+        hdr_path = Path(user_header).expanduser().resolve()
+        if not hdr_path.is_file():
+            raise FileNotFoundError(f"USER_HEADER not found: {hdr_path}")
+        if not any(a.startswith("USER_HEADER=") for a in args):
+            args.append(f"USER_HEADER={hdr_path}")
+        if not any(a.startswith("BRIDGE_O=") for a in args):
+            args.append(f"BRIDGE_O={compile_stan.with_suffix('.bridgestan.o')}")
+        if "--allow-undefined" not in s_args:
+            s_args.append("--allow-undefined")
+    lib = Path(bridgestan.compile_model(str(compile_stan), stanc_args=s_args, make_args=args)).resolve()
     return lib, orig_stan
 
 

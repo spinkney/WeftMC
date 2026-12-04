@@ -78,11 +78,17 @@ def main(argv=None):
         rp.add_argument("--out", type=Path, help="Output .stan file (prints to stdout if omitted)")
         rp.add_argument("--guided", action="store_true", help="Fit Stein-IV VI first to calibrate partial centering")
         rp.add_argument("--threads", type=str, default="auto")
+        rp.add_argument("--user-header", type=Path, help="External C++ USER_HEADER file (used with --guided)")
         rp.add_argument("--seed", type=int, default=911)
         r_args = rp.parse_args(raw_argv[1:])
         ins = None
         if r_args.guided:
-            tgt = StanTarget(r_args.stan_file, r_args.data or "{}", seed=r_args.seed)
+            tgt = StanTarget(
+                r_args.stan_file,
+                r_args.data or "{}",
+                seed=r_args.seed,
+                user_header=r_args.user_header,
+            )
             ins = diagnose(tgt, threads=_parse_threads_arg(r_args.threads), seed=r_args.seed)
         res = reparameterize_stan(r_args.stan_file, insights=ins, output_path=r_args.out)
         if r_args.out is None:
@@ -98,6 +104,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="Compiled BridgeStan model library")
     parser.add_argument("--data", type=Path, help="Stan data JSON")
+    parser.add_argument("--user-header", type=Path, help="External C++ USER_HEADER file (enables --allow-undefined)")
     parser.add_argument("--out", type=Path, help="New NPZ output file")
     parser.add_argument("--init", type=Path, help="JSON list of constrained initial values")
     parser.add_argument(
@@ -173,6 +180,7 @@ def main(argv=None):
         args.model.resolve(),
         str(args.data.resolve()) if args.data else "{}",
         seed=args.seed,
+        user_header=args.user_header.resolve() if args.user_header else None,
     )
 
     if args.mode == "vi":

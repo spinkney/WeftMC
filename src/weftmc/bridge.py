@@ -493,6 +493,9 @@ class StanTarget:
         seed=12345,
         batch=None,
         stan_threads: bool = True,
+        user_header: str | Path | None = None,
+        stanc_args: Sequence[str] | None = None,
+        make_args: Sequence[str] | None = None,
         rtol: float = 1e-9,
         atol: float = 1e-9,
         max_steps: int = 500_000,
@@ -502,7 +505,13 @@ class StanTarget:
 
         lib_cand = Path(library)
         if lib_cand.suffix == ".stan" or " " in lib_cand.name:
-            resolved_lib, stan_file = resolve_stan_library(lib_cand, stan_threads=stan_threads)
+            resolved_lib, stan_file = resolve_stan_library(
+                lib_cand,
+                stan_threads=stan_threads,
+                user_header=user_header,
+                stanc_args=stanc_args,
+                make_args=make_args,
+            )
         else:
             resolved_lib = lib_cand
             stan_file = find_companion_stan_file(lib_cand) if lib_cand.exists() else None
