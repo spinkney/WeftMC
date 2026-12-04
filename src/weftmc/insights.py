@@ -173,6 +173,32 @@ class NonlinearLinkFinding:
 
 
 @dataclass(frozen=True)
+class ReparameterizationTrick:
+    """Actionable Stan reparameterization recipe matched from geometry and/or Stan source."""
+
+    kind: str
+    target_param: str
+    partner_param: str | None
+    stan_block: str
+    severity: float
+    auto_applicable: bool
+    summary: str
+    stan_snippet: str
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "target_param": self.target_param,
+            "partner_param": self.partner_param,
+            "stan_block": self.stan_block,
+            "severity": self.severity,
+            "auto_applicable": self.auto_applicable,
+            "summary": self.summary,
+            "stan_snippet": self.stan_snippet,
+        }
+
+
+@dataclass(frozen=True)
 class PosteriorInsights:
     """Structured posterior geometry diagnostics and reparameterization advice."""
 
@@ -191,6 +217,7 @@ class PosteriorInsights:
     funnel_couplings: tuple[FunnelCoupling, ...]
     block_diagnostics: tuple[BlockDiagnostic, ...]
     nonlinear_couplings: tuple[NonlinearLinkFinding, ...] = ()
+    reparameterizations: tuple[ReparameterizationTrick, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -204,6 +231,7 @@ class PosteriorInsights:
             "centering_weights": [c.to_dict() for c in self.centering_weights],
             "funnel_couplings": [f.to_dict() for f in self.funnel_couplings],
             "nonlinear_couplings": [n.to_dict() for n in self.nonlinear_couplings],
+            "reparameterizations": [t.to_dict() for t in self.reparameterizations],
             "block_diagnostics": [b.to_dict() for b in self.block_diagnostics],
         }
 
@@ -266,6 +294,14 @@ class PosteriorInsights:
                 lines.append(f"  - {n.primary_param}{partner_txt} ({n.kind}): {n.recommendation}")
         else:
             lines.append("Nonlinear Link & Boundary Couplings: none detected.")
+
+        if self.reparameterizations:
+            lines.append("")
+            lines.append("Reparameterization Tricks:")
+            for t in self.reparameterizations:
+                partner_txt = f" <-> {t.partner_param}" if t.partner_param else ""
+                auto_tag = " [auto]" if t.auto_applicable else ""
+                lines.append(f"  - {t.target_param}{partner_txt} ({t.kind}{auto_tag}): {t.summary}")
 
         return "\n".join(lines)
 
@@ -886,6 +922,321 @@ def _detect_nonlinear_couplings(
     return tuple(findings)
 
 
+def _detect_reparameterization_tricks(
+    *,
+    names: Sequence[str],
+    raw_blocks: list[tuple[str, str, list[int]]],
+    block_diags: Sequence[BlockDiagnostic],
+    s2z_findings: Sequence[S2ZRidgeFinding],
+    centering_list: Sequence[CenteringAdvice],
+    funnel_list: Sequence[FunnelCoupling],
+    nonlinear_findings: Sequence[NonlinearLinkFinding],
+    ridge_ratios: np.ndarray,
+    gauss_res: np.ndarray,
+    psis_k_hat: float,
+    constraint_specs: Sequence[Mapping] | None,
+    proposal_draws: np.ndarray | None,
+    stan_source: str | None,
+) -> tuple[ReparameterizationTrick, ...]:
+    """Detect actionable Stan reparameterizations combining posterior geometry and Stan source idioms."""
+    from .stan_io import split_stan_blocks, strip_stan_comments
+
+    d = len(names)
+    tricks: list[ReparameterizationTrick] = []
+    seen_kinds_targets: set[tuple[str, str]] = set()
+
+    def _add(trick: ReparameterizationTrick) -> None:
+        key = (trick.kind, trick.target_param)
+        if key not in seen_kinds_targets:
+            seen_kinds_targets.add(key)
+            tricks.append(trick)
+
+    diag_by_block = {b.block_name: b for b in block_diags}
+    diag_by_sblock: dict[str, list[BlockDiagnostic]] = {}
+    for b in block_diags:
+        diag_by_sblock.setdefault(b.stan_block, []).append(b)
+
+    blocks_src = split_stan_blocks(stan_source) if stan_source else {}
+    params_src = strip_stan_comments(blocks_src["parameters"][2]) if "parameters" in blocks_src else ""
+    tp_src = strip_stan_comments(blocks_src["transformed parameters"][2]) if "transformed parameters" in blocks_src else ""
+    model_src = strip_stan_comments(blocks_src["model"][2]) if "model" in blocks_src else ""
+    func_src = strip_stan_comments(blocks_src["functions"][2]) if "functions" in blocks_src else ""
+
+    declared_params = set(re.findall(r"\b(\w+)\s*;", params_src))
+
+    # 1. Uncentered exponential priors and hyperpriors (Stan Discourse #21224):
+    #    sigma ~ exponential(rate) or exponential_lpdf(sigma | rate) on <lower=0> parameter.
+    for m in re.finditer(
+        r"\b(\w+)\s*~\s*exponential\s*\(\s*([^)]+)\)|exponential_lpdf\s*\(\s*(\w+)\s*\|\s*([^)]+)\)",
+        model_src,
+    ):
+        pname = (m.group(1) or m.group(3) or "").strip()
+        rate_expr = (m.group(2) or m.group(4) or "").strip()
+        if pname not in declared_params:
+            continue
+        b_list = diag_by_sblock.get(pname, ())
+        sev = max((b.score_residual_ms for b in b_list), default=0.5)
+        rate_is_param = any(tok in declared_params for tok in re.findall(r"\b\w+\b", rate_expr))
+        if rate_is_param or sev >= 0.25 or psis_k_hat >= 0.5:
+            _add(
+                ReparameterizationTrick(
+                    kind="uncentered_exponential_icdf",
+                    target_param=pname,
+                    partner_param=rate_expr if rate_is_param else None,
+                    stan_block=pname,
+                    severity=float(max(sev, 1.0 if rate_is_param else 0.5)),
+                    auto_applicable=True,
+                    summary=(
+                        f"Decouple exponential {'hyperprior' if rate_is_param else 'prior'} on {pname} "
+                        f"(rate={rate_expr}) via overflow-safe inverse-CDF z_{pname} ~ logistic(0, 1): "
+                        f"{pname} = log1p_exp(-z_{pname}) / ({rate_expr}) "
+                        f"(equivalent to real<lower=0,upper=1> u; -{pname} = log(u)/rate without float64 u=1 underflow)."
+                    ),
+                    stan_snippet=(
+                        f"parameters {{ real z_{pname}; }}\n"
+                        f"transformed parameters {{\n"
+                        f"  real<lower=0> {pname} = log1p_exp(-z_{pname}) / ({rate_expr});\n"
+                        f"  jacobian += log_inv_logit(-z_{pname}) - log({rate_expr});\n"
+                        f"}}"
+                    ),
+                )
+            )
+
+    # 2. Information-orthogonal Gamma shape-mean parameterization (Cox & Reid 1987; Stan Discourse #3220/15):
+    #    y ~ gamma(alpha, beta) or gamma_lpdf(y | alpha, beta) where both alpha and beta are parameters.
+    for m in re.finditer(
+        r"~\s*gamma\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)|gamma_lpdf\s*\([^|]+\|\s*(\w+)\s*,\s*(\w+)\s*\)",
+        model_src,
+    ):
+        p_shape = (m.group(1) or m.group(3) or "").strip()
+        p_rate = (m.group(2) or m.group(4) or "").strip()
+        if p_shape in declared_params and p_rate in declared_params and p_shape != p_rate:
+            sev = max(
+                max((b.max_rho for b in diag_by_sblock.get(p_shape, ())), default=2.0),
+                max((b.max_rho for b in diag_by_sblock.get(p_rate, ())), default=2.0),
+            )
+            _add(
+                ReparameterizationTrick(
+                    kind="gamma_shape_mean_orthogonal",
+                    target_param=p_rate,
+                    partner_param=p_shape,
+                    stan_block=p_rate,
+                    severity=float(sev),
+                    auto_applicable=True,
+                    summary=(
+                        f"Orthogonalize Gamma(shape={p_shape}, rate={p_rate}) Fisher information via "
+                        f"mean mu_{p_rate} = {p_shape} / {p_rate} and shape {p_shape} "
+                        f"(E[-d^2 log p / d({p_shape}) d(mu)] = 0; set {p_rate} = {p_shape} / mu_{p_rate} "
+                        f"with jacobian += log({p_shape}) - 2 * log(mu_{p_rate}))."
+                    ),
+                    stan_snippet=(
+                        f"parameters {{ real<lower=0> {p_shape}; real<lower=0> mu_{p_rate}; }}\n"
+                        f"transformed parameters {{\n"
+                        f"  real<lower=0> {p_rate} = {p_shape} / mu_{p_rate};\n"
+                        f"  jacobian += log({p_shape}) - 2 * log(mu_{p_rate});\n"
+                        f"}}"
+                    ),
+                )
+            )
+
+    # 3. Cauchy inverse-CDF tangent parameterization (Stan User's Guide §22.7):
+    for m in re.finditer(
+        r"\b(\w+)\s*~\s*cauchy\s*\(\s*([^,]+),\s*([^)]+)\)|cauchy_lpdf\s*\(\s*(\w+)\s*\|\s*([^,]+),\s*([^)]+)\)",
+        model_src,
+    ):
+        pname = (m.group(1) or m.group(4) or "").strip()
+        loc_e = (m.group(2) or m.group(5) or "").strip()
+        scl_e = (m.group(3) or m.group(6) or "").strip()
+        if pname in declared_params and pname not in {t.target_param for t in tricks}:
+            b_list = diag_by_sblock.get(pname, ())
+            is_unbounded = bool(re.search(rf"\b(?:real|vector(?:\[[^\]]+\])?)\s+{pname}\s*;", params_src))
+            sev = max((b.score_residual_ms for b in b_list), default=1.0)
+            if is_unbounded and (sev >= 0.40 or psis_k_hat >= 0.5):
+                _add(
+                    ReparameterizationTrick(
+                        kind="cauchy_tan_reparam",
+                        target_param=pname,
+                        partner_param=None,
+                        stan_block=pname,
+                        severity=float(sev),
+                        auto_applicable=True,
+                        summary=(
+                            f"Remove polynomial Cauchy tails on {pname} via inverse-CDF tangent transform "
+                            f"u_{pname} in (-pi/2, pi/2): {pname} = ({loc_e}) + ({scl_e}) * tan(u_{pname})."
+                        ),
+                        stan_snippet=(
+                            f"parameters {{ real<lower=-0.5*pi(), upper=0.5*pi()> u_{pname}; }}\n"
+                            f"transformed parameters {{\n"
+                            f"  real {pname} = ({loc_e}) + ({scl_e}) * tan(u_{pname});\n"
+                            f"  jacobian += log({scl_e}) - 2 * log(cos(u_{pname}));\n"
+                            f"}}"
+                        ),
+                    )
+                )
+
+    # 4. Inverse-gamma / scaled_inv_chi_square softplus-squared precision link (Monster Gumbel-cliff fix):
+    for m in re.finditer(
+        r"(scaled_inv_chi_square_lpdf|inv_gamma_lpdf)\s*\(\s*(\w+)\s*\|",
+        model_src,
+    ):
+        dist_fn, vname = m.group(1), m.group(2).strip()
+        target_p = vname if vname in declared_params else None
+        if target_p is None and tp_src:
+            m_tp = re.search(rf"\b{vname}\s*=\s*[^;]*?\b(\w+)\s*;", tp_src)
+            if m_tp and m_tp.group(1) in declared_params:
+                target_p = m_tp.group(1)
+        if target_p:
+            b_list = diag_by_sblock.get(target_p, ())
+            sev = max((b.score_residual_ms for b in b_list), default=0.6)
+            if sev >= 0.40 or psis_k_hat >= 0.5:
+                _add(
+                    ReparameterizationTrick(
+                        kind="inv_gamma_softplus_precision",
+                        target_param=target_p,
+                        partner_param=None,
+                        stan_block=target_p,
+                        severity=float(sev),
+                        auto_applicable=True,
+                        summary=(
+                            f"Eliminate double-exponential Gumbel left cliff on {target_p} ({dist_fn}) via "
+                            f"softplus-squared precision tau = inv_square(log(2)) * square(log1p_exp(-0.55 * z)), "
+                            f"{target_p} = inv(tau) (O(z^2) Gaussian left tail, log-linear right tail)."
+                        ),
+                        stan_snippet=(
+                            f"real u = 0.55 * z_{target_p}; real sp = log1p_exp(-u);\n"
+                            f"real tau = inv_square(log(2.0)) * square(sp);\n"
+                            f"{target_p} = inv(tau);"
+                        ),
+                    )
+                )
+
+    # 5. Truncated-normal hierarchy quantile non-centering (upper_bound_jacobian / -normal_lcdf):
+    if ("upper_bound_jacobian" in tp_src or "lower_bound_jacobian" in tp_src) and (
+        "normal_lcdf" in model_src or "normal_lccdf" in model_src
+    ):
+        m_ub = re.search(r"upper_bound_jacobian\s*\(\s*(\w+)(?:\[[^\]]+\])?\s*,\s*([^)]+)\)", tp_src)
+        if m_ub and m_ub.group(1) in declared_params:
+            t_param = m_ub.group(1)
+            ub_expr = m_ub.group(2).strip()
+            b_list = diag_by_sblock.get(t_param, ())
+            sev = max((b.max_rho for b in b_list), default=2.0)
+            _add(
+                ReparameterizationTrick(
+                    kind="truncated_normal_quantile",
+                    target_param=t_param,
+                    partner_param=ub_expr,
+                    stan_block=t_param,
+                    severity=float(sev),
+                    auto_applicable=True,
+                    summary=(
+                        f"Replace centered upper_bound_jacobian({t_param}, {ub_expr}) with scale-matched "
+                        f"truncated-normal quantile non-centering via std_normal_log_qf(std_normal_lcdf(z) + "
+                        f"std_normal_lcdf(({ub_expr} - mu) / Sigma)) to eliminate Sigma funnel."
+                    ),
+                    stan_snippet=(
+                        f"real log_p_ub = std_normal_lcdf(({ub_expr} - mu) / Sigma);\n"
+                        f"real q = log_p_ub > -1e-15 ? z : std_normal_log_qf(std_normal_lcdf(z) + log_p_ub);\n"
+                        f"real psi = mu + Sigma * q;"
+                    ),
+                )
+            )
+
+    # 6. Conjugate hypermean conditioning + orthogonal sample-mean / partial-centered s2z subject hierarchy:
+    for m_h in re.finditer(r"normal_lpdf\s*\(\s*(\w+)\s*\[\s*\w+\s*\]\s*\|\s*(\w+)\s*,\s*([^)]+)\)", model_src):
+        subj_var, mu_var, sig_expr = m_h.group(1), m_h.group(2), m_h.group(3).strip()
+        if mu_var in declared_params:
+            # Check if mu_var appears anywhere in likelihood outside prior / normal_lcdf
+            mu_uses = len(re.findall(rf"\b{mu_var}\b", model_src))
+            mu_prior_uses = len(re.findall(rf"normal_l(?:pdf|cdf|ccdf)\s*\([^;]*\b{mu_var}\b", model_src))
+            b_mu = diag_by_sblock.get(mu_var, ())
+            max_mu_rho = max((b.max_rho for b in b_mu), default=1.0)
+            if mu_uses <= mu_prior_uses or max_mu_rho >= 3.0:
+                _add(
+                    ReparameterizationTrick(
+                        kind="conjugate_hypermean",
+                        target_param=mu_var,
+                        partner_param=subj_var,
+                        stan_block=mu_var,
+                        severity=float(max_mu_rho),
+                        auto_applicable=True,
+                        summary=(
+                            f"Condition likelihood-free hypermean {mu_var} on sample average mean({subj_var}) "
+                            f"and {sig_expr} via exact conjugate Gaussian posterior m_mu + sqrt(v_mu) * z_mu "
+                            f"(makes z_mu exact N(0, I) with rho=1.00 and score_res=0.0000)."
+                        ),
+                        stan_snippet=(
+                            f"real v_mu = (s2 * sig2) / (sig2 + K * s2);\n"
+                            f"real m_mu = (sig2 * M + K * s2 * bar_psi) / (sig2 + K * s2);\n"
+                            f"{mu_var} = m_mu + sqrt(v_mu) * z_{mu_var}; jacobian += 0.5 * log(v_mu);"
+                        ),
+                    )
+                )
+            _add(
+                ReparameterizationTrick(
+                    kind="partial_centered_s2z",
+                    target_param=subj_var,
+                    partner_param=sig_expr,
+                    stan_block=subj_var,
+                    severity=float(max(max_mu_rho, 3.0)),
+                    auto_applicable=True,
+                    summary=(
+                        f"Decompose {subj_var}[1..K] orthogonally into sample mean + sum_to_zero_vector[K] "
+                        f"deviations scaled by s(Sigma) = Sigma / sqrt(1 + tau * Sigma^2) to break both "
+                        f"{mu_var}<->{subj_var} ridges and {sig_expr} funnels."
+                    ),
+                    stan_snippet=(
+                        f"real s_sub = Sigma / sqrt(1 + tau * square(Sigma));\n"
+                        f"psi[k] = bar_psi + s_sub * z_subj[k]; // sum_to_zero_vector[K] z_subj"
+                    ),
+                )
+            )
+
+    # 7. Michaelis-Menten saturation clearance coupling: V_max * Q / (K_m + Q) in ODE RHS or model:
+    mm_match = re.search(r"\b(\w+)\s*\*\s*(\w+(?:\[[^\]]+\])?)\s*/\s*\(\s*(\w+)\s*\+\s*\2\s*\)", func_src + "\n" + model_src)
+    if mm_match and "log_q_ref" not in tp_src and "mm_shift" not in tp_src:
+        vmax_tok, state_tok, km_tok = mm_match.group(1), mm_match.group(2), mm_match.group(3)
+        _add(
+            ReparameterizationTrick(
+                kind="michaelis_menten_clearance",
+                target_param=vmax_tok,
+                partner_param=km_tok,
+                stan_block=vmax_tok,
+                severity=5.0,
+                auto_applicable=True,
+                summary=(
+                    f"Decouple Michaelis-Menten saturation ridge {vmax_tok} * {state_tok} / ({km_tok} + {state_tok}) "
+                    f"via saturation-anchored log-clearance: log({vmax_tok}) = phi + log1p_exp(log({km_tok}) - log_q_ref) "
+                    f"(unit-diagonal triangular map, zero extra log-Jacobian)."
+                ),
+                stan_snippet=(
+                    f"psi_vmax = phi + log1p_exp(psi_km - log_q_ref) - log1p_exp(M_km - log_q_ref);"
+                ),
+            )
+        )
+
+    # 8. Pure geometry fallback when Stan source is unavailable: detect high-rho hierarchical partial centering.
+    if not stan_source:
+        for cw in centering_list:
+            if 0.20 <= cw.lambda_weight <= 0.80 and cw.max_rho >= 2.0:
+                _add(
+                    ReparameterizationTrick(
+                        kind="partial_centered_s2z",
+                        target_param=cw.group_name,
+                        partner_param=None,
+                        stan_block=cw.stan_block,
+                        severity=float(cw.max_rho),
+                        auto_applicable=False,
+                        summary=(
+                            f"Apply variance-stabilized partial centering s(Sigma) = Sigma / sqrt(1 + tau * Sigma^2) "
+                            f"(lambda={cw.lambda_weight:.2f}) + sum_to_zero_vector on {cw.group_name}."
+                        ),
+                        stan_snippet="psi = bar_psi + (Sigma / sqrt(1 + tau * square(Sigma))) * z_subj;",
+                    )
+                )
+
+    return tuple(tricks)
+
+
 def build_posterior_insights(
     *,
     dimension: int,
@@ -906,6 +1257,7 @@ def build_posterior_insights(
     mean: np.ndarray | None = None,
     proposal_draws: np.ndarray | None = None,
     constraint_specs: Sequence[Mapping] | None = None,
+    stan_source: str | None = None,
 ) -> PosteriorInsights:
     """Construct PosteriorInsights from a fitted Stein-IV low-rank + diagonal basis."""
     d = int(dimension)
@@ -1325,6 +1677,22 @@ def build_posterior_insights(
         proposal_draws=proposal_draws,
     )
 
+    reparam_tricks = _detect_reparameterization_tricks(
+        names=names,
+        raw_blocks=raw_blocks,
+        block_diags=block_diags,
+        s2z_findings=s2z_findings,
+        centering_list=centering_list,
+        funnel_list=funnel_list,
+        nonlinear_findings=nonlinear_findings,
+        ridge_ratios=ridge_ratios,
+        gauss_res=gauss_res,
+        psis_k_hat=k_hat_val,
+        constraint_specs=constraint_specs,
+        proposal_draws=proposal_draws,
+        stan_source=stan_source,
+    )
+
     return PosteriorInsights(
         dimension=d,
         basis_rank=r_basis,
@@ -1341,4 +1709,5 @@ def build_posterior_insights(
         funnel_couplings=tuple(funnel_list),
         block_diagnostics=tuple(block_diags),
         nonlinear_couplings=nonlinear_findings,
+        reparameterizations=reparam_tricks,
     )

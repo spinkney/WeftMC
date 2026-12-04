@@ -12,6 +12,7 @@ import tempfile
 import numpy as np
 
 from .bridge import StanTarget
+from .reparam import reparameterize_stan
 from .sampler import sample
 from .vi import diagnose, fit_vi
 
@@ -43,6 +44,10 @@ def _parse_threads_arg(raw: str) -> int | str:
 
 def initial_points(target, args, count: int):
     if args.init:
+        if str(args.init).endswith(".npz"):
+            from .vi import VariationalResult
+
+            return VariationalResult.load_npz(args.init, target=target)
         entries = json.loads(args.init.read_text())
         if isinstance(entries, Mapping):
             entries = [entries]
@@ -66,6 +71,26 @@ def initial_points(target, args, count: int):
 
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "reparam":
+        rp = argparse.ArgumentParser(description="Automatically reparameterize a Stan model.")
+        rp.add_argument("stan_file", type=Path, help="Input .stan file")
+        rp.add_argument("--data", type=Path, help="Optional Stan data JSON (runs VI advisor first when --guided)")
+        rp.add_argument("--out", type=Path, help="Output .stan file (prints to stdout if omitted)")
+        rp.add_argument("--guided", action="store_true", help="Fit Stein-IV VI first to calibrate partial centering")
+        rp.add_argument("--threads", type=str, default="auto")
+        rp.add_argument("--seed", type=int, default=911)
+        r_args = rp.parse_args(raw_argv[1:])
+        ins = None
+        if r_args.guided:
+            tgt = StanTarget(r_args.stan_file, r_args.data or "{}", seed=r_args.seed)
+            ins = diagnose(tgt, threads=_parse_threads_arg(r_args.threads), seed=r_args.seed)
+        res = reparameterize_stan(r_args.stan_file, insights=ins, output_path=r_args.out)
+        if r_args.out is None:
+            print(res.stan_code, end="")
+        else:
+            print(res.summary())
+        return
+
     subcommand_mode = None
     if raw_argv and raw_argv[0] in ("vi", "sample"):
         subcommand_mode = raw_argv.pop(0)
@@ -196,6 +221,7 @@ def main(argv=None):
         starts,
         draws=args.draws,
         warmup=args.warmup,
+        chains=args.chains,
         seed=args.seed,
         kernel=args.kernel,
         transport=args.transport,
@@ -203,11 +229,12 @@ def main(argv=None):
         threads=threads,
         batch=target.batch,
     )
+    starts_arr = starts.initial_points(args.chains) if hasattr(starts, "initial_points") else starts
     insights_obj = None
     if args.insights is not None:
         insights_obj = diagnose(
             target,
-            start=starts[0],
+            start=starts_arr[0],
             rank=args.rank,
             threads=threads,
             transport=args.transport,
@@ -230,7 +257,7 @@ def main(argv=None):
             package,
             unconstrained=native,
             parameters=parameters,
-            initial=starts,
+            initial=starts_arr,
             parameter_names=np.array(target.model.param_names()),
             diagnostics=json.dumps(_json_clean(info), allow_nan=False),
         )

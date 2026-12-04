@@ -37,6 +37,20 @@ $$
    recommending non-centered ($\lambda_g < 0.20$), partially centered ($0.20 \le \lambda_g \le 0.80$), or centered / `sum_to_zero_vector` ($\lambda_g > 0.80$) parameterizations.
 3. **Funnel scale-parent couplings (`funnel_couplings`).** Uses 48 antithetic gradient evaluations around the mode to cancel even $\log\lvert x_j \rvert$ terms and isolate parent coordinates whose displacements linearly modulate the conditional log-scales of downstream fiber blocks.
 4. **Nonlinear link and boundary lever-arm couplings (`nonlinear_couplings`).** Calls `probe_stan_constraints` at four reference vectors ($`z \in \{\mathbf 0, +\mathbf 1, -\mathbf 1, +2\mathbf 1\}`$ with `include_tp=False, include_gq=False`, `~0.25 ms`, without evaluating `transformed parameters` or ODE solvers) to classify each 1-to-1 Stan coordinate as `identity`, `affine`, `exp_lower` ($`a + e^z`$), `exp_upper` ($`b - e^z`$), or `logit_bounded` ($`a + (b - a)\mathrm{logit}^{-1}(z)`$), then checks for coupled exponential rate ridges and boundary-pinned initial states.
+5. **Automatic posterior-preserving Stan rewrites (`reparameterizations` and `weftmc.reparameterize_stan`).** Combines Stan source inspection with `PosteriorInsights` diagnostics to detect and rewrite:
+   - `uncentered_exponential_icdf`: logistic-softplus inverse-CDF `x = log1p_exp(-z) / rate` with `jacobian += log_inv_logit(-z) - log(rate)` for exponential priors and hierarchical exponential hyperpriors, avoiding float64 `1.0` rounding under `-log(inv_logit(z))`.
+   - `gamma_shape_mean_orthogonal`: Cox–Reid (1987) orthogonal `(shape, mean)` parameterization `beta = alpha / mu_beta` with `jacobian += log(alpha) - 2 * log(mu_beta)`.
+   - `cauchy_tan_reparam`: bounded tangent inverse-CDF `u in (-pi/2, pi/2)` (or `(0, pi/2)` for `<lower=0>` Half-Cauchy priors) with `jacobian += log(scale) - 2 * log(cos(u))`.
+   - `inv_gamma_softplus_precision`: scale-anchored softplus-squared precision link eliminating the `-exp(-u)` Gumbel left cliff on `inv_gamma` and `scaled_inv_chi_square` variance parameters.
+   - `conjugate_hypermean` and `partial_centered_s2z`: exact conditional Gaussian updates for likelihood-free hypermeans paired with sample-mean plus variance-stabilized `sum_to_zero_vector` group deviations.
+   - `truncated_normal_quantile`, `michaelis_menten_clearance`, and `sir_growth_anchor`: exact `std_normal_log_qf` quantile non-centering on upper/lower-truncated hierarchies, saturation-anchored Michaelis–Menten clearance decoupling, and global $C^\infty$ `(log_R0, log_gamma, z_I_ref)` SIR reparameterization.
+
+Run the rewriter directly from the CLI or Python:
+
+```sh
+weftmc reparam model.stan --out model_reparam.stan
+weftmc reparam model.stan --data data.json --guided --out model_reparam.stan
+```
 
 ---
 

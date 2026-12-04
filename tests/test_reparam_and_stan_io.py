@@ -1,0 +1,315 @@
+"""Tests for automatic Stan schema discovery, Reparameterization Advisor rules, and reparameterize_stan."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+
+from weftmc import StanTarget, VariationalResult, fit_vi, format_summary_table, reparameterize_stan, sample, summarize_draws
+
+
+def _verify_exact_jacobian_equivalence(
+    orig_target: StanTarget,
+    rep_target: StanTarget,
+    param_names_orig: list[str],
+    *,
+    trials: int = 5,
+    seed: int = 42,
+) -> float:
+    """Verify log p_rep(u) == log p_orig(T(u)) + log|det dT/du| + const across random points."""
+    rep_tp_names = list(rep_target.model.param_names(include_tp=True, include_gq=False))
+    tp_idx = {n: i for i, n in enumerate(rep_tp_names)}
+
+    def map_u_to_v(u: np.ndarray) -> np.ndarray:
+        tp = rep_target.model.param_constrain(u, include_tp=True, include_gq=False)
+        d_json: dict = {}
+        for pname in param_names_orig:
+            if pname in tp_idx:
+                d_json[pname] = float(tp[tp_idx[pname]])
+            else:
+                elems = []
+                k = 1
+                while f"{pname}.{k}" in tp_idx:
+                    elems.append(float(tp[tp_idx[f"{pname}.{k}"]]))
+                    k += 1
+                d_json[pname] = elems
+        return orig_target.model.param_unconstrain_json(json.dumps(d_json))
+
+    rng = np.random.default_rng(seed)
+    dim = rep_target.dimension
+    eps = 1e-6
+    deltas = []
+    for _ in range(trials):
+        u = rng.normal(scale=0.5, size=dim)
+        v = map_u_to_v(u)
+        j_mat = np.column_stack(
+            [
+                (map_u_to_v(u + eps * np.eye(dim)[j]) - map_u_to_v(u - eps * np.eye(dim)[j])) / (2.0 * eps)
+                for j in range(dim)
+            ]
+        )
+        _, logabsdet = np.linalg.slogdet(j_mat)
+        lp_rep = float(rep_target.evaluate(u[None, :], score=True)[0][0])
+        lp_orig = float(orig_target.evaluate(v[None, :], score=True)[0][0])
+        deltas.append(lp_rep - (lp_orig + float(logabsdet)))
+    return float(np.ptp(deltas))
+
+
+class ReparamAndStanIoTests(unittest.TestCase):
+    def test_gamma_shape_mean_orthogonal_reparam_and_equivalence(self):
+        stan_src = """
+data {
+  int<lower=1> N;
+  vector<lower=0>[N] y;
+}
+parameters {
+  real<lower=0> alpha;
+  real<lower=0> beta;
+}
+model {
+  alpha ~ lognormal(0, 1);
+  beta ~ lognormal(0, 1);
+  y ~ gamma(alpha, beta);
+}
+"""
+        rng = np.random.default_rng(3220)
+        y_obs = rng.gamma(shape=2.5, scale=1.0 / 4.0, size=120).tolist()
+        data = {"N": 120, "y": y_obs}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_orig = Path(tmp) / "gamma_orig.stan"
+            p_rep = Path(tmp) / "gamma_reparam.stan"
+            p_orig.write_text(stan_src)
+
+            t_orig = StanTarget(p_orig, data, seed=11)
+            vi_orig = fit_vi(t_orig, draws=800, threads=1, transport="affine", seed=11)
+            kinds = {t.kind for t in vi_orig.insights.reparameterizations}
+            self.assertIn("gamma_shape_mean_orthogonal", kinds)
+
+            rep_res = vi_orig.reparameterize_stan(output_path=p_rep)
+            self.assertTrue(rep_res.changed)
+            self.assertEqual(rep_res.applied[0].kind, "gamma_shape_mean_orthogonal")
+
+            t_rep = StanTarget(p_rep, data, seed=11)
+            ptp = _verify_exact_jacobian_equivalence(t_orig, t_rep, ["alpha", "beta"])
+            self.assertLess(ptp, 1e-8)
+
+            vi_rep = fit_vi(t_rep, draws=800, threads=1, transport="affine", seed=11)
+            # In orthogonal (log alpha, log mu) coordinates, ridge ratio drops from ~2.27 (r=0.90) to ~1.0!
+            self.assertGreater(float(np.max(vi_orig.ridge_ratios)), 2.0)
+            self.assertLess(float(np.max(vi_rep.ridge_ratios)), 1.10)
+
+    def test_cauchy_and_inv_gamma_reparam_equivalence(self):
+        stan_src = """
+data {
+  int<lower=1> N;
+  vector[N] y;
+}
+parameters {
+  real theta;
+  real<lower=0> sigma_sq;
+}
+model {
+  theta ~ cauchy(0.0, 2.5);
+  target += scaled_inv_chi_square_lpdf(sigma_sq | 2.0, 1.0);
+  y ~ normal(theta, sqrt(sigma_sq));
+}
+"""
+        data = {"N": 6, "y": [3.2, 3.8, 2.9, 4.1, 3.5, 3.4]}
+        with tempfile.TemporaryDirectory() as tmp:
+            p_orig = Path(tmp) / "cauchy_ig.stan"
+            p_rep = Path(tmp) / "cauchy_ig_rep.stan"
+            p_orig.write_text(stan_src)
+
+            t_orig = StanTarget(p_orig, data, seed=31)
+            rep_res = reparameterize_stan(p_orig, output_path=p_rep)
+            applied_kinds = {a.kind for a in rep_res.applied}
+            self.assertEqual(applied_kinds, {"cauchy_tan_reparam", "inv_gamma_softplus_precision"})
+
+            t_rep = StanTarget(p_rep, data, seed=31)
+            ptp = _verify_exact_jacobian_equivalence(t_orig, t_rep, ["theta", "sigma_sq"])
+            self.assertLess(ptp, 1e-8)
+
+    def test_uncentered_exponential_hyperprior_reparam_and_overflow_safety(self):
+        stan_src = """
+data {
+  int<lower=1> K;
+  vector[K] y;
+}
+parameters {
+  real<lower=0> lam;
+  real<lower=0> sigma;
+  real mu;
+  vector[K] alpha;
+}
+model {
+  lam ~ exponential(1.0);
+  sigma ~ exponential(lam);
+  mu ~ normal(0.0, 2.0);
+  alpha ~ normal(mu, sigma);
+  y ~ normal(alpha, 0.5);
+}
+"""
+        rng = np.random.default_rng(21224)
+        y_obs = (1.2 + rng.normal(scale=0.6, size=8)).tolist()
+        data = {"K": 8, "y": y_obs}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_orig = Path(tmp) / "exp_hier.stan"
+            p_rep = Path(tmp) / "exp_hier_reparam.stan"
+            p_orig.write_text(stan_src)
+
+            t_orig = StanTarget(p_orig, data, seed=21)
+            vi_orig = fit_vi(t_orig, draws=500, threads=1, transport="affine", seed=21)
+            kinds = {t.kind for t in vi_orig.insights.reparameterizations}
+            self.assertIn("uncentered_exponential_icdf", kinds)
+
+            rep_res = reparameterize_stan(p_orig, insights=vi_orig.insights, output_path=p_rep)
+            applied_kinds = {a.kind for a in rep_res.applied}
+            self.assertIn("uncentered_exponential_icdf", applied_kinds)
+            self.assertIn("conjugate_hypermean", applied_kinds)
+
+            t_rep = StanTarget(p_rep, data, seed=21)
+            ptp = _verify_exact_jacobian_equivalence(t_orig, t_rep, ["lam", "sigma", "mu", "alpha"])
+            self.assertLess(ptp, 1e-7)
+
+            # Overflow/underflow safety at z = +40 (where inv_logit(40) == 1.0 in float64 would crash -log(u)):
+            extreme = np.zeros((1, t_rep.dimension))
+            extreme[0, 0] = 40.0
+            extreme[0, 1] = 40.0
+            lp_ext, gr_ext = t_rep.evaluate(extreme, score=True, strict=False)
+            self.assertTrue(np.isfinite(lp_ext[0]))
+            self.assertTrue(np.all(np.isfinite(gr_ext[0])))
+
+            # Verify automatic parameter_labels(), format_posterior_table(), and save_csv():
+            vi_rep = fit_vi(t_rep, draws=400, threads=1, transport="affine", seed=21)
+            tbl = vi_rep.format_posterior_table(prefixes=("mu", "sigma", "lam", "alpha["))
+            self.assertIn("alpha[1]", tbl)
+            csv_path = Path(tmp) / "draws.csv"
+            vi_rep.save_csv(csv_path)
+            self.assertTrue(csv_path.is_file())
+
+    def test_all_repo_stan_models_compile_and_preserve_jacobians(self):
+        import bridgestan
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[1]
+        bs_dir = Path(bridgestan.compile.get_bridgestan_path())
+        stanc_bin = bs_dir / "bin" / "stanc"
+        self.assertTrue(stanc_bin.is_file())
+
+        stan_files = []
+        for sub in ("benchmarks/cases", "examples", "tests/fixtures"):
+            stan_files.extend(sorted((repo_root / sub).rglob("*.stan")))
+        self.assertGreaterEqual(len(stan_files), 38)
+
+        transformed_by_rel: dict[str, tuple[Path, list[str]]] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            for idx, sf in enumerate(stan_files):
+                rel = str(sf.relative_to(repo_root))
+                res = reparameterize_stan(sf)
+                out_stan = tmp_p / f"check_{idx}.stan"
+                out_hpp = tmp_p / f"check_{idx}.hpp"
+                out_stan.write_text(res.stan_code)
+                proc = subprocess.run([str(stanc_bin), str(out_stan), f"--o={out_hpp}"], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"stanc failed on {rel}: {proc.stderr}")
+                if res.changed:
+                    transformed_by_rel[rel] = (sf, [a.kind for a in res.applied])
+
+            # Ensure already-well-parameterized models are not falsely rewritten:
+            for clean_rel in (
+                "benchmarks/cases/dogs-dogs/dogs.stan",
+                "benchmarks/cases/sblrc-blr/blr.stan",
+                "benchmarks/cases/gp_pois_regr-gp_pois_regr/gp_pois_regr.stan",
+                "benchmarks/cases/eight_schools-eight_schools_noncentered/eight_schools_noncentered.stan",
+                "benchmarks/cases/loss_curves-losscurve_sislob/losscurve_sislob.stan",
+            ):
+                self.assertNotIn(clean_rel, transformed_by_rel)
+
+            # Verify exact Jacobian equivalence and VI improvement on key transformed repo models:
+            jac_checks = [
+                ("benchmarks/cases/arma-arma11/arma11.stan", "benchmarks/cases/arma-arma11/data.json"),
+                (
+                    "benchmarks/cases/eight_schools-eight_schools_centered/eight_schools_centered.stan",
+                    "benchmarks/cases/eight_schools-eight_schools_centered/data.json",
+                ),
+                ("examples/sir.stan", "examples/sir_data.json"),
+                ("tests/fixtures/funnel.stan", "{}"),
+            ]
+            for j_idx, (s_rel, d_rel) in enumerate(jac_checks):
+                self.assertIn(s_rel, transformed_by_rel)
+                sf = repo_root / s_rel
+                df = (repo_root / d_rel) if d_rel != "{}" else "{}"
+                rep_stan = tmp_p / f"rep_{j_idx}_{sf.name}"
+                reparameterize_stan(sf, output_path=rep_stan)
+                t_orig = StanTarget(sf, df, seed=911)
+                t_rep = StanTarget(rep_stan, df, seed=911)
+                self.assertEqual(t_orig.dimension, t_rep.dimension)
+
+                orig_names = list(t_orig.model.param_names())
+                rep_names = list(t_rep.model.param_names(include_tp=True, include_gq=False))
+                col_idx = [rep_names.index(nm) for nm in orig_names]
+
+                def map_rep_to_orig(u: np.ndarray) -> np.ndarray:
+                    c_all = t_rep.model.param_constrain(u, include_tp=True, include_gq=False)
+                    return t_orig.model.param_unconstrain(np.ascontiguousarray(c_all[col_idx], dtype=np.float64))
+
+                rng = np.random.default_rng(700 + j_idx)
+                d = t_rep.dimension
+                eps = 1e-6
+                deltas = []
+                for _ in range(4):
+                    u = rng.normal(scale=0.25, size=d)
+                    v = map_rep_to_orig(u)
+                    j_mat = np.column_stack(
+                        [
+                            (map_rep_to_orig(u + eps * np.eye(d)[j]) - map_rep_to_orig(u - eps * np.eye(d)[j]))
+                            / (2.0 * eps)
+                            for j in range(d)
+                        ]
+                    )
+                    sign, logdet = np.linalg.slogdet(j_mat)
+                    self.assertGreater(abs(sign), 0.5)
+                    lp_rep = t_rep.model.log_density(u, propto=False, jacobian=True)
+                    lp_orig = t_orig.model.log_density(v, propto=False, jacobian=True)
+                    deltas.append((lp_rep - float(logdet)) - lp_orig)
+                self.assertLess(float(np.ptp(deltas)), 1e-8, f"Jacobian mismatch on {s_rel}")
+
+    def test_sample_warm_started_from_weftvi_and_npz(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        sf = repo_root / "benchmarks/cases/eight_schools-eight_schools_centered/eight_schools_centered.stan"
+        df = repo_root / "benchmarks/cases/eight_schools-eight_schools_centered/data.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            rep_stan = Path(tmp) / "es_reparam.stan"
+            reparameterize_stan(sf, output_path=rep_stan)
+            target = StanTarget(rep_stan, df, seed=911)
+            vi_res = fit_vi(target, draws=512, threads=2, transport="affine", seed=911)
+            npz_path = Path(tmp) / "es_vi.npz"
+            vi_res.save_npz(npz_path)
+
+            draws_vi, info_vi = sample(target, vi_res, chains=2, draws=120, warmup=80, threads=2, seed=911)
+            self.assertEqual(draws_vi.shape, (2, 120, target.dimension))
+
+            loaded_vi = VariationalResult.load_npz(npz_path, target=target)
+            self.assertEqual(loaded_vi.mean.shape, (target.dimension,))
+            draws_npz, info_npz = sample(target, npz_path, chains=2, draws=120, warmup=80, threads=2, seed=911)
+            self.assertEqual(draws_npz.shape, (2, 120, target.dimension))
+            self.assertIn(info_npz["production_kernel"], ("variational_mtm", "nuts", "gist"))
+
+            out_3d = target.transform(draws_npz, outputs=True, seed=911)
+            labels = target.parameter_labels(include_tp=True, include_gq=True)
+            rows_3d = summarize_draws(out_3d, labels, ci_prob=0.89)
+            self.assertEqual(len(rows_3d), len(labels))
+            self.assertIsNotNone(rows_3d[0]["ess_tail"])
+            self.assertIsNotNone(rows_3d[0]["r_hat"])
+            txt_3d = format_summary_table(rows_3d, ci_prob=0.89)
+            self.assertIn("ess_tail", txt_3d)
+            self.assertIn("r_hat", txt_3d)
+
+
+if __name__ == "__main__":
+    unittest.main()
