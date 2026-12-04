@@ -262,6 +262,7 @@ def _run_nuts_chain(
     draws: int,
     start_policy: str,
     *,
+    target_fidelity: float = 0.9,
     model_ptr=None,
     out_counts: WeftEvalCounts | None = None,
 ):
@@ -274,7 +275,7 @@ def _run_nuts_chain(
         step_size=0.2,
         gamma=0.0,
         step_jitter=0.2,
-        target_fidelity=0.9,
+        target_fidelity=float(target_fidelity),
         start_policy=1 if start_policy == "draw" else 0,
         step_guard=1,
         root_cache=1,
@@ -640,6 +641,7 @@ def sample(
     use_vi_plan: bool = True,
     batch=None,
     _initial_plans: list[NativePlan] | None = None,
+    _target_fidelity: float = 0.9,
 ):
     """Return unconstrained posterior draws [chain, draw, coordinate] and diagnostics.
 
@@ -1110,6 +1112,7 @@ def sample(
                         rem_warmup,
                         draws,
                         start_policy,
+                        target_fidelity=_target_fidelity,
                         model_ptr=m_ptr,
                         out_counts=cnt,
                     )
@@ -1136,6 +1139,7 @@ def sample(
                         rem_warmup,
                         draws,
                         start_policy,
+                        target_fidelity=_target_fidelity,
                     )
                     result[c] = chain_draws
                     nuts_chains.append(p_diag)
