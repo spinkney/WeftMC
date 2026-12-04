@@ -485,11 +485,51 @@ class NativePlan:
 class StanTarget:
     """Positive log density and score in Stan's unconstrained coordinates."""
 
-    def __init__(self, library, data, *, seed=12345, batch=None):
+    def __init__(
+        self,
+        library,
+        data="{}",
+        *,
+        seed=12345,
+        batch=None,
+        stan_threads: bool = True,
+        user_header: str | Path | None = None,
+        stanc_args: Sequence[str] | None = None,
+        make_args: Sequence[str] | None = None,
+        rtol: float = 1e-9,
+        atol: float = 1e-9,
+        max_steps: int = 500_000,
+    ):
         import bridgestan
-        self.model = bridgestan.StanModel(library, data=data, seed=seed, warn=False)
+        from .stan_io import find_companion_stan_file, prepare_stan_data, resolve_stan_library
+
+        lib_cand = Path(library)
+        if lib_cand.suffix == ".stan" or " " in lib_cand.name:
+            resolved_lib, stan_file = resolve_stan_library(
+                lib_cand,
+                stan_threads=stan_threads,
+                user_header=user_header,
+                stanc_args=stanc_args,
+                make_args=make_args,
+            )
+        else:
+            resolved_lib = lib_cand
+            stan_file = find_companion_stan_file(lib_cand) if lib_cand.exists() else None
+
+        self.stan_path: Path | None = stan_file
+        self.stan_source: str | None = stan_file.read_text() if stan_file and stan_file.is_file() else None
+        data_arg, parsed_data = prepare_stan_data(
+            data,
+            stan_source=self.stan_source,
+            rtol=rtol,
+            atol=atol,
+            max_steps=max_steps,
+        )
+        self.data_dict: dict = parsed_data
+
+        self.model = bridgestan.StanModel(resolved_lib, data=data_arg, seed=seed, warn=False)
         self._library = self.model.lib_path
-        self._data = data
+        self._data = data_arg
         self._seed = seed
         self._workers = [self.model]
         self.supports_threads = "STAN_THREADS=true" in self.model.model_info()
@@ -501,6 +541,49 @@ class StanTarget:
         self.score_calls = 0
         self.invalid_pilot = 0
         self.sensitivity_density = False
+
+    def schema(
+        self,
+        *,
+        include_tp: bool = True,
+        include_gq: bool = True,
+        coords=None,
+        dims=None,
+        one_based: bool = True,
+    ):
+        """Automatically discover variable blocks, shapes, dims, and human-readable parameter labels."""
+        from .stan_io import discover_stan_schema
+
+        return discover_stan_schema(
+            self.model,
+            include_tp=include_tp,
+            include_gq=include_gq,
+            stan_source=self.stan_source,
+            data=self.data_dict,
+            coords=coords,
+            dims=dims,
+            one_based=one_based,
+        )
+
+    def parameter_labels(
+        self,
+        *,
+        include_tp: bool = True,
+        include_gq: bool = True,
+        coords=None,
+        dims=None,
+        one_based: bool = True,
+    ) -> list[str]:
+        """Return formatted parameter names (e.g. ``theta[A,1]``) discovered automatically."""
+        return list(
+            self.schema(
+                include_tp=include_tp,
+                include_gq=include_gq,
+                coords=coords,
+                dims=dims,
+                one_based=one_based,
+            ).labels
+        )
 
     def worker_models(self, threads: int | str = "auto", *, need_grad: bool = True):
         """Return a ctypes pointer array of independent BridgeStan model handles."""

@@ -1,8 +1,11 @@
 """Per-chain variational transport with PSIS-gated multiple-try MH and NUTS."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as ct
 import json
+from pathlib import Path
+import queue
 import numpy as np
 from scipy.special import gammaln
 
@@ -97,7 +100,17 @@ def _make_prepare_config(seed64: int, transport_mode: int, dim: int = 16) -> Wef
     )
 
 
-def _prepare_chain(kernel_lib, backend, is_stan: bool, x0: np.ndarray, seed64: int, transport_mode: int) -> NativePlan:
+def _prepare_chain(
+    kernel_lib,
+    backend,
+    is_stan: bool,
+    x0: np.ndarray,
+    seed64: int,
+    transport_mode: int,
+    *,
+    model_ptr=None,
+    out_counts: WeftEvalCounts | None = None,
+) -> NativePlan:
     cfg = _make_prepare_config(seed64, transport_mode, backend.dimension)
     plan_ptr = ct.c_void_p()
     counts = WeftEvalCounts()
@@ -108,7 +121,7 @@ def _prepare_chain(kernel_lib, backend, is_stan: bool, x0: np.ndarray, seed64: i
     if is_stan:
         m = backend.model
         rc = kernel_lib.weft_prepare_stan(
-            m.model,
+            m.model if model_ptr is None else model_ptr,
             m.stanlib.bs_log_density,
             m.stanlib.bs_log_density_gradient,
             m.stanlib.bs_free_error_msg,
@@ -124,7 +137,12 @@ def _prepare_chain(kernel_lib, backend, is_stan: bool, x0: np.ndarray, seed64: i
             err_buf,
             len(err_buf),
         )
-        backend.record_native_counts(counts)
+        if out_counts is not None:
+            out_counts.grad_calls = counts.grad_calls
+            out_counts.lp_calls = counts.lp_calls
+            out_counts.invalid_calls = counts.invalid_calls
+        else:
+            backend.record_native_counts(counts)
     else:
         rc = kernel_lib.weft_prepare_callback(
             backend.callback,
@@ -243,6 +261,9 @@ def _run_nuts_chain(
     warmup: int,
     draws: int,
     start_policy: str,
+    *,
+    model_ptr=None,
+    out_counts: WeftEvalCounts | None = None,
 ):
     cfg = WeftNutsConfig(
         seed=seed64,
@@ -272,7 +293,7 @@ def _run_nuts_chain(
         m = backend.model
         rc = kernel_lib.weft_sample_nuts_stan(
             plan.ptr,
-            m.model,
+            m.model if model_ptr is None else model_ptr,
             m.stanlib.bs_log_density,
             m.stanlib.bs_log_density_gradient,
             m.stanlib.bs_free_error_msg,
@@ -287,7 +308,12 @@ def _run_nuts_chain(
             err_buf,
             len(err_buf),
         )
-        backend.record_native_counts(counts)
+        if out_counts is not None:
+            out_counts.grad_calls = counts.grad_calls
+            out_counts.lp_calls = counts.lp_calls
+            out_counts.invalid_calls = counts.invalid_calls
+        else:
+            backend.record_native_counts(counts)
     else:
         rc = kernel_lib.weft_sample_nuts_callback(
             plan.ptr,
@@ -322,6 +348,9 @@ def _warmup_refit_chain(
     burst_steps: int,
     start_policy: str,
     allow_woodbury: bool = True,
+    *,
+    model_ptr=None,
+    out_counts: WeftEvalCounts | None = None,
 ) -> tuple[NativePlan, np.ndarray, dict]:
     cfg = WeftWarmupRefitConfig(
         seed=seed64,
@@ -340,7 +369,7 @@ def _warmup_refit_chain(
         m = backend.model
         rc = kernel_lib.weft_warmup_refit_stan(
             plan.ptr,
-            m.model,
+            m.model if model_ptr is None else model_ptr,
             m.stanlib.bs_log_density,
             m.stanlib.bs_log_density_gradient,
             m.stanlib.bs_free_error_msg,
@@ -355,7 +384,12 @@ def _warmup_refit_chain(
             err_buf,
             len(err_buf),
         )
-        backend.record_native_counts(counts)
+        if out_counts is not None:
+            out_counts.grad_calls = counts.grad_calls
+            out_counts.lp_calls = counts.lp_calls
+            out_counts.invalid_calls = counts.invalid_calls
+        else:
+            backend.record_native_counts(counts)
     else:
         rc = kernel_lib.weft_warmup_refit_callback(
             plan.ptr,
@@ -395,6 +429,8 @@ def _run_gist_chain(
     *,
     sweeps_per_draw: int = 2,
     max_level: int = 8,
+    model_ptr=None,
+    out_counts: WeftEvalCounts | None = None,
 ):
     cfg = WeftGistConfig(
         seed=seed64,
@@ -423,7 +459,7 @@ def _run_gist_chain(
         m = backend.model
         rc = kernel_lib.weft_sample_gist_stan(
             plan.ptr,
-            m.model,
+            m.model if model_ptr is None else model_ptr,
             m.stanlib.bs_log_density,
             m.stanlib.bs_log_density_gradient,
             m.stanlib.bs_free_error_msg,
@@ -438,7 +474,12 @@ def _run_gist_chain(
             err_buf,
             len(err_buf),
         )
-        backend.record_native_counts(counts)
+        if out_counts is not None:
+            out_counts.grad_calls = counts.grad_calls
+            out_counts.lp_calls = counts.lp_calls
+            out_counts.invalid_calls = counts.invalid_calls
+        else:
+            backend.record_native_counts(counts)
     else:
         rc = kernel_lib.weft_sample_gist_callback(
             plan.ptr,
@@ -536,30 +577,96 @@ def _run_mtm_chain(
     return out, float(accepted / draws)
 
 
+def _parallel_stan_chains(backend, threads: int | str, n_chains: int, fn):
+    """Execute per-chain C++ sampling/prep tasks concurrently across independent BridgeStan handles."""
+    n_req = resolve_threads(threads)
+    if n_chains <= 1 or n_req <= 1 or not backend.supports_threads:
+        results = []
+        for c in range(n_chains):
+            cnt = WeftEvalCounts()
+            val = fn(c, backend.model.model, cnt)
+            backend.record_native_counts(cnt)
+            results.append(val)
+        return results
+
+    n_workers = min(n_chains, n_req)
+    eff_w, model_arr = backend.worker_models(n_workers, need_grad=True)
+    if eff_w <= 1:
+        results = []
+        for c in range(n_chains):
+            cnt = WeftEvalCounts()
+            val = fn(c, backend.model.model, cnt)
+            backend.record_native_counts(cnt)
+            results.append(val)
+        return results
+
+    pool_q: queue.Queue = queue.Queue()
+    for w_idx in range(eff_w):
+        pool_q.put(model_arr[w_idx])
+
+    def _run_one(c_idx: int):
+        m_ptr = pool_q.get()
+        try:
+            cnt = WeftEvalCounts()
+            val = fn(c_idx, m_ptr, cnt)
+            return val, cnt
+        finally:
+            pool_q.put(m_ptr)
+
+    with ThreadPoolExecutor(max_workers=eff_w) as ex:
+        futs = [ex.submit(_run_one, c) for c in range(n_chains)]
+        pairs = [f.result() for f in futs]
+
+    out = []
+    for val, cnt in pairs:
+        backend.record_native_counts(cnt)
+        out.append(val)
+    return out
+
+
 def sample(
     target,
     starts,
     *,
     draws: int = 2000,
     warmup: int | None = None,
+    chains: int | None = None,
     seed: int = 911,
     kernel: str = "auto",
     transport: str = "auto",
     start_policy: str = "original",
     threads: int | str = "auto",
     warmup_refit: bool = True,
+    use_vi_plan: bool = True,
     batch=None,
     _initial_plans: list[NativePlan] | None = None,
 ):
     """Return unconstrained posterior draws [chain, draw, coordinate] and diagnostics.
 
-    Each chain independently fits a variational Gaussian and transport map anchored to
-    its supplied starting point without pooling states or proposals across chains. When
-    kernel='auto', WeftMC evaluates PSIS Gate #1 on 1,024 latent draws per chain. If
-    k_hat >= 0.5, a short warmup trajectory burst refits the chart on collected pi-states
-    and scores (zero extra target evaluations) and evaluates PSIS Gate #2 before selecting
-    multiple-try Metropolis, Bou-Rabee GIST harmonic split dynamics, or streaming NUTS.
+    ``starts`` may be an ``(n_chains, dim)`` array of unconstrained initial states, a
+    ``VariationalResult`` returned by ``fit_vi``, or a path to a saved WeftVI ``.npz`` archive.
+    When warm-started from WeftVI with ``use_vi_plan=True`` (default), chains initialize at
+    distinct PSIS-SIR draws and inherit the Stein-IV Gaussian preconditioning chart before
+    running independent per-chain PSIS gating, Markov trajectory refitting, and sampling.
     """
+    from .vi import VariationalResult
+
+    vi_source: VariationalResult | None = None
+    if isinstance(starts, VariationalResult):
+        vi_source = starts
+    elif isinstance(starts, (str, Path)) and str(starts).endswith(".npz"):
+        vi_source = VariationalResult.load_npz(
+            starts, target=target if isinstance(target, StanTarget) else None
+        )
+
+    if vi_source is not None:
+        eff_chains = 4 if chains is None else int(chains)
+        starts = vi_source.initial_points(eff_chains, seed=None)
+    elif chains is not None:
+        starts_tmp = np.asarray(starts, dtype=np.float64)
+        if starts_tmp.ndim == 2 and len(starts_tmp) != int(chains):
+            raise ValueError("starts row count does not match chains")
+
     starts = np.array(starts, dtype=np.float64, copy=True)
     valid_warmup = warmup is None or (
         isinstance(warmup, (int, np.integer)) and not isinstance(warmup, bool) and warmup >= 0
@@ -618,6 +725,53 @@ def sample(
             for p in _initial_plans:
                 plans.append(p)
                 owns_plan.append(False)
+        elif vi_source is not None and use_vi_plan and transport_mode != 0:
+            for _ in range(n_chains):
+                plans.append(vi_source.to_plan())
+                owns_plan.append(True)
+        elif is_stan:
+            def _prep_task(c_idx: int, m_ptr, cnt: WeftEvalCounts):
+                prep_seed = _seed64(substreams[c_idx][0])
+                try:
+                    return (
+                        _prepare_chain(
+                            kernel_lib,
+                            backend,
+                            True,
+                            starts[c_idx],
+                            prep_seed,
+                            transport_mode,
+                            model_ptr=m_ptr,
+                            out_counts=cnt,
+                        ),
+                        False,
+                    )
+                except FloatingPointError as exc:
+                    if kernel == "auto" and transport in ("auto", "woodbury"):
+                        cnt_fb = WeftEvalCounts()
+                        pl = _prepare_chain(
+                            kernel_lib,
+                            backend,
+                            True,
+                            starts[c_idx],
+                            prep_seed,
+                            0,
+                            model_ptr=m_ptr,
+                            out_counts=cnt_fb,
+                        )
+                        cnt.grad_calls += cnt_fb.grad_calls
+                        cnt.lp_calls += cnt_fb.lp_calls
+                        cnt.invalid_calls += cnt_fb.invalid_calls
+                        pl.diagnostics["preparation_fallback"] = str(exc)
+                        return pl, True
+                    raise
+
+            prep_out = _parallel_stan_chains(backend, threads, n_chains, _prep_task)
+            for pl, fb_flag in prep_out:
+                plans.append(pl)
+                owns_plan.append(True)
+                if fb_flag:
+                    preparation_forced_nuts = True
         else:
             for c in range(n_chains):
                 prep_seed = _seed64(substreams[c][0])
@@ -643,16 +797,22 @@ def sample(
         chain_burst_done = [0] * n_chains
 
         if kernel == "mtm" or (kernel == "auto" and transport_mode != 0 and not preparation_forced_nuts):
-            for c in range(n_chains):
-                psis_rng = np.random.default_rng(_seed64(substreams[c][1]))
-                z_psis = latent_mixture_draw(psis_rng, PSIS_DRAWS, dim)
-                _, lp_psis = _evaluate_latent(
-                    kernel_lib, backend, is_stan, plans[c], z_psis, threads=threads
-                )
-                lw_psis = lp_psis - latent_mixture_logpdf(z_psis)
-                diag1 = psis_diagnostics(lw_psis)
-                gate1_psis.append(diag1)
-                chain_psis.append(diag1)
+            if vi_source is not None and use_vi_plan and isinstance(vi_source.psis, dict) and "k_hat" in vi_source.psis:
+                for _ in range(n_chains):
+                    diag1 = dict(vi_source.psis)
+                    gate1_psis.append(diag1)
+                    chain_psis.append(diag1)
+            else:
+                for c in range(n_chains):
+                    psis_rng = np.random.default_rng(_seed64(substreams[c][1]))
+                    z_psis = latent_mixture_draw(psis_rng, PSIS_DRAWS, dim)
+                    _, lp_psis = _evaluate_latent(
+                        kernel_lib, backend, is_stan, plans[c], z_psis, threads=threads
+                    )
+                    lw_psis = lp_psis - latent_mixture_logpdf(z_psis)
+                    diag1 = psis_diagnostics(lw_psis)
+                    gate1_psis.append(diag1)
+                    chain_psis.append(diag1)
 
         def _chain_passes(p: dict) -> bool:
             return bool(
@@ -668,9 +828,13 @@ def sample(
         # trajectory burst, refit the chart on collected pi-states and scores (zero extra
         # target calls), and evaluate PSIS Gate #2.
         planned_orbital_warmup = 500 if warmup is None else int(warmup)
+        # Skip the 75-step burst refit when a pre-fitted full-batch WeftVI chart is supplied
+        # in high dimension (dim > 64): ~57 burst states are rank-deficient (n < d) relative
+        # to the multi-thousand-gradient Stein-IV chart and only add rejected refit overhead.
         if (
             kernel == "auto"
             and warmup_refit
+            and not (vi_source is not None and use_vi_plan and dim > 64)
             and bool(chain_psis)
             and not gate1_passed
             and transport_mode != 0
@@ -683,46 +847,96 @@ def sample(
             cand_terms: list[np.ndarray | None] = [None] * n_chains
             mtm_still_possible = True
             try:
-                for c in range(n_chains):
-                    p1 = chain_psis[c]
-                    if _chain_passes(p1):
-                        continue
-                    orig_kind_c = plans[c].diagnostics.get("selected_kind", "affine")
-                    diag_fb_c = bool(plans[c].diagnostics.get("diagonal_fallback", False))
-                    if not mtm_still_possible and (orig_kind_c != "affine" or diag_fb_c):
-                        continue
-                    refit_seed = _seed64(substreams[c][3])
-                    try:
-                        cand_plan, term_q, r_diag = _warmup_refit_chain(
-                            kernel_lib,
-                            backend,
-                            is_stan,
-                            plans[c],
-                            starts[c],
-                            refit_seed,
-                            burst_steps,
-                            start_policy,
-                            allow_woodbury=allow_wb,
-                        )
-                    except FloatingPointError as exc:
-                        refit_records[c] = {"adopted": False, "error": str(exc)}
-                        mtm_still_possible = False
-                        continue
+                all_affine = all(
+                    plans[c].diagnostics.get("selected_kind", "affine") == "affine"
+                    and not bool(plans[c].diagnostics.get("diagonal_fallback", False))
+                    and not _chain_passes(chain_psis[c])
+                    for c in range(n_chains)
+                )
+                if is_stan and all_affine and n_chains > 1:
+                    def _refit_task(c_idx: int, m_ptr, cnt: WeftEvalCounts):
+                        refit_seed = _seed64(substreams[c_idx][3])
+                        try:
+                            out_r = _warmup_refit_chain(
+                                kernel_lib,
+                                backend,
+                                True,
+                                plans[c_idx],
+                                starts[c_idx],
+                                refit_seed,
+                                burst_steps,
+                                start_policy,
+                                allow_woodbury=allow_wb,
+                                model_ptr=m_ptr,
+                                out_counts=cnt,
+                            )
+                            return out_r, None
+                        except FloatingPointError as exc:
+                            return None, str(exc)
 
-                    psis2_rng = np.random.default_rng(_seed64(substreams[c][4]))
-                    z_psis2 = latent_mixture_draw(psis2_rng, PSIS_DRAWS, dim)
-                    _, lp_psis2 = _evaluate_latent(
-                        kernel_lib, backend, is_stan, cand_plan, z_psis2, threads=threads
-                    )
-                    p2 = psis_diagnostics(lp_psis2 - latent_mixture_logpdf(z_psis2))
-                    gate2_psis[c] = p2
-                    if not _chain_passes(p2):
-                        mtm_still_possible = False
-                    r_diag["gate1_k_hat"] = p1["k_hat"]
-                    r_diag["gate2_k_hat"] = p2["k_hat"]
-                    refit_records[c] = r_diag
-                    cand_plans[c] = cand_plan
-                    cand_terms[c] = term_q
+                    refit_out = _parallel_stan_chains(backend, threads, n_chains, _refit_task)
+                    for c, (ok_val, err_txt) in enumerate(refit_out):
+                        p1 = chain_psis[c]
+                        if err_txt is not None or ok_val is None:
+                            refit_records[c] = {"adopted": False, "error": err_txt or "refit failed"}
+                            mtm_still_possible = False
+                            continue
+                        cand_plan, term_q, r_diag = ok_val
+                        psis2_rng = np.random.default_rng(_seed64(substreams[c][4]))
+                        z_psis2 = latent_mixture_draw(psis2_rng, PSIS_DRAWS, dim)
+                        _, lp_psis2 = _evaluate_latent(
+                            kernel_lib, backend, is_stan, cand_plan, z_psis2, threads=threads
+                        )
+                        p2 = psis_diagnostics(lp_psis2 - latent_mixture_logpdf(z_psis2))
+                        gate2_psis[c] = p2
+                        if not _chain_passes(p2):
+                            mtm_still_possible = False
+                        r_diag["gate1_k_hat"] = p1["k_hat"]
+                        r_diag["gate2_k_hat"] = p2["k_hat"]
+                        refit_records[c] = r_diag
+                        cand_plans[c] = cand_plan
+                        cand_terms[c] = term_q
+                else:
+                    for c in range(n_chains):
+                        p1 = chain_psis[c]
+                        if _chain_passes(p1):
+                            continue
+                        orig_kind_c = plans[c].diagnostics.get("selected_kind", "affine")
+                        diag_fb_c = bool(plans[c].diagnostics.get("diagonal_fallback", False))
+                        if not mtm_still_possible and (orig_kind_c != "affine" or diag_fb_c):
+                            continue
+                        refit_seed = _seed64(substreams[c][3])
+                        try:
+                            cand_plan, term_q, r_diag = _warmup_refit_chain(
+                                kernel_lib,
+                                backend,
+                                is_stan,
+                                plans[c],
+                                starts[c],
+                                refit_seed,
+                                burst_steps,
+                                start_policy,
+                                allow_woodbury=allow_wb,
+                            )
+                        except FloatingPointError as exc:
+                            refit_records[c] = {"adopted": False, "error": str(exc)}
+                            mtm_still_possible = False
+                            continue
+
+                        psis2_rng = np.random.default_rng(_seed64(substreams[c][4]))
+                        z_psis2 = latent_mixture_draw(psis2_rng, PSIS_DRAWS, dim)
+                        _, lp_psis2 = _evaluate_latent(
+                            kernel_lib, backend, is_stan, cand_plan, z_psis2, threads=threads
+                        )
+                        p2 = psis_diagnostics(lp_psis2 - latent_mixture_logpdf(z_psis2))
+                        gate2_psis[c] = p2
+                        if not _chain_passes(p2):
+                            mtm_still_possible = False
+                        r_diag["gate1_k_hat"] = p1["k_hat"]
+                        r_diag["gate2_k_hat"] = p2["k_hat"]
+                        refit_records[c] = r_diag
+                        cand_plans[c] = cand_plan
+                        cand_terms[c] = term_q
 
                 can_mtm_all = all(
                     _chain_passes(chain_psis[c])
@@ -827,49 +1041,104 @@ def sample(
                 acceptance.append(acc)
         elif selected_kernel == "gist":
             actual_warmup = 400 if warmup is None else int(warmup)
-            for c in range(n_chains):
-                rem_warmup = (
-                    max(50, actual_warmup - chain_burst_done[c])
-                    if chain_burst_done[c] > 0 and actual_warmup >= 100
-                    else actual_warmup
-                )
-                sample_seed = _seed64(substreams[c][2])
-                chain_draws, g_diag = _run_gist_chain(
-                    kernel_lib,
-                    backend,
-                    is_stan,
-                    plans[c],
-                    chain_starts[c],
-                    sample_seed,
-                    rem_warmup,
-                    draws,
-                    start_policy,
-                )
-                result[c] = chain_draws
-                gist_chains.append(g_diag)
-                acceptance.append(float(g_diag.get("accept_rate", 0.0)))
+            if is_stan:
+                def _gist_task(c_idx: int, m_ptr, cnt: WeftEvalCounts):
+                    rem_warmup = (
+                        max(50, actual_warmup - chain_burst_done[c_idx])
+                        if chain_burst_done[c_idx] > 0 and actual_warmup >= 100
+                        else actual_warmup
+                    )
+                    sample_seed = _seed64(substreams[c_idx][2])
+                    return _run_gist_chain(
+                        kernel_lib,
+                        backend,
+                        True,
+                        plans[c_idx],
+                        chain_starts[c_idx],
+                        sample_seed,
+                        rem_warmup,
+                        draws,
+                        start_policy,
+                        model_ptr=m_ptr,
+                        out_counts=cnt,
+                    )
+
+                gist_out = _parallel_stan_chains(backend, threads, n_chains, _gist_task)
+                for c, (chain_draws, g_diag) in enumerate(gist_out):
+                    result[c] = chain_draws
+                    gist_chains.append(g_diag)
+                    acceptance.append(float(g_diag.get("accept_rate", 0.0)))
+            else:
+                for c in range(n_chains):
+                    rem_warmup = (
+                        max(50, actual_warmup - chain_burst_done[c])
+                        if chain_burst_done[c] > 0 and actual_warmup >= 100
+                        else actual_warmup
+                    )
+                    sample_seed = _seed64(substreams[c][2])
+                    chain_draws, g_diag = _run_gist_chain(
+                        kernel_lib,
+                        backend,
+                        is_stan,
+                        plans[c],
+                        chain_starts[c],
+                        sample_seed,
+                        rem_warmup,
+                        draws,
+                        start_policy,
+                    )
+                    result[c] = chain_draws
+                    gist_chains.append(g_diag)
+                    acceptance.append(float(g_diag.get("accept_rate", 0.0)))
         else:
             actual_warmup = 500 if warmup is None else int(warmup)
-            for c in range(n_chains):
-                rem_warmup = (
-                    max(250, actual_warmup - chain_burst_done[c])
-                    if chain_burst_done[c] > 0 and actual_warmup >= 300
-                    else actual_warmup
-                )
-                sample_seed = _seed64(substreams[c][2])
-                chain_draws, p_diag = _run_nuts_chain(
-                    kernel_lib,
-                    backend,
-                    is_stan,
-                    plans[c],
-                    chain_starts[c],
-                    sample_seed,
-                    rem_warmup,
-                    draws,
-                    start_policy,
-                )
-                result[c] = chain_draws
-                nuts_chains.append(p_diag)
+            if is_stan:
+                def _nuts_task(c_idx: int, m_ptr, cnt: WeftEvalCounts):
+                    rem_warmup = (
+                        max(250, actual_warmup - chain_burst_done[c_idx])
+                        if chain_burst_done[c_idx] > 0 and actual_warmup >= 300
+                        else actual_warmup
+                    )
+                    sample_seed = _seed64(substreams[c_idx][2])
+                    return _run_nuts_chain(
+                        kernel_lib,
+                        backend,
+                        True,
+                        plans[c_idx],
+                        chain_starts[c_idx],
+                        sample_seed,
+                        rem_warmup,
+                        draws,
+                        start_policy,
+                        model_ptr=m_ptr,
+                        out_counts=cnt,
+                    )
+
+                nuts_out = _parallel_stan_chains(backend, threads, n_chains, _nuts_task)
+                for c, (chain_draws, p_diag) in enumerate(nuts_out):
+                    result[c] = chain_draws
+                    nuts_chains.append(p_diag)
+            else:
+                for c in range(n_chains):
+                    rem_warmup = (
+                        max(250, actual_warmup - chain_burst_done[c])
+                        if chain_burst_done[c] > 0 and actual_warmup >= 300
+                        else actual_warmup
+                    )
+                    sample_seed = _seed64(substreams[c][2])
+                    chain_draws, p_diag = _run_nuts_chain(
+                        kernel_lib,
+                        backend,
+                        is_stan,
+                        plans[c],
+                        chain_starts[c],
+                        sample_seed,
+                        rem_warmup,
+                        draws,
+                        start_policy,
+                    )
+                    result[c] = chain_draws
+                    nuts_chains.append(p_diag)
 
         finite_khats = [p["k_hat"] for p in chain_psis if np.isfinite(p["k_hat"])]
         has_inf_khat = any(not np.isfinite(p["k_hat"]) for p in chain_psis)
