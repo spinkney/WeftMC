@@ -828,9 +828,13 @@ def sample(
         # trajectory burst, refit the chart on collected pi-states and scores (zero extra
         # target calls), and evaluate PSIS Gate #2.
         planned_orbital_warmup = 500 if warmup is None else int(warmup)
+        # Skip the 75-step burst refit when a pre-fitted full-batch WeftVI chart is supplied
+        # in high dimension (dim > 64): ~57 burst states are rank-deficient (n < d) relative
+        # to the multi-thousand-gradient Stein-IV chart and only add rejected refit overhead.
         if (
             kernel == "auto"
             and warmup_refit
+            and not (vi_source is not None and use_vi_plan and dim > 64)
             and bool(chain_psis)
             and not gate1_passed
             and transport_mode != 0
