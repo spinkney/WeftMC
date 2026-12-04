@@ -100,6 +100,21 @@ def _is_zero_literal(expr: str) -> bool:
     return expr.strip() in ("0", "0.0", "0.", "-0", "-0.0")
 
 
+def _resolve_int_size(sz_expr: str, data: Mapping | None, td_clean: str) -> int | None:
+    tok = sz_expr.strip()
+    if tok.isdigit():
+        return int(tok)
+    if data is not None and tok in data:
+        val = data[tok]
+        if isinstance(val, int) and not isinstance(val, bool):
+            return int(val)
+    if td_clean and re.fullmatch(r"[A-Za-z_]\w*", tok):
+        m = re.search(rf"\bint(?:\s*<[^>]+>)?\s+{re.escape(tok)}\s*=\s*(\d+)\s*;", td_clean)
+        if m:
+            return int(m.group(1))
+    return None
+
+
 def _split_top_level_commas(arg_str: str) -> list[str]:
     parts: list[str] = []
     depth = 0
@@ -373,14 +388,14 @@ def _try_reparam_structured_hierarchy(
         "  vector[3] tilde_M_flow = B_flow' * M[2:5];",
         "  matrix[3, 3] Omega0_flow = crossprod(diag_pre_multiply(S[2:5], B_flow));",
         "  matrix[3, 3] P0_flow = inverse_spd(Omega0_flow);",
-        "  real tilde_M_vol = dot_product(B_vol[:, 1], M[6:7]);",
-        "  real omega0_vol = 0.5 * (square(S[6]) + square(S[7]));",
+        "  real delta_M_vol = M[6] - M[7];",
+        "  real v0_delta_vol = square(S[6]) + square(S[7]);",
         "  real s_flow0 = mean(S[2:5]);",
-        "  real s_bar_vol = sqrt(omega0_vol);",
+        "  real s_bar_vol = sqrt(v0_delta_vol);",
         "  vector[8] s_bar_main = [0.20, 0.12, 0.30, 0.20, 0.25, 0.30, 0.40, 0.80]';",
         f"  vector[8] tau_subj_main = [{tau_main_str}]';",
         "  vector[3] tau_subj_flow = [25.0, 35.0, 25.0]';",
-        "  real tau_subj_vol = 20.0;",
+        "  real tau_subj_vol = 10.0;",
     ]
     if use_mm:
         td_extra_lines.extend(
@@ -531,17 +546,17 @@ def _try_reparam_structured_hierarchy(
             " + L_mu_flow * z_mu_flow;",
             "    mu_flow = B_flow * tilde_mu_flow;",
             "    jacobian += sum(log(diagonal(L_mu_flow)));",
-            "    real w_sig_vol = 0.5 * (Sigma_sq[6] + Sigma_sq[7]);",
-            "    real s_sub_v = sqrt(w_sig_vol / (1 + tau_subj_vol * w_sig_vol));",
-            "    real bar_vol = tilde_M_vol + s_bar_vol * z_bar_vol;",
-            "    for (k in 1:K) psi_vol[k] = B_vol[:, 1] * (bar_vol + s_sub_v * z_subj_vol[k]);",
-            "    jacobian += half_log_K + log(s_bar_vol) + (K - 1) * log(s_sub_v);",
-            "    real denom_v = w_sig_vol + K * omega0_vol;",
-            "    real v_mu_vol = (omega0_vol * w_sig_vol) / denom_v;",
-            "    real tilde_mu_vol = (w_sig_vol * tilde_M_vol + K * omega0_vol * bar_vol) / denom_v"
+            "    real v_sig_vol = Sigma_sq[6] + Sigma_sq[7];",
+            "    real s_sub_v = sqrt(v_sig_vol / (1 + tau_subj_vol * v_sig_vol));",
+            "    real bar_delta_vol = delta_M_vol + s_bar_vol * z_bar_vol;",
+            "    for (k in 1:K) psi_vol[k] = [bar_delta_vol + s_sub_v * z_subj_vol[k], 0.0]';",
+            "    jacobian += half_log_K + log(s_bar_vol) + (K - 1) * log(s_sub_v) - 0.5 * K * log2();",
+            "    real denom_v = v_sig_vol + K * v0_delta_vol;",
+            "    real v_mu_vol = (v0_delta_vol * v_sig_vol) / denom_v;",
+            "    real delta_mu_vol = (v_sig_vol * delta_M_vol + K * v0_delta_vol * bar_delta_vol) / denom_v"
             " + sqrt(v_mu_vol) * z_mu_vol;",
-            "    mu_vol = B_vol[:, 1] * tilde_mu_vol;",
-            "    jacobian += 0.5 * log(v_mu_vol);",
+            "    mu_vol = [delta_mu_vol, 0.0]';",
+            "    jacobian += 0.5 * log(v_mu_vol) - 0.5 * log2();",
             "  }",
             "  vector[L] mu = assemble(mu_free, mu_flow, mu_vol, F);",
             "  array[K] vector[L] theta;",
@@ -557,14 +572,14 @@ def _try_reparam_structured_hierarchy(
             [
                 "",
                 "  vector[4] mu_flow_std = (mu_flow - c_flow) / mean(S[2:5]);",
-                "  vector[2] mu_vol_std = (mu_vol - c_vol) / mean(S[6:7]);",
+                "  vector[2] mu_vol_std = (center(mu_vol) - c_vol) / mean(S[6:7]);",
                 "  array[K] real psi_liv_eta;",
                 "  array[K] vector[4] psi_flow_std;",
                 "  array[K] vector[2] psi_vol_std;",
                 "  for (k in 1:K) {",
                 "    psi_liv_eta[k] = log(log_lean_frac - psi_free[k][2]);",
                 "    psi_flow_std[k] = (psi_flow[k] - c_flow) / mean(Sigma0[2:5]);",
-                "    psi_vol_std[k] = (psi_vol[k] - c_vol) / mean(Sigma0[6:7]);",
+                "    psi_vol_std[k] = (center(psi_vol[k]) - c_vol) / mean(Sigma0[6:7]);",
                 "  }",
             ]
         )
@@ -594,10 +609,16 @@ def _try_reparam_structured_hierarchy(
             description="Conditioned likelihood-free population hypermeans on sample means and Sigma.",
         ),
         AppliedReparameterization(
+            kind="relative_pair_reparam",
+            target_params=("mu_vol_std", "psi_vol_std"),
+            new_params=("z_bar_vol", "z_subj_vol", "z_mu_vol"),
+            description="Parameterized 2-element volume logits [Vwp, Vpp] relative to reference Vpp ([delta_vol, 0]') instead of sum_to_zero_vector[2].",
+        ),
+        AppliedReparameterization(
             kind="partial_centered_s2z",
             target_params=("psi_main", "psi_flow_std", "psi_vol_std"),
             new_params=("z_bar_main", "z_subj_main", "bar_flow_std", "z_subj_flow", "z_bar_vol", "z_subj_vol"),
-            description="Split subject effects into sample means + partial-centered sum_to_zero_vector[K] deviations.",
+            description="Split K-subject effects into sample means + partial-centered sum_to_zero_vector[K] deviations.",
         ),
         AppliedReparameterization(
             kind="truncated_normal_quantile",
@@ -1061,14 +1082,6 @@ def reparameterize_stan(
                 )
                 continue
 
-            zb_nm = f"z_bar_{grp_nm}"
-            zs_nm = f"z_subj_{grp_nm}"
-            new_param_decls[grp_nm] = [
-                f"real {zb_nm};",
-                f"sum_to_zero_vector[{sz}] {zs_nm};",
-            ]
-            transformed_names.add(grp_nm)
-
             # Check whether `mu_e` is a likelihood-free scalar parameter with a `normal(m0, s0)` prior:
             mu_nm = mu_e
             conj_mu = False
@@ -1099,6 +1112,116 @@ def reparameterize_stan(
                 if is_1d_vec
                 else f"array[{sz}] real{'<lower=0>' if is_lognormal else ''} {grp_nm};"
             )
+
+            resolved_sz = _resolve_int_size(sz, data, strip_stan_comments(blocks["transformed data"][2]) if "transformed data" in blocks else "")
+
+            # Case 5b: Size-2 vector -> parameterize relative to one reference parameter instead of sum_to_zero_vector[2].
+            if resolved_sz == 2 and _enabled("relative_pair_reparam", tricks):
+                ref_first = True
+                if insights is not None and len(insights.parameter_names) == len(insights.conditional_scales):
+                    cond_map = dict(zip(insights.parameter_names, insights.conditional_scales))
+                    c1 = cond_map.get(f"{grp_nm}.1")
+                    c2 = cond_map.get(f"{grp_nm}.2")
+                    if c1 is not None and c2 is not None and c2 < c1:
+                        ref_first = False
+
+                zref_nm = f"z_ref_{grp_nm}"
+                zrel_nm = f"z_rel_{grp_nm}"
+                new_param_decls[grp_nm] = [
+                    f"real {zref_nm};",
+                    f"real {zrel_nm};",
+                ]
+                transformed_names.add(grp_nm)
+
+                first_v, second_v = ("g_ref_weft", "g_rel_weft") if ref_first else ("g_rel_weft", "g_ref_weft")
+                pair_assign = (
+                    [f"  {grp_nm} = {'[exp(' + first_v + '), exp(' + second_v + ')]' + chr(39) if is_1d_vec else '{exp(' + first_v + '), exp(' + second_v + ')}'};"]
+                    if is_lognormal
+                    else [f"  {grp_nm} = {'[' + first_v + ', ' + second_v + ']' + chr(39) if is_1d_vec else '{' + first_v + ', ' + second_v + '}'};"]
+                )
+                jac_extra = " + g_ref_weft + g_rel_weft" if is_lognormal else ""
+
+                if conj_mu:
+                    zmu_nm = f"z_mu_{mu_nm}"
+                    new_param_decls[mu_nm] = [f"real {zmu_nm};"]
+                    transformed_names.add(mu_nm)
+                    tp_Stages.append(
+                        (
+                            30,
+                            [
+                                decl_grp_line,
+                                f"real {mu_nm};",
+                                "{",
+                                f"  real sig_weft = {sig_e};",
+                                f"  real s0_sq_weft = square({s0_e});",
+                                "  real sig_sq_weft = square(sig_weft);",
+                                "  real v_ref_weft = s0_sq_weft + sig_sq_weft;",
+                                f"  real s_ref_weft = sqrt(v_ref_weft / (1.0 + {tau_val} * v_ref_weft));",
+                                "  real v_rel_raw_weft = sig_sq_weft * (2.0 * s0_sq_weft + sig_sq_weft) / v_ref_weft;",
+                                f"  real s_rel_weft = sqrt(v_rel_raw_weft / (1.0 + {tau_val} * v_rel_raw_weft));",
+                                f"  real g_ref_weft = ({m0_e}) + s_ref_weft * {zref_nm};",
+                                f"  real m_rel_weft = -(sig_sq_weft / v_ref_weft) * (g_ref_weft - ({m0_e}));",
+                                f"  real g_rel_weft = g_ref_weft + m_rel_weft + s_rel_weft * {zrel_nm};",
+                                *pair_assign,
+                                "  real bar_weft = 0.5 * (g_ref_weft + g_rel_weft);",
+                                "  real denom_weft = sig_sq_weft + 2.0 * s0_sq_weft;",
+                                "  real v_mu_weft = (s0_sq_weft * sig_sq_weft) / denom_weft;",
+                                f"  real m_mu_weft = (sig_sq_weft * ({m0_e}) + 2.0 * s0_sq_weft * bar_weft) / denom_weft;",
+                                f"  {mu_nm} = m_mu_weft + sqrt(v_mu_weft) * {zmu_nm};",
+                                f"  jacobian += log(s_ref_weft) + log(s_rel_weft) + 0.5 * log(v_mu_weft){jac_extra};",
+                                "}",
+                            ],
+                        )
+                    )
+                    applied.append(
+                        AppliedReparameterization(
+                            kind="relative_pair_reparam",
+                            target_params=(mu_nm, grp_nm),
+                            new_params=(zmu_nm, zref_nm, zrel_nm),
+                            description=(
+                                f"Parameterized 2-element {grp_nm} relative to {grp_nm}[{1 if ref_first else 2}] "
+                                f"and conditioned hypermean {mu_nm} (avoiding sum_to_zero_vector[2] coupling)."
+                            ),
+                        )
+                    )
+                else:
+                    tp_Stages.append(
+                        (
+                            30,
+                            [
+                                decl_grp_line,
+                                "{",
+                                f"  real sig_weft = {sig_e};",
+                                f"  real s_ref_weft = sig_weft / sqrt(1.0 + {tau_val} * square(sig_weft));",
+                                "  real s_rel_weft = sqrt2() * s_ref_weft;",
+                                f"  real g_ref_weft = ({mu_e}) + s_ref_weft * {zref_nm};",
+                                f"  real g_rel_weft = g_ref_weft + s_rel_weft * {zrel_nm};",
+                                *pair_assign,
+                                f"  jacobian += log(s_ref_weft) + log(s_rel_weft){jac_extra};",
+                                "}",
+                            ],
+                        )
+                    )
+                    applied.append(
+                        AppliedReparameterization(
+                            kind="relative_pair_reparam",
+                            target_params=(grp_nm,),
+                            new_params=(zref_nm, zrel_nm),
+                            description=(
+                                f"Parameterized 2-element {grp_nm} relative to {grp_nm}[{1 if ref_first else 2}] "
+                                f"instead of sum_to_zero_vector[2]."
+                            ),
+                        )
+                    )
+                continue
+
+            zb_nm = f"z_bar_{grp_nm}"
+            zs_nm = f"z_subj_{grp_nm}"
+            new_param_decls[grp_nm] = [
+                f"real {zb_nm};",
+                f"sum_to_zero_vector[{sz}] {zs_nm};",
+            ]
+            transformed_names.add(grp_nm)
 
             if conj_mu:
                 zmu_nm = f"z_mu_{mu_nm}"
@@ -1179,6 +1302,93 @@ def reparameterize_stan(
                         target_params=(grp_nm,),
                         new_params=(zb_nm, zs_nm),
                         description=f"Split {grp_nm} into sample mean + partial-centered sum_to_zero_vector[{sz}].",
+                    )
+                )
+
+    # 6. Explicit 2-element sum_to_zero_vector[2] declarations in general Stan programs:
+    if _enabled("relative_pair_reparam", tricks):
+        td_clean_s2 = strip_stan_comments(blocks["transformed data"][2]) if "transformed data" in blocks else ""
+        gq_clean_s2 = strip_stan_comments(blocks["generated quantities"][2]) if "generated quantities" in blocks else ""
+        usage_corpus = tp_body_clean + "\n" + model_clean
+        full_corpus = usage_corpus + "\n" + gq_clean_s2
+        for pname in param_order:
+            if pname in transformed_names:
+                continue
+            d_p = decls_by_name[pname]
+            if d_p.type_kw != "sum_to_zero_vector" or d_p.constraint or d_p.array_size:
+                continue
+            if _resolve_int_size(d_p.size_expr, data, td_clean_s2) != 2:
+                continue
+
+            # Check if paired with an unconstrained scalar intercept `alpha + beta[...]`:
+            partner_alpha: str | None = None
+            for cand_a in param_order:
+                if cand_a == pname or cand_a in transformed_names:
+                    continue
+                d_a = decls_by_name[cand_a]
+                if d_a.type_kw == "real" and not d_a.array_size and not d_a.constraint:
+                    if re.search(
+                        rf"\b{re.escape(cand_a)}\s*\+\s*{re.escape(pname)}\b|\b{re.escape(pname)}(?:\s*\[[^\]]+\])?\s*\+\s*{re.escape(cand_a)}\b",
+                        usage_corpus,
+                    ):
+                        partner_alpha = cand_a
+                        break
+
+            if partner_alpha is not None:
+                eta_nm = f"eta_ref_{partner_alpha}"
+                del_nm = f"delta_{pname}"
+                new_param_decls[partner_alpha] = [f"real {eta_nm};"]
+                new_param_decls[pname] = [f"real {del_nm};"]
+                transformed_names.update((partner_alpha, pname))
+                tp_Stages.append(
+                    (
+                        10,
+                        [
+                            f"real {partner_alpha} = {eta_nm} + 0.5 * {del_nm};",
+                            f"vector[2] {pname} = [-0.5 * {del_nm}, 0.5 * {del_nm}]';",
+                            "jacobian += -0.5 * log2();",
+                        ],
+                    )
+                )
+                applied.append(
+                    AppliedReparameterization(
+                        kind="relative_pair_reparam",
+                        target_params=(partner_alpha, pname),
+                        new_params=(eta_nm, del_nm),
+                        description=(
+                            f"Parameterized ({partner_alpha}, sum_to_zero_vector[2] {pname}) via reference level "
+                            f"{eta_nm} = {partner_alpha} + {pname}[1] and relative offset {del_nm} = {pname}[2] - {pname}[1]."
+                        ),
+                    )
+                )
+                continue
+
+            # Otherwise, if `pname` only enters shift-invariant calls (softmax, log_softmax, categorical_logit*, normal_centered_lpdf):
+            total_uses = len(re.findall(rf"\b{re.escape(pname)}\b", full_corpus))
+            shift_inv_uses = (
+                len(re.findall(rf"\b(?:softmax|log_softmax)\s*\(\s*{re.escape(pname)}\s*\)", full_corpus))
+                + len(re.findall(rf"\bcategorical_logit\w*\s*\([^|]+\|\s*{re.escape(pname)}\s*\)", full_corpus))
+                + len(re.findall(rf"\bnormal_centered_lpdf\s*\(\s*{re.escape(pname)}\s*\|", full_corpus))
+            )
+            if total_uses > 0 and total_uses == shift_inv_uses:
+                del_nm = f"delta_{pname}"
+                new_param_decls[pname] = [f"real {del_nm};"]
+                transformed_names.add(pname)
+                tp_Stages.append(
+                    (
+                        10,
+                        [
+                            f"vector[2] {pname} = [{del_nm}, 0.0]';",
+                            "jacobian += -0.5 * log2();",
+                        ],
+                    )
+                )
+                applied.append(
+                    AppliedReparameterization(
+                        kind="relative_pair_reparam",
+                        target_params=(pname,),
+                        new_params=(del_nm,),
+                        description=f"Replaced sum_to_zero_vector[2] {pname} with relative offset [{del_nm}, 0.0]'.",
                     )
                 )
 

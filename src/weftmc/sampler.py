@@ -831,7 +831,6 @@ def sample(
         if (
             kernel == "auto"
             and warmup_refit
-            and not (vi_source is not None and use_vi_plan and dim > 64)
             and bool(chain_psis)
             and not gate1_passed
             and transport_mode != 0

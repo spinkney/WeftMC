@@ -1171,25 +1171,75 @@ def _detect_reparameterization_tricks(
                         ),
                     )
                 )
-            _add(
-                ReparameterizationTrick(
-                    kind="partial_centered_s2z",
-                    target_param=subj_var,
-                    partner_param=sig_expr,
-                    stan_block=subj_var,
-                    severity=float(max(max_mu_rho, 3.0)),
-                    auto_applicable=True,
-                    summary=(
-                        f"Decompose {subj_var}[1..K] orthogonally into sample mean + sum_to_zero_vector[K] "
-                        f"deviations scaled by s(Sigma) = Sigma / sqrt(1 + tau * Sigma^2) to break both "
-                        f"{mu_var}<->{subj_var} ridges and {sig_expr} funnels."
-                    ),
-                    stan_snippet=(
-                        f"real s_sub = Sigma / sqrt(1 + tau * square(Sigma));\n"
-                        f"psi[k] = bar_psi + s_sub * z_subj[k]; // sum_to_zero_vector[K] z_subj"
-                    ),
-                )
+            b_subj = diag_by_sblock.get(subj_var, ())
+            subj_is_pair = bool(b_subj and sum(b.size for b in b_subj) == 2) or bool(
+                re.search(rf"\b(?:vector|array)\s*\[\s*2\s*\][^\n;]*\b{re.escape(subj_var)}\s*;", params_src)
             )
+            if subj_is_pair:
+                _add(
+                    ReparameterizationTrick(
+                        kind="relative_pair_reparam",
+                        target_param=subj_var,
+                        partner_param=sig_expr,
+                        stan_block=subj_var,
+                        severity=float(max(max_mu_rho, 3.0)),
+                        auto_applicable=True,
+                        summary=(
+                            f"Parameterize 2-element {subj_var} relative to {subj_var}[1] "
+                            f"({subj_var}[2] = {subj_var}[1] + delta) instead of sum_to_zero_vector[2], "
+                            f"which couples the two elements when one is better identified than the other."
+                        ),
+                        stan_snippet=(
+                            f"psi[1] = m0 + s_ref * z_ref;\n"
+                            f"psi[2] = psi[1] + m_rel + s_rel * z_rel;"
+                        ),
+                    )
+                )
+            else:
+                _add(
+                    ReparameterizationTrick(
+                        kind="partial_centered_s2z",
+                        target_param=subj_var,
+                        partner_param=sig_expr,
+                        stan_block=subj_var,
+                        severity=float(max(max_mu_rho, 3.0)),
+                        auto_applicable=True,
+                        summary=(
+                            f"Decompose {subj_var}[1..K] orthogonally into sample mean + sum_to_zero_vector[K] "
+                            f"deviations scaled by s(Sigma) = Sigma / sqrt(1 + tau * Sigma^2) to break both "
+                            f"{mu_var}<->{subj_var} ridges and {sig_expr} funnels."
+                        ),
+                        stan_snippet=(
+                            f"real s_sub = Sigma / sqrt(1 + tau * square(Sigma));\n"
+                            f"psi[k] = bar_psi + s_sub * z_subj[k]; // sum_to_zero_vector[K] z_subj"
+                        ),
+                    )
+                )
+
+    # 6b. Explicit 2-element sum_to_zero_vector[2] declarations in parameters:
+    for m_s2 in re.finditer(r"\bsum_to_zero_vector\s*\[\s*2\s*\]\s+(\w+)\s*;", params_src):
+        pname = m_s2.group(1)
+        b_list = diag_by_sblock.get(pname, ())
+        sev = max((b.max_rho for b in b_list), default=2.0)
+        _add(
+            ReparameterizationTrick(
+                kind="relative_pair_reparam",
+                target_param=pname,
+                partner_param=None,
+                stan_block=pname,
+                severity=float(sev),
+                auto_applicable=True,
+                summary=(
+                    f"Replace sum_to_zero_vector[2] {pname} with an offset relative to one reference element "
+                    f"(e.g. [delta, 0]' in shift-invariant logits or eta[2] = eta[1] + delta with an intercept) "
+                    f"to avoid anti-diagonal coupling between the two components."
+                ),
+                stan_snippet=(
+                    f"parameters {{ real delta_{pname}; }}\n"
+                    f"transformed parameters {{ vector[2] {pname} = [delta_{pname}, 0.0]'; }}"
+                ),
+            )
+        )
 
     # 7. Michaelis-Menten saturation clearance coupling: V_max * Q / (K_m + Q) in ODE RHS or model:
     mm_match = re.search(r"\b(\w+)\s*\*\s*(\w+(?:\[[^\]]+\])?)\s*/\s*\(\s*(\w+)\s*\+\s*\2\s*\)", func_src + "\n" + model_src)
@@ -1218,21 +1268,38 @@ def _detect_reparameterization_tricks(
     if not stan_source:
         for cw in centering_list:
             if 0.20 <= cw.lambda_weight <= 0.80 and cw.max_rho >= 2.0:
-                _add(
-                    ReparameterizationTrick(
-                        kind="partial_centered_s2z",
-                        target_param=cw.group_name,
-                        partner_param=None,
-                        stan_block=cw.stan_block,
-                        severity=float(cw.max_rho),
-                        auto_applicable=False,
-                        summary=(
-                            f"Apply variance-stabilized partial centering s(Sigma) = Sigma / sqrt(1 + tau * Sigma^2) "
-                            f"(lambda={cw.lambda_weight:.2f}) + sum_to_zero_vector on {cw.group_name}."
-                        ),
-                        stan_snippet="psi = bar_psi + (Sigma / sqrt(1 + tau * square(Sigma))) * z_subj;",
+                if cw.size == 2:
+                    _add(
+                        ReparameterizationTrick(
+                            kind="relative_pair_reparam",
+                            target_param=cw.group_name,
+                            partner_param=None,
+                            stan_block=cw.stan_block,
+                            severity=float(cw.max_rho),
+                            auto_applicable=False,
+                            summary=(
+                                f"Parameterize 2-element {cw.group_name} relative to one reference element "
+                                f"(psi[2] = psi[1] + delta, lambda={cw.lambda_weight:.2f}) instead of sum_to_zero_vector[2]."
+                            ),
+                            stan_snippet="psi[1] = mu + s_ref * z_ref; psi[2] = psi[1] + s_rel * z_rel;",
+                        )
                     )
-                )
+                else:
+                    _add(
+                        ReparameterizationTrick(
+                            kind="partial_centered_s2z",
+                            target_param=cw.group_name,
+                            partner_param=None,
+                            stan_block=cw.stan_block,
+                            severity=float(cw.max_rho),
+                            auto_applicable=False,
+                            summary=(
+                                f"Apply variance-stabilized partial centering s(Sigma) = Sigma / sqrt(1 + tau * Sigma^2) "
+                                f"(lambda={cw.lambda_weight:.2f}) + sum_to_zero_vector on {cw.group_name}."
+                            ),
+                            stan_snippet="psi = bar_psi + (Sigma / sqrt(1 + tau * square(Sigma))) * z_subj;",
+                        )
+                    )
 
     return tuple(tricks)
 
@@ -1401,10 +1468,25 @@ def build_posterior_insights(
                 seen_pairs.add(pair_key)
                 s2z_coupled_groups.add(bname)
                 grp_rhos = ridge_ratios[bidxs]
-                rec = (
-                    f"Apply sum_to_zero_vector (s2z) constraint to {bname} "
-                    f"to break translation ridge with {names[j0]} (rho={ridge_ratios[j0]:.1f})"
-                )
+                if len(bidxs) == 2:
+                    j_ref, j_rel = (
+                        (bidxs[0], bidxs[1])
+                        if cond_sd[bidxs[0]] <= cond_sd[bidxs[1]]
+                        else (bidxs[1], bidxs[0])
+                    )
+                    p_ref = _format_stan_param(names[j_ref])
+                    p_rel = _format_stan_param(names[j_rel])
+                    rec = (
+                        f"Parameterize {bname} relative to {p_ref} (fix or anchor {p_ref} and estimate "
+                        f"offset {p_rel} - {p_ref} instead of sum_to_zero_vector[2], which couples "
+                        f"2-element vectors) to break translation ridge with {names[j0]} "
+                        f"(rho={ridge_ratios[j0]:.1f})"
+                    )
+                else:
+                    rec = (
+                        f"Apply sum_to_zero_vector (s2z) constraint to {bname} "
+                        f"to break translation ridge with {names[j0]} (rho={ridge_ratios[j0]:.1f})"
+                    )
                 s2z_findings.append(
                     S2ZRidgeFinding(
                         anchor_param=names[j0],
@@ -1457,6 +1539,20 @@ def build_posterior_insights(
                     best_corr = c_ab
         if coherence >= 0.70:
             s2z_coupled_groups.add(bname)
+            if len(bidxs) == 2:
+                j_ref, j_rel = (
+                    (bidxs[0], bidxs[1])
+                    if cond_sd[bidxs[0]] <= cond_sd[bidxs[1]]
+                    else (bidxs[1], bidxs[0])
+                )
+                p_ref = _format_stan_param(names[j_ref])
+                p_rel = _format_stan_param(names[j_rel])
+                self_rec = (
+                    f"Parameterize {bname} relative to {p_ref} (estimate {p_rel} - {p_ref} "
+                    f"instead of sum_to_zero_vector[2]; max rho={np.max(grp_rhos):.1f})"
+                )
+            else:
+                self_rec = f"Apply sum_to_zero_vector (s2z) constraint to {bname} (max rho={np.max(grp_rhos):.1f})"
             s2z_findings.append(
                 S2ZRidgeFinding(
                     anchor_param=partner_name,
@@ -1475,7 +1571,7 @@ def build_posterior_insights(
                     anchor_loading=0.0,
                     mean_group_loading=float(np.mean(grp_w / np.maximum(marg_sd[bidxs], 1e-30))),
                     sum_coherence=coherence,
-                    recommendation=f"Apply sum_to_zero_vector (s2z) constraint to {bname} (max rho={np.max(grp_rhos):.1f})",
+                    recommendation=self_rec,
                 )
             )
 
@@ -1576,22 +1672,27 @@ def build_posterior_insights(
         lam_g = float(np.clip(1.0 - float(np.median(ratios_sq)), 0.0, 1.0))
         lambda_by_block[bname] = lam_g
         coupled = bname in s2z_coupled_groups
+        pair_suffix = " + parameterize relative to reference element" if len(bidxs) == 2 else " + add s2z constraint"
         if lam_g < 0.20:
             cls = "non_centered_optimal"
             rec = (
                 f"Keep non-centered parameterization (lambda={lam_g:.2f})"
-                + (" + add s2z constraint" if coupled else "")
+                + (pair_suffix if coupled else "")
             )
         elif lam_g <= 0.80:
             cls = "partial_centering_recommended"
             rec = (
                 f"Use partial centering with weight lambda={lam_g:.2f}"
-                + (" + s2z constraint" if coupled else "")
+                + (pair_suffix if coupled else "")
             )
         else:
             cls = "centered_or_s2z_recommended"
             rec = (
-                "Use centered parameterization + sum_to_zero_vector (s2z)"
+                (
+                    "Use centered parameterization + relative offset from reference element"
+                    if len(bidxs) == 2
+                    else "Use centered parameterization + sum_to_zero_vector (s2z)"
+                )
                 if coupled
                 else f"Use centered parameterization (strong data precision, lambda={lam_g:.2f})"
             )

@@ -310,6 +310,137 @@ model {
             self.assertIn("ess_tail", txt_3d)
             self.assertIn("r_hat", txt_3d)
 
+    def test_size_two_vector_relative_reparam_and_equivalence(self):
+        stan_hier2 = """
+data {
+  real y1;
+  real y2;
+}
+parameters {
+  real mu;
+  real<lower=0> tau;
+  vector[2] theta;
+}
+model {
+  mu ~ normal(0, 5);
+  tau ~ exponential(1);
+  theta ~ normal(mu, tau);
+  y1 ~ normal(theta[1], 0.05);
+  y2 ~ normal(theta[2], 2.0);
+}
+"""
+        stan_s2z2 = """
+data {
+  real y1;
+  real y2;
+}
+parameters {
+  real alpha;
+  sum_to_zero_vector[2] beta;
+}
+model {
+  alpha ~ normal(0, 10);
+  beta ~ normal(0, 1);
+  y1 ~ normal(alpha + beta[1], 0.1);
+  y2 ~ normal(alpha + beta[2], 2.0);
+}
+"""
+        stan_ridge2 = """
+data {
+  real y1;
+  real y2;
+}
+parameters {
+  real alpha;
+  vector[2] beta;
+}
+model {
+  alpha ~ normal(0, 5);
+  beta ~ normal(0, 2);
+  y1 ~ normal(alpha + beta[1], 0.05);
+  y2 ~ normal(alpha + beta[2], 0.25);
+}
+"""
+        data_pair = {"y1": 1.5, "y2": -0.5}
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Size-2 hierarchical vector: never emits sum_to_zero_vector[2], preserves exact posterior.
+            rep1 = reparameterize_stan(stan_hier2)
+            self.assertNotIn("sum_to_zero_vector", rep1.stan_code)
+            self.assertIn("relative_pair_reparam", [a.kind for a in rep1.applied])
+            f1_orig = Path(tmp) / "h2_orig.stan"
+            f1_rep = Path(tmp) / "h2_rep.stan"
+            f1_orig.write_text(stan_hier2)
+            f1_rep.write_text(rep1.stan_code)
+            t1_orig = StanTarget(f1_orig, data_pair, seed=11)
+            t1_rep = StanTarget(f1_rep, data_pair, seed=11)
+            orig_names1 = list(t1_orig.model.param_names(include_tp=False, include_gq=False))
+            rep_all1 = list(t1_rep.model.param_names(include_tp=True, include_gq=False))
+            idx1 = [rep_all1.index(nm) for nm in orig_names1]
+
+            def map1(u_vec: np.ndarray) -> np.ndarray:
+                c_all = t1_rep.model.param_constrain(u_vec, include_tp=True, include_gq=False)
+                return t1_orig.model.param_unconstrain(np.asarray(c_all[idx1], dtype=np.float64))
+
+            rng = np.random.default_rng(123)
+            eps = 1e-6
+            d1 = t1_rep.dimension
+            deltas1 = []
+            for _ in range(5):
+                u = rng.normal(scale=0.3, size=d1)
+                v = map1(u)
+                jm = np.column_stack([(map1(u + eps * np.eye(d1)[j]) - map1(u - eps * np.eye(d1)[j])) / (2 * eps) for j in range(d1)])
+                sgn, ldet = np.linalg.slogdet(jm)
+                self.assertGreater(abs(sgn), 0.5)
+                deltas1.append((t1_rep.model.log_density(u, propto=False, jacobian=True) - float(ldet)) - t1_orig.model.log_density(v, propto=False, jacobian=True))
+            self.assertLess(float(np.ptp(deltas1)), 1e-9)
+
+            # 2. Explicit (alpha, sum_to_zero_vector[2] beta): decouples strong anti-diagonal correlation.
+            rep2 = reparameterize_stan(stan_s2z2)
+            self.assertNotIn("sum_to_zero_vector", rep2.stan_code)
+            self.assertIn("relative_pair_reparam", [a.kind for a in rep2.applied])
+            f2_orig = Path(tmp) / "s2_orig.stan"
+            f2_rep = Path(tmp) / "s2_rep.stan"
+            f2_orig.write_text(stan_s2z2)
+            f2_rep.write_text(rep2.stan_code)
+            t2_orig = StanTarget(f2_orig, data_pair, seed=22)
+            t2_rep = StanTarget(f2_rep, data_pair, seed=22)
+
+            vi2_orig = fit_vi(t2_orig, draws=1024, threads=2, seed=22)
+            vi2_rep = fit_vi(t2_rep, draws=1024, threads=2, seed=22)
+            corr_orig = abs(float(np.corrcoef(vi2_orig.proposal_draws.T)[0, 1]))
+            corr_rep = abs(float(np.corrcoef(vi2_rep.proposal_draws.T)[0, 1]))
+            self.assertGreater(corr_orig, 0.90)
+            self.assertLess(corr_rep, 0.25)
+
+            orig_names2 = list(t2_orig.model.param_names(include_tp=False, include_gq=False))
+            rep_all2 = list(t2_rep.model.param_names(include_tp=True, include_gq=False))
+            idx2 = [rep_all2.index(nm) for nm in orig_names2]
+
+            def map2(u_vec: np.ndarray) -> np.ndarray:
+                c_all = t2_rep.model.param_constrain(u_vec, include_tp=True, include_gq=False)
+                return t2_orig.model.param_unconstrain(np.asarray(c_all[idx2], dtype=np.float64))
+
+            d2 = t2_rep.dimension
+            deltas2 = []
+            for _ in range(5):
+                u = rng.normal(scale=0.5, size=d2)
+                v = map2(u)
+                jm = np.column_stack([(map2(u + eps * np.eye(d2)[j]) - map2(u - eps * np.eye(d2)[j])) / (2 * eps) for j in range(d2)])
+                sgn, ldet = np.linalg.slogdet(jm)
+                self.assertGreater(abs(sgn), 0.5)
+                deltas2.append((t2_rep.model.log_density(u, propto=False, jacobian=True) - float(ldet)) - t2_orig.model.log_density(v, propto=False, jacobian=True))
+            self.assertLess(float(np.ptp(deltas2)), 1e-8)
+
+            # 3. PosteriorInsights on a 2-element ridge recommends relative parameterization, not s2z[2].
+            f3 = Path(tmp) / "r2.stan"
+            f3.write_text(stan_ridge2)
+            t3 = StanTarget(f3, data_pair, seed=33)
+            vi3 = fit_vi(t3, draws=1024, threads=2, seed=33)
+            self.assertGreaterEqual(len(vi3.insights.s2z_ridges), 1)
+            rec_txt = vi3.insights.s2z_ridges[0].recommendation
+            self.assertIn("relative to", rec_txt)
+            self.assertNotIn("Apply sum_to_zero_vector", rec_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
