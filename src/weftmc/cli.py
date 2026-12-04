@@ -1,0 +1,250 @@
+"""Sample or fit Stein-IV VI on a compiled BridgeStan model and inspect posterior geometry."""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+import numpy as np
+
+from .bridge import StanTarget
+from .sampler import sample
+from .vi import diagnose, fit_vi
+
+
+def _json_clean(value):
+    if isinstance(value, Mapping):
+        return {str(k): _json_clean(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_clean(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_clean(value.tolist())
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        return float(value) if np.isfinite(value) else None
+    return value
+
+
+def _parse_threads_arg(raw: str) -> int | str:
+    if raw == "auto":
+        return "auto"
+    val = int(raw)
+    if val < 1:
+        raise ValueError("threads must be 'auto' or a positive integer")
+    return val
+
+
+def initial_points(target, args, count: int):
+    if args.init:
+        entries = json.loads(args.init.read_text())
+        if isinstance(entries, Mapping):
+            entries = [entries]
+        if not isinstance(entries, list) or len(entries) < count:
+            raise ValueError(f"--init expects at least {count} complete Stan parameter dictionary(s)")
+        return np.stack([target.model.param_unconstrain_json(json.dumps(v)) for v in entries[:count]])
+    rng = np.random.default_rng(np.random.SeedSequence(args.seed, spawn_key=(0x494E4954,)))
+    starts = []
+    for _ in range(count):
+        for attempt in range(150):
+            radius = 2.0 if attempt < 80 else (0.5 if attempt < 120 else 0.1)
+            x = rng.uniform(-radius, radius, size=(1, target.dimension))
+            lp, grad = target.evaluate(x, score=True, strict=False)
+            if np.isfinite(lp[0]) and np.isfinite(grad[0]).all():
+                starts.append(x[0])
+                break
+        else:
+            raise ValueError("Could not initialize a chain in 150 attempts. Supply --init.")
+    return np.stack(starts)
+
+
+def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    subcommand_mode = None
+    if raw_argv and raw_argv[0] in ("vi", "sample"):
+        subcommand_mode = raw_argv.pop(0)
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path, help="Compiled BridgeStan model library")
+    parser.add_argument("--data", type=Path, help="Stan data JSON")
+    parser.add_argument("--out", type=Path, help="New NPZ output file")
+    parser.add_argument("--init", type=Path, help="JSON list of constrained initial values")
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "vi", "sample"),
+        default=subcommand_mode or "auto",
+        help="Execution mode: standalone 'vi', full MCMC 'sample', or 'auto' (default)",
+    )
+    parser.add_argument("--chains", type=int, default=4)
+    parser.add_argument("--draws", type=int, default=2000)
+    parser.add_argument("--rank", type=int, default=None, help="Low-rank Stein-IV basis rank")
+    parser.add_argument(
+        "--threads",
+        type=str,
+        default="auto",
+        help="Worker threads for batch BridgeStan evaluations ('auto' or positive integer)",
+    )
+    parser.add_argument(
+        "--insights",
+        nargs="?",
+        const="table",
+        choices=("table", "json"),
+        default=None,
+        help="Print Reparameterization Advisor insights as 'table' (default) or 'json'",
+    )
+    parser.add_argument(
+        "--warmup",
+        type=int,
+        default=None,
+        help="Discarded warmup transitions (default: 128 for MTM, 500 for NUTS)",
+    )
+    parser.add_argument(
+        "--kernel",
+        choices=("auto", "mtm", "nuts", "gist"),
+        default="auto",
+        help="Transition kernel policy (default: auto PSIS gate)",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("auto", "affine", "none", "woodbury"),
+        default="auto",
+        help="Variational transport family (default: auto)",
+    )
+    parser.add_argument(
+        "--start-policy",
+        choices=("original", "draw"),
+        default="original",
+        help="Start each chain at its supplied state or a fresh transport draw",
+    )
+    parser.add_argument("--seed", type=int, default=911)
+    args = parser.parse_args(raw_argv)
+
+    try:
+        threads = _parse_threads_arg(args.threads)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if (
+        args.chains < 1
+        or args.draws < 1
+        or (args.rank is not None and args.rank < 1)
+        or (args.warmup is not None and args.warmup < 0)
+        or not 0 <= args.seed < 2**32
+    ):
+        parser.error("Invalid chain count, draw count, rank, warmup, or seed")
+
+    if args.out is None and not (args.mode == "vi" and args.insights is not None):
+        parser.error("--out is required unless running 'weftmc vi --insights'")
+    if args.out is not None and args.out.exists():
+        parser.error(f"Output already exists: {args.out}")
+
+    target = StanTarget(
+        args.model.resolve(),
+        str(args.data.resolve()) if args.data else "{}",
+        seed=args.seed,
+    )
+
+    if args.mode == "vi":
+        start_vec = initial_points(target, args, 1)[0] if args.init else None
+        res = fit_vi(
+            target,
+            start=start_vec,
+            draws=args.draws,
+            rank=args.rank,
+            threads=threads,
+            transport=args.transport,
+            seed=args.seed,
+        )
+        if args.out is not None:
+            parameters = res.constrain()
+            args.out.parent.mkdir(exist_ok=True, parents=True)
+            with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
+                package = Path(tmp) / "vi_draws.npz"
+                np.savez(
+                    package,
+                    unconstrained=res.draws,
+                    proposal_draws=res.proposal_draws,
+                    log_weights=res.log_weights,
+                    parameters=parameters,
+                    parameter_names=np.array(target.model.param_names()),
+                    insights=json.dumps(_json_clean(res.insights.to_dict()), allow_nan=False),
+                    diagnostics=json.dumps(_json_clean(res.diagnostics), allow_nan=False),
+                )
+                os.link(package, args.out)
+            k_val = res.psis.get("k_hat", float("inf"))
+            k_txt = f"{k_val:.3f}" if np.isfinite(k_val) else "inf"
+            if args.insights != "json":
+                print(
+                    f"{args.out}  {args.draws} PSIS-SIR draws "
+                    f"(stein_iv, k_hat={k_txt}, threads={res.diagnostics['threads']})"
+                )
+        if args.insights == "json":
+            print(json.dumps(_json_clean(res.insights.to_dict()), indent=2, allow_nan=False))
+        elif args.insights == "table":
+            print(res.summary())
+        return
+
+    starts = initial_points(target, args, args.chains)
+    native, info = sample(
+        target,
+        starts,
+        draws=args.draws,
+        warmup=args.warmup,
+        seed=args.seed,
+        kernel=args.kernel,
+        transport=args.transport,
+        start_policy=args.start_policy,
+        threads=threads,
+        batch=target.batch,
+    )
+    insights_obj = None
+    if args.insights is not None:
+        insights_obj = diagnose(
+            target,
+            start=starts[0],
+            rank=args.rank,
+            threads=threads,
+            transport=args.transport,
+            seed=args.seed,
+        )
+        info["insights"] = insights_obj.to_dict()
+
+    parameters = target.transform(native)
+    info.update(
+        seed=args.seed,
+        gradient_calls=target.score_calls,
+        log_density_calls=target.lp_calls,
+        invalid_pilot_evaluations=target.invalid_pilot,
+    )
+    assert args.out is not None
+    args.out.parent.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
+        package = Path(tmp) / "draws.npz"
+        np.savez(
+            package,
+            unconstrained=native,
+            parameters=parameters,
+            initial=starts,
+            parameter_names=np.array(target.model.param_names()),
+            diagnostics=json.dumps(_json_clean(info), allow_nan=False),
+        )
+        os.link(package, args.out)
+    if args.insights == "json" and insights_obj is not None:
+        print(json.dumps(_json_clean(insights_obj.to_dict()), indent=2, allow_nan=False))
+    else:
+        print(
+            f"{args.out}  {args.chains} chains x {args.draws} retained draws "
+            f"({info['production_kernel']})"
+        )
+        if args.insights == "table" and insights_obj is not None:
+            print(insights_obj.summary())
+
+
+if __name__ == "__main__":
+    main()

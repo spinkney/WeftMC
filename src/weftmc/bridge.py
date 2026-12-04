@@ -1,0 +1,704 @@
+"""Batch BridgeStan access, custom Python target callbacks, and native kernel bindings."""
+from __future__ import annotations
+
+import ctypes as ct
+from functools import lru_cache
+import os
+from pathlib import Path
+import numpy as np
+
+from ._native import library_path
+
+P = ct.c_void_p
+I = ct.c_int
+B = ct.c_bool
+U64 = ct.c_uint64
+DOUBLE = np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS")
+INT32 = np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS")
+
+WEFT_EVAL_CB = ct.CFUNCTYPE(
+    ct.c_int,
+    ct.c_void_p,
+    ct.c_int,
+    ct.c_int,
+    ct.POINTER(ct.c_double),
+    ct.c_int,
+    ct.POINTER(ct.c_double),
+    ct.POINTER(ct.c_double),
+    ct.c_char_p,
+    ct.c_size_t,
+)
+
+
+class WeftPrepareConfig(ct.Structure):
+    _fields_ = [
+        ("seed", U64),
+        ("transport_mode", I),
+        ("preserve_basin", I),
+        ("pilot_iterations", I),
+        ("pilot_refinements", I),
+        ("pilot_paths", I),
+        ("pilot_rank", I),
+        ("pilot_probes", I),
+        ("pilot_fit_budget", I),
+        ("transport_rank", I),
+        ("direction_pairs", I),
+        ("objective_pairs", I),
+        ("transport_steps", I),
+        ("iterations_per_step", I),
+        ("holdout_pairs", I),
+        ("transport_fit_budget", I),
+        ("tau", ct.c_double),
+        ("enable_hierarchical", I),
+    ]
+
+
+class WeftNutsConfig(ct.Structure):
+    _fields_ = [
+        ("seed", U64),
+        ("warmup", I),
+        ("draws", I),
+        ("max_depth", I),
+        ("min_size", I),
+        ("step_size", ct.c_double),
+        ("gamma", ct.c_double),
+        ("step_jitter", ct.c_double),
+        ("target_fidelity", ct.c_double),
+        ("start_policy", I),
+        ("step_guard", I),
+        ("root_cache", I),
+        ("lean_brackets", I),
+        ("recovery_windows", I),
+        ("refusal_flag", I),
+    ]
+
+
+class WeftEvalCounts(ct.Structure):
+    _fields_ = [
+        ("grad_calls", U64),
+        ("lp_calls", U64),
+        ("invalid_calls", U64),
+    ]
+
+
+class WeftSteinViConfig(ct.Structure):
+    _fields_ = [
+        ("seed", U64),
+        ("rank", I),
+        ("lbfgs_iterations", I),
+        ("lbfgs_history", I),
+        ("stein_passes", I),
+        ("holdout_pairs", I),
+        ("direction_pairs", I),
+        ("fit_budget", I),
+        ("preserve_basin", I),
+        ("transport_mode", I),
+        ("transport_rank", I),
+        ("transport_steps", I),
+        ("transport_iterations", I),
+        ("objective_pairs", I),
+        ("tau", ct.c_double),
+        ("enable_hierarchical", I),
+    ]
+
+
+class WeftGistConfig(ct.Structure):
+    _fields_ = [
+        ("seed", U64),
+        ("warmup", I),
+        ("draws", I),
+        ("max_level", I),
+        ("sweeps_per_draw", I),
+        ("macro_interval", ct.c_double),
+        ("interval_jitter", ct.c_double),
+        ("energy_scale", ct.c_double),
+        ("stop_tolerance", ct.c_double),
+        ("work_penalty", ct.c_double),
+        ("uniform_mixture", ct.c_double),
+        ("momentum_refresh", ct.c_double),
+        ("selector_mode", I),
+        ("start_policy", I),
+    ]
+
+
+class WeftWarmupRefitConfig(ct.Structure):
+    _fields_ = [
+        ("seed", U64),
+        ("burst_steps", I),
+        ("start_policy", I),
+        ("allow_woodbury", I),
+    ]
+
+
+def resolve_threads(threads: int | str = "auto") -> int:
+    """Resolve thread count from 'auto' or an explicit positive integer."""
+    if isinstance(threads, str):
+        if threads != "auto":
+            raise ValueError("threads must be 'auto' or a positive integer")
+        for env_key in ("WEFTMC_THREADS", "STAN_NUM_THREADS"):
+            raw = os.environ.get(env_key)
+            if raw is not None:
+                val = int(raw)
+                if val >= 1:
+                    return val
+        return max(1, min(os.cpu_count() or 1, 4))
+    if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or int(threads) < 1:
+        raise ValueError("threads must be 'auto' or a positive integer")
+    return int(threads)
+
+
+@lru_cache(maxsize=4)
+def _cached_batch(resolved: str):
+    lib = ct.CDLL(resolved)
+    lib.batch_logp.argtypes = [P, P, P, P, I, I, DOUBLE, DOUBLE, P, B, P, ct.c_size_t]
+    lib.batch_logp.restype = I
+    lib.batch_transform.argtypes = [P, P, P, P, B, B, B, P, I, I, I, DOUBLE, DOUBLE, P, ct.c_size_t]
+    lib.batch_transform.restype = I
+    lib.select_path.argtypes = [I, ct.c_double, DOUBLE, DOUBLE, DOUBLE, INT32]
+    lib.select_path.restype = None
+    lib.write_draws_csv.argtypes = [ct.c_char_p, ct.c_char_p, I, I, DOUBLE]
+    lib.write_draws_csv.restype = I
+    return lib
+
+
+def load_batch(path=None):
+    libpath = Path(path) if path is not None else library_path("batch")
+    return _cached_batch(str(libpath.resolve()))
+
+
+@lru_cache(maxsize=4)
+def _cached_kernel(resolved: str):
+    lib = ct.CDLL(resolved)
+
+    lib.weft_prepare_stan.argtypes = [
+        P, P, P, P, I, I, DOUBLE, P,
+        ct.POINTER(WeftPrepareConfig), ct.POINTER(P), ct.POINTER(WeftEvalCounts),
+        P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_prepare_stan.restype = I
+
+    lib.weft_prepare_callback.argtypes = [
+        WEFT_EVAL_CB, P, I, DOUBLE, P,
+        ct.POINTER(WeftPrepareConfig), ct.POINTER(P), ct.POINTER(WeftEvalCounts),
+        P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_prepare_callback.restype = I
+
+    lib.weft_free_plan.argtypes = [P]
+    lib.weft_free_plan.restype = None
+
+    lib.weft_fit_stein_vi_stan.argtypes = [
+        I, ct.POINTER(P), P, P, P, I, I, DOUBLE, P,
+        ct.POINTER(WeftSteinViConfig), ct.POINTER(P), ct.POINTER(WeftEvalCounts),
+        P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_fit_stein_vi_stan.restype = I
+
+    lib.weft_fit_stein_vi_callback.argtypes = [
+        WEFT_EVAL_CB, P, I, I, DOUBLE, P,
+        ct.POINTER(WeftSteinViConfig), ct.POINTER(P), ct.POINTER(WeftEvalCounts),
+        P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_fit_stein_vi_callback.restype = I
+
+    lib.weft_plan_get_stein_summary.argtypes = [
+        P, I, I, ct.POINTER(I),
+        DOUBLE, DOUBLE, P, P, DOUBLE, DOUBLE, DOUBLE, DOUBLE,
+        P, ct.c_size_t,
+    ]
+    lib.weft_plan_get_stein_summary.restype = I
+
+    lib.weft_eval_latent_stan_mt.argtypes = [
+        P, I, ct.POINTER(P), P, P, P, I, I, I,
+        DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_eval_latent_stan_mt.restype = I
+
+    lib.weft_plan_get_starts.argtypes = [P, I, DOUBLE, DOUBLE, P, ct.c_size_t]
+    lib.weft_plan_get_starts.restype = I
+
+    lib.weft_plan_forward.argtypes = [P, I, I, DOUBLE, DOUBLE, P, ct.c_size_t]
+    lib.weft_plan_forward.restype = I
+
+    lib.weft_plan_inverse.argtypes = [P, I, I, DOUBLE, DOUBLE, P, ct.c_size_t]
+    lib.weft_plan_inverse.restype = I
+
+    lib.weft_evaluate_latent_stan.argtypes = [
+        P, P, P, P, P, I, I, I,
+        DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_evaluate_latent_stan.restype = I
+
+    lib.weft_evaluate_latent_callback.argtypes = [
+        P, WEFT_EVAL_CB, P, I, I,
+        DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_evaluate_latent_callback.restype = I
+
+    lib.weft_sample_nuts_stan.argtypes = [
+        P, P, P, P, P, I, DOUBLE,
+        ct.POINTER(WeftNutsConfig), DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_sample_nuts_stan.restype = I
+
+    lib.weft_sample_nuts_callback.argtypes = [
+        P, WEFT_EVAL_CB, P, DOUBLE,
+        ct.POINTER(WeftNutsConfig), DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_sample_nuts_callback.restype = I
+
+    # Direct transport and objective test bindings
+    lib.weft_create_low_rank_plan.argtypes = [
+        I, I, DOUBLE, DOUBLE, P, P, I, P, I, P, ct.POINTER(P), P, ct.c_size_t,
+    ]
+    lib.weft_create_low_rank_plan.restype = I
+
+    lib.weft_create_hierarchical_plan.argtypes = [
+        I, I, DOUBLE, DOUBLE, P, P, I, INT32, I, INT32, I, DOUBLE, ct.POINTER(P), P, ct.c_size_t,
+    ]
+    lib.weft_create_hierarchical_plan.restype = I
+
+    lib.weft_plan_jacobian_ops.argtypes = [
+        P, I, DOUBLE, DOUBLE,
+        ct.POINTER(ct.c_double), DOUBLE, DOUBLE,
+        P, ct.c_size_t,
+    ]
+    lib.weft_plan_jacobian_ops.restype = I
+
+    lib.weft_eval_low_rank_objective_callback.argtypes = [
+        WEFT_EVAL_CB, P, I, I,
+        DOUBLE, DOUBLE, P, P, I, P, I, DOUBLE, DOUBLE,
+        I, U64, ct.c_double,
+        ct.POINTER(ct.c_double), DOUBLE, P, ct.c_size_t,
+    ]
+    lib.weft_eval_low_rank_objective_callback.restype = I
+
+    lib.weft_eval_hierarchical_objective_callback.argtypes = [
+        WEFT_EVAL_CB, P, I, I,
+        DOUBLE, DOUBLE, P, P, I, INT32, I, INT32, I, DOUBLE, DOUBLE,
+        I, U64, ct.c_double, ct.c_double,
+        ct.POINTER(ct.c_double), DOUBLE, P, ct.c_size_t,
+    ]
+    lib.weft_eval_hierarchical_objective_callback.restype = I
+
+    lib.weft_warmup_refit_stan.argtypes = [
+        P, P, P, P, P, I, DOUBLE,
+        ct.POINTER(WeftWarmupRefitConfig), ct.POINTER(P), DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_warmup_refit_stan.restype = I
+
+    lib.weft_warmup_refit_callback.argtypes = [
+        P, WEFT_EVAL_CB, P, DOUBLE,
+        ct.POINTER(WeftWarmupRefitConfig), ct.POINTER(P), DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_warmup_refit_callback.restype = I
+
+    lib.weft_refit_trajectory_plan.argtypes = [
+        P, I, I, DOUBLE, DOUBLE, I,
+        ct.POINTER(P), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_refit_trajectory_plan.restype = I
+
+    lib.weft_sample_gist_stan.argtypes = [
+        P, P, P, P, P, I, DOUBLE,
+        ct.POINTER(WeftGistConfig), DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_sample_gist_stan.restype = I
+
+    lib.weft_sample_gist_callback.argtypes = [
+        P, WEFT_EVAL_CB, P, DOUBLE,
+        ct.POINTER(WeftGistConfig), DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_sample_gist_callback.restype = I
+
+    lib.weft_create_woodbury_plan.argtypes = [
+        I, I, DOUBLE, DOUBLE, P, P,
+        I, INT32, I, INT32,
+        DOUBLE, I, P, DOUBLE,
+        I, DOUBLE,
+        ct.POINTER(P), P, ct.c_size_t,
+    ]
+    lib.weft_create_woodbury_plan.restype = I
+
+    lib.weft_woodbury_capacitance_cholesky.argtypes = [
+        P, I, DOUBLE, I, DOUBLE, P, ct.c_size_t,
+    ]
+    lib.weft_woodbury_capacitance_cholesky.restype = I
+
+    lib.weft_gist_involution_check_callback.argtypes = [
+        WEFT_EVAL_CB, P, I,
+        DOUBLE, DOUBLE, I, ct.c_double,
+        DOUBLE, DOUBLE,
+        ct.POINTER(ct.c_double), ct.POINTER(ct.c_double),
+        ct.POINTER(I), ct.POINTER(I),
+        P, ct.c_size_t,
+    ]
+    lib.weft_gist_involution_check_callback.restype = I
+
+    return lib
+
+
+def load_kernel(path=None):
+    libpath = Path(path) if path is not None else library_path("kernel")
+    return _cached_kernel(str(libpath.resolve()))
+
+
+class NativePlan:
+    """RAII wrapper around an opaque WeftPlan pointer owned by weftmc._native.kernel."""
+
+    def __init__(self, kernel_lib, ptr: int, dimension: int, diagnostics: dict):
+        self._lib = kernel_lib
+        self._ptr = ct.c_void_p(ptr)
+        self.dimension = dimension
+        self.diagnostics = diagnostics
+
+    @property
+    def ptr(self) -> ct.c_void_p:
+        if not self._ptr:
+            raise RuntimeError("NativePlan has already been freed")
+        return self._ptr
+
+    def forward(self, z: np.ndarray) -> np.ndarray:
+        z_arr = np.ascontiguousarray(z, dtype=np.float64)
+        single = z_arr.ndim == 1
+        if single:
+            z_arr = z_arr[None, :]
+        if z_arr.ndim != 2 or z_arr.shape[1] != self.dimension:
+            raise ValueError("Invalid latent batch shape")
+        out = np.empty_like(z_arr)
+        err = ct.create_string_buffer(2048)
+        rc = self._lib.weft_plan_forward(
+            self.ptr, z_arr.shape[0], self.dimension, z_arr, out, err, len(err)
+        )
+        if rc != 0:
+            raise FloatingPointError(err.value.decode(errors="replace"))
+        return out[0] if single else out
+
+    def inverse(self, q: np.ndarray) -> np.ndarray:
+        q_arr = np.ascontiguousarray(q, dtype=np.float64)
+        single = q_arr.ndim == 1
+        if single:
+            q_arr = q_arr[None, :]
+        if q_arr.ndim != 2 or q_arr.shape[1] != self.dimension:
+            raise ValueError("Invalid physical batch shape")
+        out = np.empty_like(q_arr)
+        err = ct.create_string_buffer(2048)
+        rc = self._lib.weft_plan_inverse(
+            self.ptr, q_arr.shape[0], self.dimension, q_arr, out, err, len(err)
+        )
+        if rc != 0:
+            raise FloatingPointError(err.value.decode(errors="replace"))
+        return out[0] if single else out
+
+    def jacobian_ops(self, z: np.ndarray, phys_grad: np.ndarray):
+        z_arr = np.ascontiguousarray(z, dtype=np.float64).ravel()
+        g_arr = np.ascontiguousarray(phys_grad, dtype=np.float64).ravel()
+        if len(z_arr) != self.dimension or len(g_arr) != self.dimension:
+            raise ValueError("Invalid vector length for jacobian_ops")
+        logdet = ct.c_double()
+        pullback = np.empty(self.dimension, dtype=np.float64)
+        logdet_grad = np.empty(self.dimension, dtype=np.float64)
+        err = ct.create_string_buffer(2048)
+        rc = self._lib.weft_plan_jacobian_ops(
+            self.ptr, self.dimension, z_arr, g_arr,
+            ct.byref(logdet), pullback, logdet_grad, err, len(err),
+        )
+        if rc != 0:
+            raise FloatingPointError(err.value.decode(errors="replace"))
+        return float(logdet.value), pullback, logdet_grad
+
+    def capacitance_cholesky(self, h: np.ndarray, r_woodbury: int) -> np.ndarray:
+        h_arr = np.ascontiguousarray(h, dtype=np.float64).ravel()
+        r = int(r_woodbury)
+        out_l = np.zeros((r, r), dtype=np.float64)
+        if r == 0:
+            return out_l
+        err = ct.create_string_buffer(2048)
+        rc = self._lib.weft_woodbury_capacitance_cholesky(
+            self.ptr, len(h_arr), h_arr, r, out_l, err, len(err)
+        )
+        if rc != 0:
+            raise FloatingPointError(err.value.decode(errors="replace"))
+        return out_l
+
+    def stein_summary(self) -> dict[str, np.ndarray]:
+        d = self.dimension
+        max_rank = min(128, d)
+        actual_rank = I(0)
+        mean = np.empty(d, dtype=np.float64)
+        diag = np.empty(d, dtype=np.float64)
+        dirs = np.empty((max_rank, d), dtype=np.float64) if max_rank > 0 else np.empty((0, d), dtype=np.float64)
+        mults = np.empty(max_rank, dtype=np.float64) if max_rank > 0 else np.empty(0, dtype=np.float64)
+        marg_sd = np.empty(d, dtype=np.float64)
+        cond_sd = np.empty(d, dtype=np.float64)
+        gauss_res = np.empty(d, dtype=np.float64)
+        trans_res = np.empty(d, dtype=np.float64)
+        err = ct.create_string_buffer(2048)
+        rc = self._lib.weft_plan_get_stein_summary(
+            self.ptr,
+            d,
+            max_rank,
+            ct.byref(actual_rank),
+            mean,
+            diag,
+            dirs.ctypes.data if max_rank > 0 else None,
+            mults.ctypes.data if max_rank > 0 else None,
+            marg_sd,
+            cond_sd,
+            gauss_res,
+            trans_res,
+            err,
+            len(err),
+        )
+        if rc != 0:
+            raise FloatingPointError(err.value.decode(errors="replace"))
+        r = int(actual_rank.value)
+        return {
+            "mean": mean,
+            "basis_diagonal": diag,
+            "basis_directions": dirs[:r].copy(),
+            "basis_multipliers": mults[:r].copy(),
+            "marginal_scales": marg_sd,
+            "conditional_scales": cond_sd,
+            "gaussian_score_residual_ms": gauss_res,
+            "transport_score_residual_ms": trans_res,
+        }
+
+    def close(self):
+        if getattr(self, "_ptr", None) and self._ptr.value:
+            self._lib.weft_free_plan(self._ptr)
+            self._ptr = ct.c_void_p(None)
+
+    def __del__(self):
+        self.close()
+
+
+class StanTarget:
+    """Positive log density and score in Stan's unconstrained coordinates."""
+
+    def __init__(self, library, data, *, seed=12345, batch=None):
+        import bridgestan
+        self.model = bridgestan.StanModel(library, data=data, seed=seed, warn=False)
+        self._library = self.model.lib_path
+        self._data = data
+        self._seed = seed
+        self._workers = [self.model]
+        self.supports_threads = "STAN_THREADS=true" in self.model.model_info()
+        self.dimension = self.model.param_unc_num()
+        if self.dimension < 1:
+            raise ValueError("Expected a positive number of unconstrained coordinates")
+        self.batch = batch or load_batch()
+        self.lp_calls = 0
+        self.score_calls = 0
+        self.invalid_pilot = 0
+        self.sensitivity_density = False
+
+    def worker_models(self, threads: int | str = "auto", *, need_grad: bool = True):
+        """Return a ctypes pointer array of independent BridgeStan model handles."""
+        import bridgestan
+        n_req = resolve_threads(threads)
+        if n_req > 1 and need_grad and not self.supports_threads:
+            if isinstance(threads, int):
+                raise ValueError(
+                    "BridgeStan model was compiled with STAN_THREADS=false; "
+                    "recompile with make_args=['STAN_THREADS=true'] for multi-threaded gradients"
+                )
+            n_req = 1
+        while len(self._workers) < n_req:
+            self._workers.append(
+                bridgestan.StanModel(self._library, data=self._data, seed=self._seed, warn=False)
+            )
+        arr_type = P * n_req
+        return n_req, arr_type(*(w.model for w in self._workers[:n_req]))
+
+    def record_native_counts(self, counts: WeftEvalCounts):
+        self.score_calls += int(counts.grad_calls)
+        self.lp_calls += int(counts.lp_calls)
+        self.invalid_pilot += int(counts.invalid_calls)
+
+    def select_density(self, starts):
+        """Detect solvers whose floating-point path depends on autodiff."""
+        self.sensitivity_density = False
+        fast = self.evaluate(starts, strict=False)
+        exact, _ = self.evaluate(starts, score=True, strict=False)
+        finite = np.isfinite(fast) & np.isfinite(exact)
+        delta = abs(fast[finite] - exact[finite])
+        tolerance = 64 * np.finfo(float).eps * (1 + abs(exact[finite]))
+        self.sensitivity_density = bool(
+            np.any(delta > tolerance) or np.any(np.isfinite(fast) != np.isfinite(exact))
+        )
+        return dict(
+            sensitivity_density=self.sensitivity_density,
+            max_start_difference=float(delta.max(initial=0.0)),
+            nonfinite_value_only_starts=int((~np.isfinite(fast)).sum()),
+        )
+
+    def evaluate(self, x, *, score=False, strict=True):
+        x = np.ascontiguousarray(x, dtype=float)
+        if x.ndim != 2 or x.shape[1] != self.dimension or not np.isfinite(x).all():
+            raise ValueError("Expected a finite batch in unconstrained coordinates")
+        n, d = x.shape
+        m = self.model
+        lp = np.empty(n)
+        need_gradient = score or self.sensitivity_density
+        grad = np.empty_like(x) if need_gradient else None
+        error = ct.create_string_buffer(2048)
+        if need_gradient:
+            self.score_calls += n
+        else:
+            self.lp_calls += n
+        failure = self.batch.batch_logp(
+            m.model,
+            m.stanlib.bs_log_density,
+            m.stanlib.bs_log_density_gradient,
+            m.stanlib.bs_free_error_msg,
+            n,
+            d,
+            x,
+            lp,
+            grad.ctypes.data if need_gradient else None,
+            strict,
+            error,
+            len(error),
+        )
+        if failure:
+            raise FloatingPointError(
+                f"Stan density at row {failure - 1}: {error.value.decode(errors='replace')}"
+            )
+        if not strict:
+            self.invalid_pilot += int(np.count_nonzero(~np.isfinite(lp)))
+        return (lp, grad) if score else lp
+
+    def transform(self, x, *, inverse=False, outputs=False, seed=1):
+        """Convert a batch. Full forward output includes generated quantities."""
+        m = self.model
+        if inverse and outputs:
+            raise ValueError("Stan unconstraining accepts parameter columns only")
+        x = np.ascontiguousarray(x, dtype=float)
+        native = self.dimension
+        physical = m.param_num(include_tp=outputs, include_gq=outputs)
+        source, dest = (physical, native) if inverse else (native, physical)
+        if x.ndim < 1 or x.shape[-1] != source or not np.isfinite(x).all():
+            raise ValueError("Invalid transform input")
+        count = x.size // source
+        result = np.empty((*x.shape[:-1], dest))
+        error = ct.create_string_buffer(2048)
+        rng = m.new_rng(seed) if outputs else None
+        failure = self.batch.batch_transform(
+            m.model,
+            m.stanlib.bs_param_constrain,
+            m.stanlib.bs_param_unconstrain,
+            m.stanlib.bs_free_error_msg,
+            inverse,
+            outputs,
+            outputs,
+            rng.ptr if rng else None,
+            count,
+            source,
+            dest,
+            x,
+            result,
+            error,
+            len(error),
+        )
+        if failure:
+            raise FloatingPointError(
+                f"Stan transform at row {failure - 1}: {error.value.decode(errors='replace')}"
+            )
+        return result
+
+
+class PythonTargetAdapter:
+    """Bridge a custom Python target.evaluate(x, *, score=False, strict=True) into C++."""
+
+    def __init__(self, target, dimension: int):
+        if dimension < 1:
+            raise ValueError("Target dimension must be positive")
+        if hasattr(target, "dimension") and int(target.dimension) != dimension:
+            raise ValueError("starts dimension does not match target.dimension")
+        self.target = target
+        self.dimension = int(dimension)
+        self.lp_calls = 0
+        self.score_calls = 0
+        self.invalid_pilot = 0
+        self.fatal_exception: BaseException | None = None
+        self.callback = WEFT_EVAL_CB(self._eval_trampoline)
+
+    def validate_starts(self, starts: np.ndarray) -> dict:
+        lp_only = np.asarray(self.target.evaluate(starts, score=False, strict=True), dtype=float)
+        self.lp_calls += len(starts)
+        lp_grad_out = self.target.evaluate(starts, score=True, strict=True)
+        self.score_calls += len(starts)
+        if not isinstance(lp_grad_out, tuple) or len(lp_grad_out) != 2:
+            raise ValueError("target.evaluate(x, score=True) must return (log_density, gradient)")
+        lp_grad = np.asarray(lp_grad_out[0], dtype=float)
+        grad = np.asarray(lp_grad_out[1], dtype=float)
+        if lp_only.shape != (len(starts),) or lp_grad.shape != (len(starts),) or grad.shape != starts.shape:
+            raise ValueError("target.evaluate returned invalid array shapes")
+        if not (np.isfinite(lp_only).all() and np.isfinite(lp_grad).all() and np.isfinite(grad).all()):
+            raise ValueError("Every starting point must have finite log density and gradient")
+        diff = np.abs(lp_only - lp_grad)
+        tol = 1e-8 * np.maximum(1.0, np.abs(lp_grad))
+        if np.any(diff > tol):
+            raise ValueError(
+                "target.evaluate(x, score=False) and target.evaluate(x, score=True) "
+                "must return identical additive constants"
+            )
+        return {"max_start_difference": float(diff.max(initial=0.0))}
+
+    def record_native_counts(self, counts: WeftEvalCounts):
+        self.score_calls += int(counts.grad_calls)
+        self.lp_calls += int(counts.lp_calls)
+        self.invalid_pilot += int(counts.invalid_calls)
+
+    def reraise_if_fatal(self):
+        if self.fatal_exception is not None:
+            exc = self.fatal_exception
+            self.fatal_exception = None
+            raise exc
+
+    def _eval_trampoline(self, _ctx, n, d, x_ptr, need_grad, lp_ptr, grad_ptr, err_ptr, err_len):
+        try:
+            x = np.ctypeslib.as_array(x_ptr, shape=(n, d)).copy()
+            if need_grad:
+                lp, grad = self.target.evaluate(x, score=True, strict=False)
+                lp_arr = np.ascontiguousarray(lp, dtype=np.float64)
+                grad_arr = np.ascontiguousarray(grad, dtype=np.float64)
+                if lp_arr.shape != (n,) or grad_arr.shape != (n, d):
+                    raise ValueError(
+                        f"target.evaluate(score=True) returned shapes {lp_arr.shape}, {grad_arr.shape}; "
+                        f"expected ({n},), ({n}, {d})"
+                    )
+                ct.memmove(lp_ptr, lp_arr.ctypes.data, n * 8)
+                ct.memmove(grad_ptr, grad_arr.ctypes.data, n * d * 8)
+            else:
+                lp = self.target.evaluate(x, score=False, strict=False)
+                lp_arr = np.ascontiguousarray(lp, dtype=np.float64)
+                if lp_arr.shape != (n,):
+                    raise ValueError(
+                        f"target.evaluate(score=False) returned shape {lp_arr.shape}; expected ({n},)"
+                    )
+                ct.memmove(lp_ptr, lp_arr.ctypes.data, n * 8)
+            return 0
+        except FloatingPointError as exc:
+            msg = str(exc).encode("utf-8", errors="replace")[: max(0, err_len - 1)]
+            if err_ptr and err_len > 0:
+                ct.memmove(err_ptr, msg + b"\x00", len(msg) + 1)
+            return -1
+        except BaseException as exc:
+            self.fatal_exception = exc
+            msg = f"{type(exc).__name__}: {exc}".encode("utf-8", errors="replace")[
+                : max(0, err_len - 1)
+            ]
+            if err_ptr and err_len > 0:
+                ct.memmove(err_ptr, msg + b"\x00", len(msg) + 1)
+            return 1

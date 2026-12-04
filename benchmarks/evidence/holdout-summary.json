@@ -1,0 +1,1025 @@
+{
+  "primary_baseline": "stan_dense",
+  "wins": 4,
+  "wins_by_baseline": {
+    "stan_dense": 4,
+    "stan_pathfinder_dense": 3,
+    "stan_diag": 5
+  },
+  "median_ess_per_second_ratio_by_baseline": {
+    "stan_dense": 2.0636915575247077,
+    "stan_pathfinder_dense": 1.7854749924803677,
+    "stan_diag": 3.5398299213792557
+  },
+  "weftmc_kernel_counts": {
+    "variational_mtm": 8,
+    "nuts": 4
+  },
+  "denominator": 6,
+  "cases": {
+    "kilpisjarvi_mod-kilpisjarvi": {
+      "win": true,
+      "wins_by_baseline": {
+        "stan_dense": true,
+        "stan_pathfinder_dense": true,
+        "stan_diag": true
+      },
+      "repetitions": [
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 0.11027725005988032,
+            "wall_seconds": 0.11027725005988032,
+            "passed": true,
+            "min_ess": 5378.005394565159,
+            "max_rhat": 1.0004712705168974,
+            "max_reference_z": 0.4516366276262749,
+            "failed": [],
+            "ess_per_second": 48768.040476570764,
+            "ess_per_gradient": 0.10740973426333451,
+            "ess_per_eval": 0.060959912431878205,
+            "production_kernel": "variational_mtm",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 4.018,
+            "wall_seconds": 4.367975500063039,
+            "passed": true,
+            "min_ess": 2471.691623399898,
+            "max_rhat": 1.0014546665601065,
+            "max_reference_z": 1.4092048534436998,
+            "failed": [],
+            "ess_per_second": 615.1547096565203,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 5.525,
+            "wall_seconds": 5.694536166964099,
+            "passed": false,
+            "min_ess": 1305.6543089187792,
+            "max_rhat": 1.0016346784039774,
+            "max_reference_z": 0.7685365214313433,
+            "failed": [
+              "max_depth"
+            ],
+            "ess_per_second": 236.31752197624962,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 8.31,
+            "wall_seconds": 8.468011707998812,
+            "passed": false,
+            "min_ess": 2151.015080772394,
+            "max_rhat": 1.0017566804530385,
+            "max_reference_z": 1.0910625761095654,
+            "failed": [
+              "max_depth"
+            ],
+            "ess_per_second": 258.8465801170149,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 79.27768366400225
+            },
+            "stan_pathfinder_dense": {
+              "win": true,
+              "ess_per_second_ratio": 206.36658707631526
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 188.4051952879754
+            }
+          },
+          "win": true,
+          "ratio": 79.27768366400225
+        },
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 0.7761317909462377,
+            "wall_seconds": 0.7761317909462377,
+            "passed": true,
+            "min_ess": 3885.936371649197,
+            "max_rhat": 1.001390602967935,
+            "max_reference_z": 1.0815160827111598,
+            "failed": [],
+            "ess_per_second": 5006.799640189425,
+            "ess_per_gradient": 0.029052643801347217,
+            "ess_per_eval": 0.028188577647885075,
+            "production_kernel": "nuts",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 4.712,
+            "wall_seconds": 4.873450374929234,
+            "passed": true,
+            "min_ess": 2393.9887204641673,
+            "max_rhat": 1.0021010543619453,
+            "max_reference_z": 0.6926756139282608,
+            "failed": [],
+            "ess_per_second": 508.0621223395941,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 4.978000000000001,
+            "wall_seconds": 5.143631540937349,
+            "passed": false,
+            "min_ess": 1701.573824645878,
+            "max_rhat": 1.0017216218520664,
+            "max_reference_z": 2.259476869214907,
+            "failed": [
+              "max_depth"
+            ],
+            "ess_per_second": 341.81876750620285,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 8.841,
+            "wall_seconds": 8.992338167037815,
+            "passed": false,
+            "min_ess": 2219.1553102409366,
+            "max_rhat": 1.0007182738588918,
+            "max_reference_z": 0.9965267386326944,
+            "failed": [
+              "max_depth"
+            ],
+            "ess_per_second": 251.0072740912721,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 9.854699691316148
+            },
+            "stan_pathfinder_dense": {
+              "win": true,
+              "ess_per_second_ratio": 14.647527041061515
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 19.9468308570565
+            }
+          },
+          "win": true,
+          "ratio": 9.854699691316148
+        }
+      ]
+    },
+    "nes_logit_data-nes_logit_model": {
+      "win": true,
+      "wins_by_baseline": {
+        "stan_dense": true,
+        "stan_pathfinder_dense": true,
+        "stan_diag": true
+      },
+      "repetitions": [
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 0.23478750011418015,
+            "wall_seconds": 0.23478750011418015,
+            "passed": true,
+            "min_ess": 6759.972263003967,
+            "max_rhat": 1.000017343402661,
+            "max_reference_z": 0.782346244912195,
+            "failed": [],
+            "ess_per_second": 28791.87460881225,
+            "ess_per_gradient": 0.3340732524340977,
+            "ess_per_eval": 0.20577675757218858,
+            "production_kernel": "variational_mtm",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 0.40800000000000003,
+            "wall_seconds": 0.7315369169227779,
+            "passed": true,
+            "min_ess": 5363.207749842166,
+            "max_rhat": 1.0004564210185096,
+            "max_reference_z": 0.9005623551796147,
+            "failed": [],
+            "ess_per_second": 13145.117033926876,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 0.356,
+            "wall_seconds": 0.5770369999809191,
+            "passed": true,
+            "min_ess": 4990.685701068828,
+            "max_rhat": 1.0008756389696463,
+            "max_reference_z": 0.9740912401215897,
+            "failed": [],
+            "ess_per_second": 14018.780059182101,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 0.7109999999999999,
+            "wall_seconds": 0.9028699160553515,
+            "passed": true,
+            "min_ess": 1602.5647021465861,
+            "max_rhat": 1.002395521670453,
+            "max_reference_z": 1.5323522639181026,
+            "failed": [],
+            "ess_per_second": 2253.9587934551146,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 2.190309491692002
+            },
+            "stan_pathfinder_dense": {
+              "win": true,
+              "ess_per_second_ratio": 2.053807427412629
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 12.77391347721886
+            }
+          },
+          "win": true,
+          "ratio": 2.190309491692002
+        },
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 0.23451766604557633,
+            "wall_seconds": 0.23451766604557633,
+            "passed": true,
+            "min_ess": 6176.184502260982,
+            "max_rhat": 1.0002138546635118,
+            "max_reference_z": 1.5573394173110195,
+            "failed": [],
+            "ess_per_second": 26335.689785778006,
+            "ess_per_gradient": 0.28483994383899747,
+            "ess_per_eval": 0.1800689379358285,
+            "production_kernel": "variational_mtm",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 0.376,
+            "wall_seconds": 0.5178481250768527,
+            "passed": true,
+            "min_ess": 4966.792176625909,
+            "max_rhat": 1.0006334914330246,
+            "max_reference_z": 1.2391262977447124,
+            "failed": [],
+            "ess_per_second": 13209.553661239119,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 0.34,
+            "wall_seconds": 0.5182907501002774,
+            "passed": true,
+            "min_ess": 4362.453504880118,
+            "max_rhat": 1.0005426565878306,
+            "max_reference_z": 0.7762635882120632,
+            "failed": [],
+            "ess_per_second": 12830.745602588582,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 0.736,
+            "wall_seconds": 0.9135496250819415,
+            "passed": true,
+            "min_ess": 1785.59122344729,
+            "max_rhat": 1.0025072988371204,
+            "max_reference_z": 0.46397997737408186,
+            "failed": [],
+            "ess_per_second": 2426.075031857731,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 1.9936850601587695
+            },
+            "stan_pathfinder_dense": {
+              "win": true,
+              "ess_per_second_ratio": 2.0525455496884626
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 10.855265991345634
+            }
+          },
+          "win": true,
+          "ratio": 1.9936850601587695
+        }
+      ]
+    },
+    "dogs-dogs_hierarchical": {
+      "win": false,
+      "wins_by_baseline": {
+        "stan_dense": false,
+        "stan_pathfinder_dense": false,
+        "stan_diag": false
+      },
+      "repetitions": [
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 4.107049332931638,
+            "wall_seconds": 4.107049332931638,
+            "passed": true,
+            "min_ess": 4423.944845280194,
+            "max_rhat": 1.0006727126869057,
+            "max_reference_z": 0.4253078560929044,
+            "failed": [],
+            "ess_per_second": 1077.1589252185472,
+            "ess_per_gradient": 0.04192080853285001,
+            "ess_per_eval": 0.04035304654048758,
+            "production_kernel": "nuts",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 2.063,
+            "wall_seconds": 2.2307143750367686,
+            "passed": true,
+            "min_ess": 5079.443895931459,
+            "max_rhat": 1.0002053868901104,
+            "max_reference_z": 0.6427604791549296,
+            "failed": [],
+            "ess_per_second": 2462.163788624071,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 2.0839999999999996,
+            "wall_seconds": 2.45264200004749,
+            "passed": true,
+            "min_ess": 4425.269958970041,
+            "max_rhat": 1.0005667442403936,
+            "max_reference_z": 0.6221704963430497,
+            "failed": [],
+            "ess_per_second": 2123.4500762812104,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 2.423,
+            "wall_seconds": 2.634628125000745,
+            "passed": true,
+            "min_ess": 3201.4205308736045,
+            "max_rhat": 1.0008302597120087,
+            "max_reference_z": 1.5885385179906342,
+            "failed": [],
+            "ess_per_second": 1321.2631163324822,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": false,
+              "ess_per_second_ratio": 0.4374846751444164
+            },
+            "stan_pathfinder_dense": {
+              "win": false,
+              "ess_per_second_ratio": 0.5072683070114704
+            },
+            "stan_diag": {
+              "win": false,
+              "ess_per_second_ratio": 0.81524937153206
+            }
+          },
+          "win": false,
+          "ratio": 0.4374846751444164
+        },
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 1.1462545420508832,
+            "wall_seconds": 1.1462545420508832,
+            "passed": true,
+            "min_ess": 5145.785519807964,
+            "max_rhat": 1.0003269657117817,
+            "max_reference_z": 0.8241847159808249,
+            "failed": [],
+            "ess_per_second": 4489.217125021031,
+            "ess_per_gradient": 0.2548049279429544,
+            "ess_per_eval": 0.1568311090734194,
+            "production_kernel": "variational_mtm",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 2.2720000000000002,
+            "wall_seconds": 2.456883165985346,
+            "passed": true,
+            "min_ess": 4406.803663401142,
+            "max_rhat": 1.000903775516718,
+            "max_reference_z": 0.14768469221407216,
+            "failed": [],
+            "ess_per_second": 1939.6142884688124,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 1.999,
+            "wall_seconds": 2.265343000064604,
+            "passed": true,
+            "min_ess": 4804.287620664706,
+            "max_rhat": 1.0003891631832385,
+            "max_reference_z": 0.9714879377989881,
+            "failed": [],
+            "ess_per_second": 2403.3454830738897,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 2.3409999999999997,
+            "wall_seconds": 2.438671041978523,
+            "passed": true,
+            "min_ess": 3165.8945037705917,
+            "max_rhat": 1.0003886667400068,
+            "max_reference_z": 1.0985972986544432,
+            "failed": [],
+            "ess_per_second": 1352.3684339045674,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 2.3144896135844353
+            },
+            "stan_pathfinder_dense": {
+              "win": true,
+              "ess_per_second_ratio": 1.8679033691316416
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 3.319522263662819
+            }
+          },
+          "win": true,
+          "ratio": 2.3144896135844353
+        }
+      ]
+    },
+    "radon_mn-radon_pooled": {
+      "win": true,
+      "wins_by_baseline": {
+        "stan_dense": true,
+        "stan_pathfinder_dense": true,
+        "stan_diag": true
+      },
+      "repetitions": [
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 0.7389709169510752,
+            "wall_seconds": 0.7389709169510752,
+            "passed": true,
+            "min_ess": 4314.936433178856,
+            "max_rhat": 1.0011581058159094,
+            "max_reference_z": 1.8347819330617856,
+            "failed": [],
+            "ess_per_second": 5839.11536191692,
+            "ess_per_gradient": 0.1746018869897971,
+            "ess_per_eval": 0.1155920713970065,
+            "production_kernel": "variational_mtm",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 1.852,
+            "wall_seconds": 1.9840753329917789,
+            "passed": true,
+            "min_ess": 5957.991904394104,
+            "max_rhat": 1.000385643891309,
+            "max_reference_z": 1.262713350859419,
+            "failed": [],
+            "ess_per_second": 3217.058263711719,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 1.5599999999999998,
+            "wall_seconds": 1.730448207934387,
+            "passed": true,
+            "min_ess": 6048.463367401316,
+            "max_rhat": 1.0005142796998203,
+            "max_reference_z": 2.1827453907991674,
+            "failed": [],
+            "ess_per_second": 3877.220107308536,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 1.922,
+            "wall_seconds": 2.2376390830613673,
+            "passed": true,
+            "min_ess": 4996.530908894484,
+            "max_rhat": 1.0007620303008777,
+            "max_reference_z": 2.3571257728865938,
+            "failed": [],
+            "ess_per_second": 2599.6518776766306,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 1.8150480604538295
+            },
+            "stan_pathfinder_dense": {
+              "win": true,
+              "ess_per_second_ratio": 1.506005643298461
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 2.2461143401767596
+            }
+          },
+          "win": true,
+          "ratio": 1.8150480604538295
+        },
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 0.6955886249197647,
+            "wall_seconds": 0.6955886249197647,
+            "passed": true,
+            "min_ess": 6665.721844626606,
+            "max_rhat": 1.000701283384584,
+            "max_reference_z": 1.4625133435882183,
+            "failed": [],
+            "ess_per_second": 9582.850561127978,
+            "ess_per_gradient": 0.28773728069699583,
+            "ess_per_eval": 0.18628701147578688,
+            "production_kernel": "variational_mtm",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 1.887,
+            "wall_seconds": 1.9876618749694899,
+            "passed": true,
+            "min_ess": 5257.719700004336,
+            "max_rhat": 1.0011665300964727,
+            "max_reference_z": 0.8851873504709811,
+            "failed": [],
+            "ess_per_second": 2786.2849496578356,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 1.529,
+            "wall_seconds": 1.7239710000576451,
+            "passed": true,
+            "min_ess": 5890.689942058237,
+            "max_rhat": 1.0008609793489078,
+            "max_reference_z": 1.2503687172195503,
+            "failed": [],
+            "ess_per_second": 3852.642211941293,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 1.9340000000000002,
+            "wall_seconds": 2.1134810000658035,
+            "passed": true,
+            "min_ess": 4928.870977555754,
+            "max_rhat": 1.0001006004270465,
+            "max_reference_z": 0.9411372662911893,
+            "failed": [],
+            "ess_per_second": 2548.5372169367906,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 3.4392930853338535
+            },
+            "stan_pathfinder_dense": {
+              "win": true,
+              "ess_per_second_ratio": 2.487345056705723
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 3.7601375790956926
+            }
+          },
+          "win": true,
+          "ratio": 3.4392930853338535
+        }
+      ]
+    },
+    "earnings-logearn_interaction_z": {
+      "win": true,
+      "wins_by_baseline": {
+        "stan_dense": true,
+        "stan_pathfinder_dense": false,
+        "stan_diag": true
+      },
+      "repetitions": [
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 1.2469993330305442,
+            "wall_seconds": 1.2469993330305442,
+            "passed": true,
+            "min_ess": 5736.877244009437,
+            "max_rhat": 1.0005243363543836,
+            "max_reference_z": 2.372419844206425,
+            "failed": [],
+            "ess_per_second": 4600.545559288536,
+            "ess_per_gradient": 0.16616107408936562,
+            "ess_per_eval": 0.07893554093411262,
+            "production_kernel": "variational_mtm",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 2.749,
+            "wall_seconds": 3.1181363340001553,
+            "passed": true,
+            "min_ess": 5927.220917456549,
+            "max_rhat": 1.000545069246548,
+            "max_reference_z": 1.1239438896647755,
+            "failed": [],
+            "ess_per_second": 2156.1371107517457,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 2.293,
+            "wall_seconds": 2.4991791669745,
+            "passed": true,
+            "min_ess": 6194.223264002097,
+            "max_rhat": 1.0005483690644235,
+            "max_reference_z": 2.4780917124656496,
+            "failed": [],
+            "ess_per_second": 2701.3620863506744,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 5.191,
+            "wall_seconds": 5.3528031669557095,
+            "passed": true,
+            "min_ess": 3949.357469030316,
+            "max_rhat": 1.001021363726979,
+            "max_reference_z": 2.0590878118642304,
+            "failed": [],
+            "ess_per_second": 760.8086050915655,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 2.1336980548906457
+            },
+            "stan_pathfinder_dense": {
+              "win": true,
+              "ess_per_second_ratio": 1.7030466158290938
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 6.046915779474981
+            }
+          },
+          "win": true,
+          "ratio": 2.1336980548906457
+        },
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 1.2268419170286506,
+            "wall_seconds": 1.2268419170286506,
+            "passed": true,
+            "min_ess": 2781.261108275863,
+            "max_rhat": 1.0004860112366467,
+            "max_reference_z": 1.7244152937257602,
+            "failed": [],
+            "ess_per_second": 2267.0085441912006,
+            "ess_per_gradient": 0.07773011118403239,
+            "ess_per_eval": 0.057467634528501,
+            "production_kernel": "variational_mtm",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 2.6870000000000003,
+            "wall_seconds": 2.8154015839099884,
+            "passed": true,
+            "min_ess": 5723.0070290173135,
+            "max_rhat": 1.001279685216906,
+            "max_reference_z": 0.6148467214248193,
+            "failed": [],
+            "ess_per_second": 2129.8872456335366,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 2.2969999999999997,
+            "wall_seconds": 2.4936492500128224,
+            "passed": true,
+            "min_ess": 6260.924980087651,
+            "max_rhat": 1.0010385565228823,
+            "max_reference_z": 2.0858342897879094,
+            "failed": [],
+            "ess_per_second": 2725.696552062539,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 5.168,
+            "wall_seconds": 5.315055166953243,
+            "passed": true,
+            "min_ess": 4385.625473650239,
+            "max_rhat": 1.0012892633269193,
+            "max_reference_z": 1.3646805781860827,
+            "failed": [],
+            "ess_per_second": 848.6117402573991,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": true,
+              "ess_per_second_ratio": 1.0643796045254392
+            },
+            "stan_pathfinder_dense": {
+              "win": false,
+              "ess_per_second_ratio": 0.8317171412480789
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 2.6714319831393993
+            }
+          },
+          "win": true,
+          "ratio": 1.0643796045254392
+        }
+      ]
+    },
+    "mesquite-mesquite": {
+      "win": false,
+      "wins_by_baseline": {
+        "stan_dense": false,
+        "stan_pathfinder_dense": false,
+        "stan_diag": true
+      },
+      "repetitions": [
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 0.9487451669992879,
+            "wall_seconds": 0.9487451669992879,
+            "passed": true,
+            "min_ess": 3206.60095503205,
+            "max_rhat": 1.001866812555527,
+            "max_reference_z": 2.3577448349304593,
+            "failed": [],
+            "ess_per_second": 3379.8337705096915,
+            "ess_per_gradient": 0.02348091676331666,
+            "ess_per_eval": 0.022796497668396937,
+            "production_kernel": "nuts",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 1.1669999999999998,
+            "wall_seconds": 1.4724039579741657,
+            "passed": true,
+            "min_ess": 5301.276056100275,
+            "max_rhat": 1.0014741947946832,
+            "max_reference_z": 3.0614510666551307,
+            "failed": [],
+            "ess_per_second": 4542.653004370416,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 0.30000000000000004,
+            "wall_seconds": 0.4036879580235109,
+            "passed": true,
+            "min_ess": 5604.392610389463,
+            "max_rhat": 1.0008535988117115,
+            "max_reference_z": 1.82277893944246,
+            "failed": [],
+            "ess_per_second": 18681.308701298207,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 2.585,
+            "wall_seconds": 2.678552499972284,
+            "passed": true,
+            "min_ess": 4376.092392635382,
+            "max_rhat": 1.00109317393976,
+            "max_reference_z": 2.069392040783606,
+            "failed": [],
+            "ess_per_second": 1692.8790687177493,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": false,
+              "ess_per_second_ratio": 0.7440219993158196
+            },
+            "stan_pathfinder_dense": {
+              "win": false,
+              "ess_per_second_ratio": 0.18092061025011696
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 1.9965004192943951
+            }
+          },
+          "win": false,
+          "ratio": 0.7440219993158196
+        },
+        {
+          "weftmc": {
+            "status": "ok",
+            "seconds": 0.9559521249029785,
+            "wall_seconds": 0.9559521249029785,
+            "passed": true,
+            "min_ess": 3150.242668734901,
+            "max_rhat": 1.0011425380819676,
+            "max_reference_z": 1.722633052213268,
+            "failed": [],
+            "ess_per_second": 3295.3979458486224,
+            "ess_per_gradient": 0.022734764686139365,
+            "ess_per_eval": 0.022081398161671758,
+            "production_kernel": "nuts",
+            "error": null
+          },
+          "stan_dense": {
+            "status": "ok",
+            "seconds": 1.158,
+            "wall_seconds": 1.2782396249240264,
+            "passed": true,
+            "min_ess": 5436.31889880837,
+            "max_rhat": 1.000840509189199,
+            "max_reference_z": 3.3149513450199097,
+            "failed": [],
+            "ess_per_second": 4694.575905706711,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_pathfinder_dense": {
+            "status": "ok",
+            "seconds": 0.30600000000000005,
+            "wall_seconds": 0.4064585840096697,
+            "passed": true,
+            "min_ess": 5889.759582243549,
+            "max_rhat": 1.0010899530304411,
+            "max_reference_z": 2.1431140504801287,
+            "failed": [],
+            "ess_per_second": 19247.58033412924,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "stan_diag": {
+            "status": "ok",
+            "seconds": 2.7279999999999998,
+            "wall_seconds": 2.856909541063942,
+            "passed": true,
+            "min_ess": 3934.177248501335,
+            "max_rhat": 1.0019262397199424,
+            "max_reference_z": 2.4147753127884486,
+            "failed": [],
+            "ess_per_second": 1442.147085227762,
+            "ess_per_gradient": null,
+            "ess_per_eval": null,
+            "production_kernel": null,
+            "error": null
+          },
+          "comparisons": {
+            "stan_dense": {
+              "win": false,
+              "ess_per_second_ratio": 0.7019586032984891
+            },
+            "stan_pathfinder_dense": {
+              "win": false,
+              "ess_per_second_ratio": 0.17121102438031235
+            },
+            "stan_diag": {
+              "win": true,
+              "ess_per_second_ratio": 2.285063693990805
+            }
+          },
+          "win": false,
+          "ratio": 0.7019586032984891
+        }
+      ]
+    }
+  }
+}

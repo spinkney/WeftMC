@@ -1,0 +1,2132 @@
+#pragma once
+#include "transport.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
+namespace weftmc {
+
+// Persistent C++17 worker pool for lock-free row-partitioned batch evaluations.
+// On POSIX/macOS, std::thread defaults to a 512 KB stack on secondary threads,
+// which overflows on large generated Stan models (e.g., ctsem state-space EKF).
+// Allocate 16 MB stacks on POSIX worker threads to match main-thread headroom.
+class WorkerPool {
+  std::size_t n_threads_;
+  std::mutex mutex_;
+  std::condition_variable cv_work_;
+  std::condition_variable cv_done_;
+  std::uint64_t generation_ = 0;
+  std::size_t active_workers_ = 0;
+  bool stop_ = false;
+  std::function<void(std::size_t)> task_;
+#if !defined(_WIN32)
+  struct WorkerArg {
+    WorkerPool* self;
+    std::size_t id;
+  };
+  std::vector<pthread_t> workers_;
+  static void* pthread_entry(void* raw) {
+    std::unique_ptr<WorkerArg> arg(static_cast<WorkerArg*>(raw));
+    arg->self->worker_loop(arg->id);
+    return nullptr;
+  }
+#else
+  std::vector<std::thread> workers_;
+#endif
+
+  void worker_loop(std::size_t worker_id) {
+    std::uint64_t seen = 0;
+    for (;;) {
+      std::function<void(std::size_t)> fn;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_work_.wait(lock, [&] { return stop_ || generation_ != seen; });
+        if (stop_) return;
+        seen = generation_;
+        fn = task_;
+      }
+      fn(worker_id);
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (--active_workers_ == 0) cv_done_.notify_one();
+      }
+    }
+  }
+
+public:
+  explicit WorkerPool(std::size_t n_threads)
+      : n_threads_(std::max<std::size_t>(1, n_threads)) {
+    if (n_threads_ > 1) {
+      workers_.reserve(n_threads_ - 1);
+#if !defined(_WIN32)
+      pthread_attr_t attr;
+      if (pthread_attr_init(&attr) != 0) {
+        throw std::runtime_error("pthread_attr_init failed in WorkerPool");
+      }
+      constexpr std::size_t kStackBytes = 16u * 1024u * 1024u;
+      (void)pthread_attr_setstacksize(&attr, kStackBytes);
+      for (std::size_t t = 1; t < n_threads_; ++t) {
+        auto arg = std::make_unique<WorkerArg>(WorkerArg{this, t});
+        pthread_t tid{};
+        const int rc = pthread_create(&tid, &attr, &WorkerPool::pthread_entry, arg.get());
+        if (rc != 0) {
+          pthread_attr_destroy(&attr);
+          {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+          }
+          cv_work_.notify_all();
+          for (pthread_t w : workers_) (void)pthread_join(w, nullptr);
+          workers_.clear();
+          throw std::runtime_error("pthread_create failed in WorkerPool");
+        }
+        (void)arg.release();
+        workers_.push_back(tid);
+      }
+      pthread_attr_destroy(&attr);
+#else
+      for (std::size_t t = 1; t < n_threads_; ++t) {
+        workers_.emplace_back([this, t] { worker_loop(t); });
+      }
+#endif
+    }
+  }
+
+  ~WorkerPool() {
+    if (!workers_.empty()) {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+      }
+      cv_work_.notify_all();
+#if !defined(_WIN32)
+      for (pthread_t w : workers_) {
+        (void)pthread_join(w, nullptr);
+      }
+#else
+      for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+      }
+#endif
+    }
+  }
+
+  WorkerPool(const WorkerPool&) = delete;
+  WorkerPool& operator=(const WorkerPool&) = delete;
+
+  std::size_t size() const { return n_threads_; }
+
+  template <typename RangeFn>
+  void parallel_rows(std::size_t total_rows, RangeFn&& fn) {
+    if (total_rows == 0) return;
+    const std::size_t use_threads = std::min(n_threads_, total_rows);
+    if (use_threads <= 1) {
+      fn(0, 0, total_rows);
+      return;
+    }
+    std::vector<std::exception_ptr> errors(use_threads);
+    auto run_slice = [&](std::size_t t) {
+      if (t >= use_threads) return;
+      const std::size_t begin = (total_rows * t) / use_threads;
+      const std::size_t end = (total_rows * (t + 1)) / use_threads;
+      if (begin >= end) return;
+      try {
+        fn(t, begin, end);
+      } catch (...) {
+        errors[t] = std::current_exception();
+      }
+    };
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      task_ = run_slice;
+      active_workers_ = n_threads_ - 1;
+      ++generation_;
+    }
+    cv_work_.notify_all();
+    run_slice(0);
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      cv_done_.wait(lock, [&] { return active_workers_ == 0; });
+      task_ = nullptr;
+    }
+    for (auto& ep : errors) {
+      if (ep) std::rethrow_exception(ep);
+    }
+  }
+};
+
+// Contiguous M x d batch evaluator over unconstrained coordinates.
+// Potential U = -log_density and gradient = -score, matching weftmc::Target.
+// Recoverable numerical/domain failures set out_valid[m] = 0 and out_u[m] = NAN
+// rather than throwing across thread boundaries.
+class BatchTarget : public Target {
+public:
+  virtual std::size_t threads() const = 0;
+  virtual void evaluate_batch(std::size_t m, const double* q, bool need_grad,
+                              double* out_u, double* out_grad,
+                              std::uint8_t* out_valid) const = 0;
+};
+
+struct ParentCoupling {
+  std::size_t parent_index = 0;
+  std::vector<std::size_t> children;
+  Vec child_r2;
+  double mean_r2 = 0.0;
+  double max_r2 = 0.0;
+  double log_scale_slope = 0.0;
+};
+
+struct SteinPassRecord {
+  std::size_t pass = 0;
+  std::size_t valid_pairs = 0;
+  std::size_t subspace_rank = 0;
+  double step_scale = 0.0;
+  double holdout_elbo = -std::numeric_limits<double>::infinity();
+  double score_residual_rms = std::numeric_limits<double>::infinity();
+  bool accepted = false;
+};
+
+struct SteinViOptions {
+  std::size_t rank = 24;
+  std::size_t lbfgs_iterations = 250;
+  std::size_t lbfgs_history = 12;
+  std::size_t stein_passes = 4;
+  std::size_t holdout_pairs = 32;
+  std::size_t direction_pairs = 24;
+  std::size_t fit_budget = 16000;
+  bool preserve_basin = false;
+  int transport_mode = 2;  // 0 = none, 1 = affine, 2 = auto
+  std::size_t transport_rank = 8;
+  std::size_t transport_steps = 4;
+  std::size_t transport_iterations = 30;
+  std::size_t objective_pairs = 16;
+  double tau = 0.5;
+  bool enable_hierarchical = true;
+};
+
+struct SteinViResult {
+  Vec mean, z_start, q_start;
+  std::shared_ptr<const LowRankBasis> basis;
+  std::shared_ptr<const TransportMap> map;
+  Vec marginal_scales, conditional_scales;
+  Vec gaussian_score_residual_ms, transport_score_residual_ms;
+  std::vector<ParentCoupling> parent_couplings;
+  std::vector<std::size_t> detected_parents;
+  std::vector<SteinPassRecord> passes;
+  TransportEvidence gaussian_holdout, transport_holdout, selected_audit;
+  TransportComparison holdout_comparison;
+  std::size_t lbfgs_iterations = 0;
+  std::size_t transport_steps = 0;
+  std::size_t transport_iterations = 0;
+  std::size_t fit_evaluations = 0;
+  std::size_t selected_path = 0;
+  bool transport_accepted = false;
+  bool diagonal_fallback = false;
+  bool fitting_budget_exhausted = false;
+  std::string selected_kind = "affine";
+  std::string termination_reason = "converged";
+  std::string fallback_reason;
+};
+
+namespace stein_detail {
+
+class BudgetBatchTarget final : public BatchTarget {
+  const BatchTarget& target_;
+  std::size_t limit_;
+public:
+  mutable std::size_t used = 0;
+
+  BudgetBatchTarget(const BatchTarget& target, std::size_t limit)
+      : target_(target), limit_(limit) {}
+
+  std::size_t dimension() const override { return target_.dimension(); }
+  std::size_t threads() const override { return target_.threads(); }
+  bool available(std::size_t need = 1) const { return used + need <= limit_; }
+
+  void evaluate(const Vec& q, double& U, Vec& grad) const override {
+    if (used >= limit_) throw variational_detail::BudgetExhausted();
+    ++used;
+    target_.evaluate(q, U, grad);
+  }
+
+  void evaluate_batch(std::size_t m, const double* q, bool need_grad,
+                      double* out_u, double* out_grad,
+                      std::uint8_t* out_valid) const override {
+    if (m == 0) return;
+    if (used + m > limit_) throw variational_detail::BudgetExhausted();
+    used += m;
+    target_.evaluate_batch(m, q, need_grad, out_u, out_grad, out_valid);
+  }
+};
+
+// Two-pass Modified Gram-Schmidt orthonormalization using exact weftmc::dot order.
+inline std::vector<Vec> orthonormalize_columns(const std::vector<Vec>& raw_cols,
+                                               std::size_t d,
+                                               double rel_tol = 1e-10) {
+  std::vector<Vec> out;
+  out.reserve(raw_cols.size());
+  for (const auto& src : raw_cols) {
+    if (src.size() != d) continue;
+    Vec v = src;
+    const double before = std::sqrt(dot(v, v));
+    if (!(before > 0.0) || !std::isfinite(before)) continue;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (const auto& u : out) {
+        const double proj = dot(u, v);
+        for (std::size_t j = 0; j < d; ++j) v[j] -= proj * u[j];
+      }
+    }
+    const double nrm = std::sqrt(dot(v, v));
+    if (!(nrm > rel_tol * before) || !std::isfinite(nrm)) continue;
+    for (double& x : v) x /= nrm;
+    // Final strict check against LowRankBasis tolerance.
+    bool ortho_ok = true;
+    for (const auto& u : out) {
+      if (std::abs(dot(u, v)) >= 1e-9) { ortho_ok = false; break; }
+    }
+    if (ortho_ok) out.push_back(std::move(v));
+  }
+  return out;
+}
+
+// Solve n x n linear system A * X = B (row-major A [n x n], B [n x nrhs]) with partial pivoting
+// and small diagonal ridge fallback when near-singular.
+inline bool solve_linear_system(Vec A, Vec B, std::size_t n, std::size_t nrhs, Vec& X) {
+  if (n == 0) { X.clear(); return true; }
+  auto attempt_lu = [&](Vec a, Vec b) -> bool {
+    double max_diag = 0.0;
+    for (std::size_t i = 0; i < n; ++i) max_diag = std::max(max_diag, std::abs(a[i * n + i]));
+    const double piv_tol = 1e-12 * std::max(max_diag, 1e-30);
+    for (std::size_t k = 0; k < n; ++k) {
+      std::size_t piv = k;
+      double best = std::abs(a[k * n + k]);
+      for (std::size_t i = k + 1; i < n; ++i) {
+        const double cand = std::abs(a[i * n + k]);
+        if (cand > best) { best = cand; piv = i; }
+      }
+      if (!(best > piv_tol) || !std::isfinite(best)) return false;
+      if (piv != k) {
+        for (std::size_t j = k; j < n; ++j) std::swap(a[k * n + j], a[piv * n + j]);
+        for (std::size_t j = 0; j < nrhs; ++j) std::swap(b[k * nrhs + j], b[piv * nrhs + j]);
+      }
+      const double diag = a[k * n + k];
+      for (std::size_t i = k + 1; i < n; ++i) {
+        const double factor = a[i * n + k] / diag;
+        a[i * n + k] = 0.0;
+        for (std::size_t j = k + 1; j < n; ++j) a[i * n + j] -= factor * a[k * n + j];
+        for (std::size_t j = 0; j < nrhs; ++j) b[i * nrhs + j] -= factor * b[k * nrhs + j];
+      }
+    }
+    X.assign(n * nrhs, 0.0);
+    for (std::size_t i = n; i-- > 0;) {
+      const double diag = a[i * n + i];
+      for (std::size_t j = 0; j < nrhs; ++j) {
+        double s = b[i * nrhs + j];
+        for (std::size_t k = i + 1; k < n; ++k) s -= a[i * n + k] * X[k * nrhs + j];
+        X[i * nrhs + j] = s / diag;
+        if (!std::isfinite(X[i * nrhs + j])) return false;
+      }
+    }
+    return true;
+  };
+
+  if (attempt_lu(A, B)) return true;
+  double tr = 0.0;
+  for (std::size_t i = 0; i < n; ++i) tr += std::abs(A[i * n + i]);
+  const double base_ridge = std::max(1e-8, 1e-6 * (tr / static_cast<double>(n)));
+  for (int r_try = 0; r_try < 4; ++r_try) {
+    Vec A_reg = A;
+    const double ridge = base_ridge * std::pow(10.0, r_try);
+    for (std::size_t i = 0; i < n; ++i) A_reg[i * n + i] += ridge;
+    if (attempt_lu(std::move(A_reg), B)) return true;
+  }
+  return false;
+}
+
+inline double median_of(Vec v) {
+  if (v.empty()) return 0.0;
+  const std::size_t mid = v.size() / 2;
+  std::nth_element(v.begin(), v.begin() + mid, v.end());
+  double hi = v[mid];
+  if (v.size() % 2 == 1) return hi;
+  std::nth_element(v.begin(), v.begin() + (mid - 1), v.begin() + mid);
+  return 0.5 * (v[mid - 1] + hi);
+}
+
+// Compose B_new * B_new^T ≈ B_old * C * C^T * B_old^T in O(d * (r_old + r_c)^2),
+// where C = diag(d_c) [I + Q_c diag(psi_c - 1) Q_c^T], keeping at most max_rank modes
+// while preserving exact marginal diagonal variances when truncating.
+inline std::shared_ptr<const LowRankBasis> compose_low_rank_bases(
+    const LowRankBasis& B_old,
+    const Vec& d_c,
+    const std::vector<Vec>& Q_c,
+    const Vec& psi_c,
+    std::size_t max_rank) {
+  const std::size_t d = B_old.diagonal.size();
+  const std::size_t r_c = Q_c.size();
+  Vec D_base(d);
+  for (std::size_t j = 0; j < d; ++j) {
+    D_base[j] = std::clamp(B_old.diagonal[j] * d_c[j], 1e-12, 1e12);
+  }
+  LowRankBasis C_basis(d_c, Q_c, psi_c);
+
+  std::vector<Vec> raw_span;
+  raw_span.reserve(2 * B_old.directions.size() + r_c);
+  for (const auto& q_old : B_old.directions) {
+    Vec v_inv(d), v_fwd(d);
+    for (std::size_t j = 0; j < d; ++j) {
+      v_inv[j] = q_old[j] / d_c[j];
+      v_fwd[j] = q_old[j] * d_c[j];
+    }
+    raw_span.push_back(std::move(v_inv));
+    raw_span.push_back(std::move(v_fwd));
+  }
+  for (const auto& qc : Q_c) raw_span.push_back(qc);
+
+  std::vector<Vec> W_span = orthonormalize_columns(raw_span, d, 1e-10);
+  if (W_span.empty()) {
+    return std::make_shared<LowRankBasis>(std::move(D_base), std::vector<Vec>{}, Vec{});
+  }
+
+  const std::size_t m_sub = W_span.size();
+  Vec M_sub(m_sub * m_sub, 0.0);
+  Vec tmp1(d), tmp2(d), tmp3(d);
+  for (std::size_t k = 0; k < m_sub; ++k) {
+    for (std::size_t j = 0; j < d; ++j) tmp1[j] = W_span[k][j] / D_base[j];
+    B_old.apply_to(tmp1.data(), tmp2.data(), true, false);
+    C_basis.apply_to(tmp2.data(), tmp3.data(), true, false);
+    C_basis.apply_to(tmp3.data(), tmp2.data(), false, false);
+    B_old.apply_to(tmp2.data(), tmp1.data(), false, false);
+    for (std::size_t j = 0; j < d; ++j) tmp1[j] /= D_base[j];
+    for (std::size_t i = 0; i <= k; ++i) {
+      const double val = pilot_detail::inner(W_span[i], tmp1);
+      M_sub[i * m_sub + k] = M_sub[k * m_sub + i] = val;
+    }
+  }
+
+  Vec nu, E_sub;
+  pilot_detail::symmetric_eigen(std::move(M_sub), m_sub, nu, E_sub);
+  for (double& ev : nu) ev = std::clamp(std::isfinite(ev) ? ev : 1.0, 1e-12, 1e12);
+
+  std::vector<std::size_t> order(m_sub);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    return std::abs(std::log(nu[a])) > std::abs(std::log(nu[b]));
+  });
+
+  const std::size_t cap_rank = std::min<std::size_t>({max_rank, 128, d});
+  std::vector<Vec> full_dirs(m_sub, Vec(d, 0.0));
+  for (std::size_t idx = 0; idx < m_sub; ++idx) {
+    for (std::size_t i = 0; i < m_sub; ++i) {
+      const double w = E_sub[i * m_sub + idx];
+      for (std::size_t j = 0; j < d; ++j) full_dirs[idx][j] += W_span[i][j] * w;
+    }
+  }
+
+  std::vector<Vec> kept_raw;
+  Vec kept_mults;
+  Vec dropped_var(d, 1.0);
+  for (std::size_t pos = 0; pos < m_sub; ++pos) {
+    const std::size_t idx = order[pos];
+    const double mult = std::sqrt(nu[idx]);
+    if (kept_raw.size() < cap_rank && std::abs(std::log(mult)) > 1e-6) {
+      kept_raw.push_back(std::move(full_dirs[idx]));
+      kept_mults.push_back(mult);
+    } else {
+      const double delta_v = nu[idx] - 1.0;
+      for (std::size_t j = 0; j < d; ++j) {
+        dropped_var[j] += delta_v * full_dirs[idx][j] * full_dirs[idx][j];
+      }
+    }
+  }
+
+  for (std::size_t j = 0; j < d; ++j) {
+    D_base[j] = std::clamp(D_base[j] * std::sqrt(std::max(dropped_var[j], 1e-12)), 1e-12, 1e12);
+  }
+
+  // Re-orthonormalize kept directions to guarantee strict LowRankBasis invariants.
+  std::vector<Vec> clean_dirs;
+  Vec clean_mults;
+  clean_dirs.reserve(kept_raw.size());
+  clean_mults.reserve(kept_raw.size());
+  for (std::size_t k = 0; k < kept_raw.size(); ++k) {
+    Vec v = std::move(kept_raw[k]);
+    const double before = std::sqrt(dot(v, v));
+    if (!(before > 0.5)) continue;
+    for (int pass = 0; pass < 2; ++pass) {
+      for (const auto& u : clean_dirs) {
+        const double proj = dot(u, v);
+        for (std::size_t j = 0; j < d; ++j) v[j] -= proj * u[j];
+      }
+    }
+    const double nrm = std::sqrt(dot(v, v));
+    if (!(nrm > 0.5 * before) || !std::isfinite(nrm)) continue;
+    for (double& x : v) x /= nrm;
+    clean_dirs.push_back(std::move(v));
+    clean_mults.push_back(kept_mults[k]);
+  }
+
+  return std::make_shared<LowRankBasis>(std::move(D_base), std::move(clean_dirs), std::move(clean_mults));
+}
+
+// Parallel antithetic transport / Gaussian evidence evaluation across BatchTarget.
+inline TransportEvidence batch_transport_evidence(
+    const BatchTarget& target, const TransportMap& map,
+    std::size_t pairs, std::uint64_t seed,
+    std::vector<double>* pair_values = nullptr,
+    Vec* out_coord_score_res_ms = nullptr) {
+  const std::size_t d = map.dimension();
+  require(target.dimension() == d && pairs > 0, "invalid batch transport evidence request");
+  if (pair_values) { pair_values->clear(); pair_values->reserve(pairs); }
+  if (out_coord_score_res_ms) out_coord_score_res_ms->assign(d, 0.0);
+
+  const std::size_t m_total = 2 * pairs;
+  std::vector<Vec> z_rows(m_total, Vec(d));
+  std::vector<double> q_flat(m_total * d, 0.0);
+  std::vector<double> logdets(m_total, NAN);
+  std::vector<std::uint8_t> map_valid(m_total, 0);
+
+  RNG random(seed);
+  for (std::size_t k = 0; k < pairs; ++k) {
+    Vec base(d);
+    for (double& v : base) v = random.normal();
+    const double signs[2] = {-1.0, 1.0};
+    for (std::size_t s = 0; s < 2; ++s) {
+      const std::size_t row = 2 * k + s;
+      for (std::size_t j = 0; j < d; ++j) z_rows[row][j] = signs[s] * base[j];
+      try {
+        Vec qi = map.forward(z_rows[row]);
+        logdets[row] = map.log_abs_det_jacobian(z_rows[row]);
+        std::memcpy(q_flat.data() + row * d, qi.data(), d * sizeof(double));
+        map_valid[row] = 1;
+      } catch (const NumericalError&) {
+        map_valid[row] = 0;
+      }
+    }
+  }
+
+  std::vector<double> u_out(m_total, NAN);
+  std::vector<double> g_out(m_total * d, NAN);
+  std::vector<std::uint8_t> eval_valid(m_total, 0);
+  target.evaluate_batch(m_total, q_flat.data(), true, u_out.data(), g_out.data(), eval_valid.data());
+
+  TransportEvidence out;
+  double average = 0.0, m2 = 0.0, raw_mean = 0.0, raw_m2 = 0.0, residual_sum = 0.0;
+  std::size_t raw_count = 0, residual_count = 0;
+  Vec grad_row(d);
+
+  for (std::size_t k = 0; k < pairs; ++k) {
+    double pair_value = 0.0;
+    bool pair_valid = true;
+    for (std::size_t s = 0; s < 2; ++s) {
+      const std::size_t row = 2 * k + s;
+      if (!map_valid[row] || !eval_valid[row] || !std::isfinite(u_out[row])) {
+        ++out.invalid;
+        pair_valid = false;
+        continue;
+      }
+      std::memcpy(grad_row.data(), g_out.data() + row * d, d * sizeof(double));
+      try {
+        const double log_jac = logdets[row];
+        const double ratio = 0.5 * dot(z_rows[row], z_rows[row]) + log_jac - u_out[row];
+        finite(ratio, "batch transport evidence ratio");
+        pair_value += 0.5 * ratio;
+        const double delta = ratio - raw_mean;
+        raw_mean += delta / static_cast<double>(++raw_count);
+        raw_m2 += delta * (ratio - raw_mean);
+        out.log_jacobian_min = std::min(out.log_jacobian_min, log_jac);
+        out.log_jacobian_max = std::max(out.log_jacobian_max, log_jac);
+
+        Vec residual = map.pullback(z_rows[row], grad_row);
+        const Vec det_grad = map.log_abs_det_gradient(z_rows[row]);
+        double squared = 0.0;
+        for (std::size_t j = 0; j < d; ++j) {
+          residual[j] -= det_grad[j] + z_rows[row][j];
+          const double rsq = residual[j] * residual[j];
+          squared += rsq;
+          if (out_coord_score_res_ms) (*out_coord_score_res_ms)[j] += rsq;
+          out.score_residual_max = std::max(out.score_residual_max, std::abs(residual[j]));
+        }
+        residual_sum += squared;
+        ++residual_count;
+      } catch (const NumericalError&) {
+        ++out.invalid;
+        pair_valid = false;
+      }
+    }
+    if (pair_values) {
+      pair_values->push_back(pair_valid ? pair_value : std::numeric_limits<double>::quiet_NaN());
+    }
+    const double delta = pair_value - average;
+    average += delta / static_cast<double>(k + 1);
+    m2 += delta * (pair_value - average);
+  }
+
+  out.pairs = pairs;
+  if (!out.invalid) {
+    out.mean = average;
+    if (pairs > 1) out.mcse = std::sqrt(std::max(0.0, m2) / static_cast<double>(pairs * (pairs - 1)));
+    if (raw_count > 1) out.log_ratio_sd = std::sqrt(std::max(0.0, raw_m2) / static_cast<double>(raw_count - 1));
+    if (residual_count > 0) {
+      out.score_residual_rms = std::sqrt(residual_sum / static_cast<double>(residual_count * d));
+      if (out_coord_score_res_ms) {
+        const double inv_n = 1.0 / static_cast<double>(residual_count);
+        for (double& v : *out_coord_score_res_ms) v *= inv_n;
+      }
+    }
+  }
+  return out;
+}
+
+inline TransportEvidence batch_gaussian_evidence(
+    const BatchTarget& target, const Vec& mean, const std::shared_ptr<const LowRankBasis>& basis,
+    std::size_t pairs, std::uint64_t seed, Vec* out_coord_score_res_ms = nullptr) {
+  LowRankTransport affine(mean, basis, std::vector<Vec>{}, transport_detail::identity_parameters(0));
+  return batch_transport_evidence(target, affine, pairs, seed, nullptr, out_coord_score_res_ms);
+}
+
+// Parallel boundary backoff when an initial or fitted Gaussian crosses hard domain walls.
+inline TransportEvidence ensure_valid_batch_gaussian(
+    const BatchTarget& target, const Vec& mean, std::shared_ptr<const LowRankBasis>& basis,
+    std::size_t pairs, std::uint64_t seed, Vec* out_coord_score_res_ms = nullptr) {
+  auto ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms);
+  if (!ev.invalid) return ev;
+
+  const std::size_t d = mean.size();
+  double u_c = 0.0;
+  Vec g_c;
+  target.evaluate(mean, u_c, g_c);
+  finite(u_c, "stein_vi center potential");
+  finite(g_c, "stein_vi center gradient");
+
+  if (d <= 256) {
+    Vec msd = basis->marginal_scales();
+    bool coord_shrunk = false;
+    std::vector<std::size_t> active(d);
+    std::iota(active.begin(), active.end(), 0);
+    for (int step = 0; step < 10 && !active.empty(); ++step) {
+      const std::size_t na = active.size();
+      std::vector<double> probes(2 * na * d);
+      for (std::size_t idx = 0; idx < na; ++idx) {
+        const std::size_t j = active[idx];
+        std::memcpy(probes.data() + (2 * idx) * d, mean.data(), d * sizeof(double));
+        std::memcpy(probes.data() + (2 * idx + 1) * d, mean.data(), d * sizeof(double));
+        probes[(2 * idx) * d + j] -= 4.25 * msd[j];
+        probes[(2 * idx + 1) * d + j] += 4.25 * msd[j];
+      }
+      std::vector<double> u_p(2 * na, NAN);
+      std::vector<double> g_p(2 * na * d, NAN);
+      std::vector<std::uint8_t> ok_p(2 * na, 0);
+      target.evaluate_batch(2 * na, probes.data(), true, u_p.data(), g_p.data(), ok_p.data());
+      std::vector<std::size_t> still_bad;
+      for (std::size_t idx = 0; idx < na; ++idx) {
+        if (!ok_p[2 * idx] || !ok_p[2 * idx + 1]) {
+          msd[active[idx]] *= 0.5;
+          coord_shrunk = true;
+          still_bad.push_back(active[idx]);
+        }
+      }
+      active = std::move(still_bad);
+    }
+    if (coord_shrunk) {
+      basis = std::make_shared<LowRankBasis>(std::move(msd), std::vector<Vec>{}, Vec{});
+      ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms);
+    }
+  }
+
+  for (int step = 0; step < 8 && ev.invalid; ++step) {
+    Vec shrunk_D = basis->diagonal;
+    for (double& x : shrunk_D) x *= 0.5;
+    basis = std::make_shared<LowRankBasis>(std::move(shrunk_D), basis->directions, basis->multipliers);
+    ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms);
+  }
+  return ev;
+}
+
+struct ParallelDirectionAnalysis {
+  std::vector<std::size_t> parents;
+  std::vector<std::size_t> fibers;
+  std::vector<ParentCoupling> couplings;
+  std::vector<Vec> residual_directions;
+};
+
+// Parallel batch version of odd log-curvature parent detection + score-residual subspace extraction,
+// also recording detailed ParentCoupling R^2 and log-scale slope metrics for the Reparameterization Advisor.
+inline ParallelDirectionAnalysis analyze_residuals_parallel(
+    const BatchTarget& target, const Vec& mean, const LowRankBasis& basis,
+    std::size_t requested_rank, std::size_t pairs, std::uint64_t seed,
+    bool detect_parents) {
+  ParallelDirectionAnalysis result;
+  const std::size_t d = mean.size();
+  if (pairs == 0 || (requested_rank == 0 && !detect_parents)) return result;
+
+  RNG random(seed);
+  std::vector<Vec> raw_bases(pairs, Vec(d));
+  std::vector<double> q_batch(2 * pairs * d, 0.0);
+  for (std::size_t p = 0; p < pairs; ++p) {
+    for (double& v : raw_bases[p]) v = random.normal();
+    const Vec off = basis.apply(raw_bases[p]);
+    for (std::size_t j = 0; j < d; ++j) {
+      q_batch[(2 * p) * d + j] = mean[j] + off[j];
+      q_batch[(2 * p + 1) * d + j] = mean[j] - off[j];
+    }
+  }
+
+  std::vector<double> u_batch(2 * pairs, NAN);
+  std::vector<double> g_batch(2 * pairs * d, NAN);
+  std::vector<std::uint8_t> valid_batch(2 * pairs, 0);
+  target.evaluate_batch(2 * pairs, q_batch.data(), true,
+                        u_batch.data(), g_batch.data(), valid_batch.data());
+
+  std::vector<Vec> bases;
+  std::vector<Vec> odd_curv;
+  std::vector<Vec> residuals;
+  bases.reserve(pairs);
+  odd_curv.reserve(pairs);
+  residuals.reserve(2 * pairs);
+
+  Vec g_pos(d), g_neg(d);
+  for (std::size_t p = 0; p < pairs; ++p) {
+    if (!valid_batch[2 * p] || !valid_batch[2 * p + 1]) continue;
+    std::memcpy(g_pos.data(), g_batch.data() + (2 * p) * d, d * sizeof(double));
+    std::memcpy(g_neg.data(), g_batch.data() + (2 * p + 1) * d, d * sizeof(double));
+    try {
+      Vec gz_pos = basis.apply(g_pos, true);
+      Vec gz_neg = basis.apply(g_neg, true);
+      Vec oc(d);
+      for (std::size_t j = 0; j < d; ++j) {
+        const double z_pos = raw_bases[p][j];
+        const double z_neg = -raw_bases[p][j];
+        const double l_pos = std::log(std::hypot(z_pos * gz_pos[j], 0.05));
+        const double l_neg = std::log(std::hypot(z_neg * gz_neg[j], 0.05));
+        oc[j] = 0.5 * (l_pos - l_neg);
+        gz_pos[j] -= z_pos;
+        gz_neg[j] -= z_neg;
+      }
+      bases.push_back(raw_bases[p]);
+      odd_curv.push_back(std::move(oc));
+      residuals.push_back(std::move(gz_pos));
+      residuals.push_back(std::move(gz_neg));
+    } catch (const NumericalError&) {
+      continue;
+    }
+  }
+
+  if (residuals.empty()) return result;
+  const std::size_t valid_pairs = bases.size();
+
+  if (detect_parents && d >= 2 && valid_pairs >= 8) {
+    const std::size_t max_parents = std::min<std::size_t>({std::max<std::size_t>(requested_rank, 4), 8, d - 1});
+    std::vector<bool> chosen(d, false);
+    std::vector<Vec> work_bases = bases;
+    std::vector<Vec> work_curv = odd_curv;
+    Vec initial_c_norm(d, 0.0);
+    for (std::size_t p = 0; p < valid_pairs; ++p) {
+      for (std::size_t j = 0; j < d; ++j) initial_c_norm[j] += odd_curv[p][j] * odd_curv[p][j];
+    }
+    for (std::size_t j = 0; j < d; ++j) initial_c_norm[j] = std::sqrt(initial_c_norm[j]);
+
+    for (std::size_t step = 0; step < max_parents; ++step) {
+      Vec z_norm(d, 0.0), c_norm(d, 0.0);
+      for (std::size_t p = 0; p < valid_pairs; ++p) {
+        for (std::size_t j = 0; j < d; ++j) {
+          z_norm[j] += work_bases[p][j] * work_bases[p][j];
+          c_norm[j] += work_curv[p][j] * work_curv[p][j];
+        }
+      }
+      for (std::size_t j = 0; j < d; ++j) {
+        z_norm[j] = std::sqrt(std::max(z_norm[j], 1e-30));
+        c_norm[j] = std::sqrt(c_norm[j]);
+      }
+
+      std::vector<std::size_t> active_fibers;
+      for (std::size_t j = 0; j < d; ++j) {
+        if (!chosen[j] && c_norm[j] > 0.02 * std::sqrt(static_cast<double>(valid_pairs)) &&
+            c_norm[j] > 0.50 * initial_c_norm[j]) {
+          active_fibers.push_back(j);
+        }
+      }
+      if (active_fibers.size() < 2) break;
+
+      Vec c_gram(valid_pairs * valid_pairs, 0.0), c_evals, c_evecs;
+      for (std::size_t p1 = 0; p1 < valid_pairs; ++p1) {
+        for (std::size_t p2 = 0; p2 <= p1; ++p2) {
+          double g_sum = 0.0;
+          for (auto j : active_fibers) {
+            g_sum += (work_curv[p1][j] / c_norm[j]) * (work_curv[p2][j] / c_norm[j]);
+          }
+          c_gram[p1 * valid_pairs + p2] = c_gram[p2 * valid_pairs + p1] = g_sum;
+        }
+      }
+      pilot_detail::symmetric_eigen(std::move(c_gram), valid_pairs, c_evals, c_evecs);
+      std::vector<std::size_t> eig_order(valid_pairs);
+      std::iota(eig_order.begin(), eig_order.end(), 0);
+      std::sort(eig_order.begin(), eig_order.end(), [&](std::size_t a, std::size_t b) {
+        return c_evals[a] > c_evals[b];
+      });
+      const double top_eval = c_evals[eig_order[0]];
+      if (!(top_eval > 1.5)) break;
+
+      std::vector<Vec> sig_modes;
+      for (std::size_t m = 0; m < std::min<std::size_t>(4, valid_pairs); ++m) {
+        const std::size_t col = eig_order[m];
+        const double thresh = (m == 0) ? 1.5 : std::max(1.8, 0.15 * top_eval);
+        if (!(c_evals[col] > thresh)) break;
+        Vec u(valid_pairs, 0.0);
+        double nrm = 0.0;
+        for (std::size_t p = 0; p < valid_pairs; ++p) {
+          u[p] = c_evecs[p * valid_pairs + col];
+          nrm += u[p] * u[p];
+        }
+        nrm = std::sqrt(std::max(nrm, 1e-30));
+        for (double& v : u) v /= nrm;
+        sig_modes.push_back(std::move(u));
+      }
+      const double base_r2 = (sig_modes.size() == 1) ? 0.55 : 0.65;
+      const double dim_adj = 0.04 * std::log(static_cast<double>(std::max<std::size_t>(d, 64)) / 64.0);
+      const double min_subspace_r2 = std::min(0.88, base_r2 + dim_adj);
+
+      std::size_t best_s = d;
+      double best_explained = 0.0;
+      for (std::size_t s = 0; s < d; ++s) {
+        if (chosen[s] || !(z_norm[s] > 0.25 * std::sqrt(static_cast<double>(valid_pairs)))) continue;
+        double sub_r2 = 0.0;
+        for (const auto& mode_u : sig_modes) {
+          double m_dot = 0.0;
+          for (std::size_t p = 0; p < valid_pairs; ++p) {
+            m_dot += (work_bases[p][s] / z_norm[s]) * mode_u[p];
+          }
+          sub_r2 += m_dot * m_dot;
+        }
+        if (sub_r2 <= min_subspace_r2) continue;
+        std::size_t children = 0;
+        double explained = 0.0;
+        for (auto j : active_fibers) {
+          if (j == s) continue;
+          double dot_val = 0.0;
+          for (std::size_t p = 0; p < valid_pairs; ++p) {
+            dot_val += (work_bases[p][s] / z_norm[s]) * (work_curv[p][j] / c_norm[j]);
+          }
+          const double r2 = dot_val * dot_val;
+          explained += r2;
+          if (r2 > 0.22) ++children;
+        }
+        if (children >= 2 && explained > best_explained) {
+          best_s = s;
+          best_explained = explained;
+        }
+      }
+      if (best_s == d) break;
+
+      ParentCoupling pc;
+      pc.parent_index = best_s;
+      double sum_r2 = 0.0, sum_slope = 0.0;
+      const double z_var_s = z_norm[best_s] * z_norm[best_s];
+      for (auto j : active_fibers) {
+        if (j == best_s) continue;
+        double dot_val = 0.0, cov_zc = 0.0;
+        for (std::size_t p = 0; p < valid_pairs; ++p) {
+          dot_val += (work_bases[p][best_s] / z_norm[best_s]) * (work_curv[p][j] / c_norm[j]);
+          cov_zc += work_bases[p][best_s] * work_curv[p][j];
+        }
+        const double r2 = dot_val * dot_val;
+        if (r2 > 0.12) {
+          pc.children.push_back(j);
+          pc.child_r2.push_back(r2);
+          sum_r2 += r2;
+          pc.max_r2 = std::max(pc.max_r2, r2);
+          // Positive odd_curv means higher precision (smaller scale); flip sign so positive
+          // log_scale_slope means child scale expands as parent increases (e.g. exp(0.5 * y)).
+          sum_slope += -(cov_zc / std::max(z_var_s, 1e-30));
+        }
+      }
+      if (!pc.children.empty()) {
+        pc.mean_r2 = sum_r2 / static_cast<double>(pc.children.size());
+        pc.log_scale_slope = sum_slope / static_cast<double>(pc.children.size());
+      }
+
+      result.parents.push_back(best_s);
+      result.couplings.push_back(std::move(pc));
+      chosen[best_s] = true;
+
+      Vec unit_p(valid_pairs);
+      for (std::size_t p = 0; p < valid_pairs; ++p) unit_p[p] = work_bases[p][best_s] / z_norm[best_s];
+      for (std::size_t j = 0; j < d; ++j) {
+        double proj_b = 0.0, proj_c = 0.0;
+        for (std::size_t p = 0; p < valid_pairs; ++p) {
+          proj_b += unit_p[p] * work_bases[p][j];
+          proj_c += unit_p[p] * work_curv[p][j];
+        }
+        for (std::size_t p = 0; p < valid_pairs; ++p) {
+          work_bases[p][j] -= proj_b * unit_p[p];
+          work_curv[p][j] -= proj_c * unit_p[p];
+        }
+      }
+    }
+
+    if (!result.parents.empty()) {
+      Vec final_c_norm(d, 0.0);
+      for (std::size_t p = 0; p < valid_pairs; ++p) {
+        for (std::size_t j = 0; j < d; ++j) final_c_norm[j] += work_curv[p][j] * work_curv[p][j];
+      }
+      for (std::size_t j = 0; j < d; ++j) {
+        if (chosen[j]) continue;
+        const double fc = std::sqrt(final_c_norm[j]);
+        if (initial_c_norm[j] > 0.02 * std::sqrt(static_cast<double>(valid_pairs)) &&
+            fc < 0.96 * initial_c_norm[j]) {
+          result.fibers.push_back(j);
+        }
+      }
+      if (result.fibers.size() < 2) {
+        result.parents.clear();
+        result.fibers.clear();
+        result.couplings.clear();
+      } else if (requested_rank > 0 && result.parents.size() > requested_rank) {
+        result.parents.resize(requested_rank);
+        result.couplings.resize(requested_rank);
+      }
+    }
+  }
+
+  if (requested_rank > 0) {
+    const std::size_t n = residuals.size();
+    Vec gram(n * n, 0.0), values, vectors;
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j <= i; ++j) {
+        gram[i * n + j] = gram[j * n + i] =
+            pilot_detail::inner(residuals[i], residuals[j]) / static_cast<double>(n);
+      }
+    }
+    pilot_detail::symmetric_eigen(std::move(gram), n, values, vectors);
+    std::vector<std::size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+      return values[a] > values[b];
+    });
+    const double maximum = values[order.front()];
+    if (maximum > 1e-16 * static_cast<double>(std::max<std::size_t>(1, d)) && std::isfinite(maximum)) {
+      std::vector<Vec> cand_dirs;
+      for (std::size_t index : order) {
+        if (cand_dirs.size() >= requested_rank || !(values[index] > 1e-12 * maximum) ||
+            !std::isfinite(values[index])) {
+          break;
+        }
+        Vec dir(d, 0.0);
+        for (std::size_t i = 0; i < n; ++i) {
+          const double w = vectors[i * n + index];
+          for (std::size_t j = 0; j < d; ++j) dir[j] += residuals[i][j] * w;
+        }
+        cand_dirs.push_back(std::move(dir));
+      }
+      result.residual_directions = orthonormalize_columns(cand_dirs, d, 1e-10);
+      if (result.residual_directions.size() > requested_rank) {
+        result.residual_directions.resize(requested_rank);
+      }
+    }
+  }
+  return result;
+}
+
+// Parallel batch version of SharedCouplingTransportObjective.
+class BatchSharedCouplingObjective final : public Target {
+  const BatchTarget& target_;
+  const Vec& mean_;
+  const LowRankBasis& basis_;
+  const std::vector<Vec>& directions_;
+  Vec previous_;
+  std::size_t pairs_;
+  std::uint64_t seed_;
+  double inverse_tau_;
+public:
+  BatchSharedCouplingObjective(const BatchTarget& target, const Vec& mean,
+                               const LowRankBasis& basis, const std::vector<Vec>& directions,
+                               Vec previous, std::size_t pairs, std::uint64_t seed, double tau)
+      : target_(target), mean_(mean), basis_(basis), directions_(directions),
+        previous_(std::move(previous)), pairs_(pairs), seed_(seed),
+        inverse_tau_(std::isinf(tau) ? 0.0 : 1.0 / tau) {}
+
+  std::size_t dimension() const override { return previous_.size(); }
+
+  void evaluate(const Vec& values, double& objective, Vec& gradient) const override {
+    const std::size_t d = mean_.size();
+    const std::size_t rank = directions_.size();
+    const std::size_t lower = transport_detail::lower_size(rank);
+    require(values.size() == dimension(), "batch transport objective dimension mismatch");
+    finite(values, "batch transport objective parameters");
+    const auto parameters = transport_detail::unpack(values, rank);
+    const auto previous = transport_detail::unpack(previous_, rank);
+
+    const std::size_t m_total = 2 * pairs_;
+    std::vector<Vec> a_rows(m_total), img_rows(m_total), logd_rows(m_total),
+                     sderiv_rows(m_total), old_img_rows(m_total);
+    std::vector<double> q_batch(m_total * d, 0.0);
+
+    RNG random(seed_);
+    for (std::size_t pair = 0; pair < pairs_; ++pair) {
+      Vec base(d);
+      for (double& v : base) v = random.normal();
+      const double signs[2] = {-1.0, 1.0};
+      for (std::size_t s = 0; s < 2; ++s) {
+        const std::size_t row = 2 * pair + s;
+        Vec z = base;
+        for (double& v : z) v *= signs[s];
+        a_rows[row] = transport_detail::project(directions_, z);
+        Vec old_ld, old_sd;
+        transport_detail::reduced_forward(a_rows[row], parameters,
+                                          img_rows[row], logd_rows[row], sderiv_rows[row]);
+        transport_detail::reduced_forward(a_rows[row], previous,
+                                          old_img_rows[row], old_ld, old_sd);
+        Vec inner = z, corr = img_rows[row];
+        for (std::size_t i = 0; i < rank; ++i) corr[i] -= a_rows[row][i];
+        transport_detail::add_projection(inner, directions_, corr);
+        Vec q = basis_.apply(std::move(inner));
+        for (std::size_t j = 0; j < d; ++j) q[j] += mean_[j];
+        finite(q, "batch transport objective point");
+        std::memcpy(q_batch.data() + row * d, q.data(), d * sizeof(double));
+      }
+    }
+
+    std::vector<double> u_batch(m_total, NAN);
+    std::vector<double> g_batch(m_total * d, NAN);
+    std::vector<std::uint8_t> valid_batch(m_total, 0);
+    target_.evaluate_batch(m_total, q_batch.data(), true,
+                           u_batch.data(), g_batch.data(), valid_batch.data());
+
+    objective = 0.0;
+    gradient.assign(values.size(), 0.0);
+    const double weight = 1.0 / static_cast<double>(m_total);
+    Vec phys_grad(d);
+
+    for (std::size_t row = 0; row < m_total; ++row) {
+      if (!valid_batch[row] || !std::isfinite(u_batch[row])) {
+        throw NumericalError("nonfinite batch transport objective evaluation");
+      }
+      std::memcpy(phys_grad.data(), g_batch.data() + row * d, d * sizeof(double));
+      const Vec inner_gradient = basis_.apply(phys_grad, true);
+      Vec coefficient = transport_detail::project(directions_, inner_gradient);
+      double movement = 0.0;
+      for (std::size_t i = 0; i < rank; ++i) {
+        const double delta = img_rows[row][i] - old_img_rows[row][i];
+        movement += delta * delta;
+        coefficient[i] += inverse_tau_ * delta;
+      }
+      objective += weight * (u_batch[row] - transport_detail::sum(logd_rows[row]) +
+                             0.5 * inverse_tau_ * movement);
+      for (std::size_t i = 0; i < rank; ++i) {
+        const double scale = std::exp(logd_rows[row][i]);
+        const double scale_term =
+            (coefficient[i] * scale * a_rows[row][i] - 1.0) * sderiv_rows[row][i];
+        gradient[i] += weight * coefficient[i];
+        gradient[rank + i] += weight * scale_term;
+        for (std::size_t j = 0; j < i; ++j) {
+          const auto index = transport_detail::lower_index(i, j);
+          double qv = 0.0, qd = 0.0;
+          transport_detail::bounded_quad(a_rows[row][j], qv, qd);
+          gradient[2 * rank + index] += weight * coefficient[i] * qv;
+          gradient[2 * rank + lower + index] += weight * scale_term * a_rows[row][j];
+        }
+      }
+    }
+    finite(objective, "batch transport objective");
+    finite(gradient, "batch transport objective gradient");
+  }
+};
+
+// Parallel batch version of HierarchicalTransportObjective.
+class BatchHierarchicalObjective final : public Target {
+  const BatchTarget& target_;
+  const Vec& mean_;
+  const LowRankBasis& basis_;
+  const std::vector<std::size_t>& parents_;
+  const std::vector<std::size_t>& fibers_;
+  Vec previous_;
+  std::size_t pairs_;
+  std::uint64_t seed_;
+  double inverse_tau_;
+  double location_ridge_;
+  double scale_shrink_;
+public:
+  BatchHierarchicalObjective(const BatchTarget& target, const Vec& mean,
+                             const LowRankBasis& basis,
+                             const std::vector<std::size_t>& parents,
+                             const std::vector<std::size_t>& fibers,
+                             Vec previous, std::size_t pairs, std::uint64_t seed,
+                             double tau, double location_ridge = 0.0, double scale_shrink = 1.0)
+      : target_(target), mean_(mean), basis_(basis), parents_(parents), fibers_(fibers),
+        previous_(std::move(previous)), pairs_(pairs), seed_(seed),
+        inverse_tau_(std::isinf(tau) ? 0.0 : 1.0 / tau),
+        location_ridge_(location_ridge), scale_shrink_(scale_shrink) {}
+
+  std::size_t dimension() const override { return previous_.size(); }
+
+  void evaluate(const Vec& values, double& objective, Vec& gradient) const override {
+    const std::size_t d = mean_.size(), r = parents_.size(), m = fibers_.size();
+    const std::size_t low = transport_detail::lower_size(r);
+    require(values.size() == dimension(), "batch hierarchical objective dimension mismatch");
+    finite(values, "batch hierarchical objective parameters");
+    const auto p = transport_detail::unpack_hierarchical_mr(values, m, r);
+
+    objective = 0.0;
+    gradient.assign(values.size(), 0.0);
+    const std::size_t off_pshift = 0;
+    const std::size_t off_pscale = r;
+    const std::size_t off_plin = 2 * r;
+    const std::size_t off_pshear = 2 * r + low;
+    const std::size_t off_pcond = 2 * r + 2 * low;
+    const std::size_t off_fshift = 2 * r + 3 * low;
+    const std::size_t off_fscale = off_fshift + m;
+    const std::size_t off_flin = off_fscale + m;
+    const std::size_t off_fcond = off_flin + m * r;
+
+    const double m_inv = 1.0 / static_cast<double>(m);
+    const double prox_parent = 0.25 * inverse_tau_;
+    const double prox_fiber = prox_parent * m_inv;
+    for (std::size_t j = 0; j < values.size(); ++j) {
+      const double w_prox = (j < off_fshift) ? prox_parent : prox_fiber;
+      const double diff = values[j] - previous_[j];
+      objective += 0.5 * w_prox * diff * diff;
+      gradient[j] += w_prox * diff;
+    }
+
+    const double dev_scale = (m > 1) ? scale_shrink_ * (1.0 + 0.15 * static_cast<double>(m)) : 0.0;
+    if (location_ridge_ > 0.0 || dev_scale > 0.0) {
+      double mean_fscale = 0.0;
+      for (std::size_t i = 0; i < m; ++i) mean_fscale += p.fiber_log_scale[i] * m_inv;
+      Vec mean_fcond(r, 0.0);
+      for (std::size_t i = 0; i < m; ++i) {
+        for (std::size_t k = 0; k < r; ++k) mean_fcond[k] += p.fiber_cond_scale[i * r + k] * m_inv;
+      }
+      if (location_ridge_ > 0.0) {
+        double loc_sq = 0.0;
+        for (std::size_t i = 0; i < m; ++i) {
+          loc_sq += p.fiber_shift[i] * p.fiber_shift[i];
+          gradient[off_fshift + i] += location_ridge_ * p.fiber_shift[i];
+          const std::size_t row = i * r;
+          for (std::size_t k = 0; k < r; ++k) {
+            loc_sq += p.fiber_linear[row + k] * p.fiber_linear[row + k];
+            gradient[off_flin + row + k] += location_ridge_ * p.fiber_linear[row + k];
+          }
+        }
+        objective += 0.5 * location_ridge_ * loc_sq;
+      }
+      if (dev_scale > 0.0) {
+        double dev_sq = 0.0;
+        for (std::size_t i = 0; i < m; ++i) {
+          const double ds = p.fiber_log_scale[i] - mean_fscale;
+          dev_sq += ds * ds;
+          gradient[off_fscale + i] += dev_scale * ds;
+          const std::size_t row = i * r;
+          for (std::size_t k = 0; k < r; ++k) {
+            const double dc = p.fiber_cond_scale[row + k] - mean_fcond[k];
+            dev_sq += dc * dc;
+            gradient[off_fcond + row + k] += dev_scale * dc;
+          }
+        }
+        objective += 0.5 * dev_scale * dev_sq;
+      }
+    }
+
+    RNG random(seed_);
+    const std::size_t m_total = 2 * pairs_;
+    const double weight = 1.0 / static_cast<double>(m_total);
+    const std::size_t num_blocks = (pairs_ + 1) / 2;
+    Vec parent0_strata(num_blocks, 0.0);
+    double strata_m2 = 0.0;
+    for (std::size_t blk = 0; blk < num_blocks; ++blk) {
+      const double u_mid = 0.5 + (static_cast<double>(blk) + 0.5) /
+                                     (2.0 * static_cast<double>(num_blocks));
+      parent0_strata[blk] = transport_detail::normal_upper_quantile(u_mid);
+      strata_m2 += parent0_strata[blk] * parent0_strata[blk];
+    }
+    const double strata_scale =
+        strata_m2 > 0.0 ? std::sqrt(static_cast<double>(num_blocks) / strata_m2) : 1.0;
+    for (double& qv : parent0_strata) qv *= strata_scale;
+
+    std::vector<Vec> z_rows(m_total, Vec(d, 0.0));
+    std::vector<Vec> par_ell(m_total), par_deriv(m_total), fib_ell(m_total), fib_deriv(m_total);
+    std::vector<double> q_batch(m_total * d, 0.0);
+
+    Vec saved_parent(r, 0.0), saved_base(d, 0.0);
+    for (std::size_t pair = 0; pair < pairs_; ++pair) {
+      if (pair % 2 == 0) {
+        saved_parent[0] = parent0_strata[pair / 2];
+        for (std::size_t k = 1; k < r; ++k) saved_parent[k] = random.normal();
+      }
+      for (std::size_t j = 0; j < d; ++j) saved_base[j] = random.normal();
+      const double p_sign = (pair % 2 == 0) ? 1.0 : -1.0;
+      const double f_signs[2] = {-1.0, 1.0};
+      for (std::size_t s = 0; s < 2; ++s) {
+        const std::size_t row = 2 * pair + s;
+        for (std::size_t j = 0; j < d; ++j) z_rows[row][j] = f_signs[s] * saved_base[j];
+        for (std::size_t k = 0; k < r; ++k) z_rows[row][parents_[k]] = p_sign * saved_parent[k];
+        Vec u;
+        transport_detail::hierarchical_inner(z_rows[row], parents_, fibers_, p, u,
+                                             par_ell[row], par_deriv[row],
+                                             fib_ell[row], fib_deriv[row]);
+        Vec q = basis_.apply(u);
+        for (std::size_t j = 0; j < d; ++j) q[j] += mean_[j];
+        finite(q, "batch hierarchical objective point");
+        std::memcpy(q_batch.data() + row * d, q.data(), d * sizeof(double));
+      }
+    }
+
+    std::vector<double> u_batch(m_total, NAN);
+    std::vector<double> g_batch(m_total * d, NAN);
+    std::vector<std::uint8_t> valid_batch(m_total, 0);
+    target_.evaluate_batch(m_total, q_batch.data(), true,
+                           u_batch.data(), g_batch.data(), valid_batch.data());
+
+    Vec phys_grad(d);
+    for (std::size_t row = 0; row < m_total; ++row) {
+      if (!valid_batch[row] || !std::isfinite(u_batch[row])) {
+        throw NumericalError("nonfinite batch hierarchical objective evaluation");
+      }
+      std::memcpy(phys_grad.data(), g_batch.data() + row * d, d * sizeof(double));
+      const Vec gamma = basis_.apply(phys_grad, true);
+      const double logdet = transport_detail::sum(par_ell[row]) + transport_detail::sum(fib_ell[row]);
+      objective += weight * (u_batch[row] - logdet);
+
+      for (std::size_t k = 0; k < r; ++k) {
+        const std::size_t pk = parents_[k];
+        const double ak = z_rows[row][pk];
+        const double g_pk = gamma[pk];
+        const double scale_term =
+            (g_pk * std::exp(par_ell[row][k]) * ak - 1.0) * par_deriv[row][k];
+        gradient[off_pshift + k] += weight * g_pk;
+        gradient[off_pscale + k] += weight * scale_term;
+        for (std::size_t j = 0; j < k; ++j) {
+          const double aj = z_rows[row][parents_[j]];
+          const auto idx = transport_detail::lower_index(k, j);
+          gradient[off_plin + idx] += weight * g_pk * aj;
+          gradient[off_pshear + idx] += weight * g_pk * (aj * aj - 1.0);
+          gradient[off_pcond + idx] += weight * scale_term * aj;
+        }
+      }
+      for (std::size_t i = 0; i < m; ++i) {
+        const std::size_t fi = fibers_[i];
+        const double zf = z_rows[row][fi];
+        const double g_fi = gamma[fi];
+        const double scale_term =
+            (g_fi * std::exp(fib_ell[row][i]) * zf - 1.0) * fib_deriv[row][i];
+        gradient[off_fshift + i] += weight * g_fi;
+        gradient[off_fscale + i] += weight * scale_term;
+        const std::size_t r_off = i * r;
+        for (std::size_t k = 0; k < r; ++k) {
+          const double ak = z_rows[row][parents_[k]];
+          gradient[off_flin + r_off + k] += weight * g_fi * (2.0 * std::tanh(0.5 * ak));
+          gradient[off_fcond + r_off + k] += weight * scale_term * ak;
+        }
+      }
+    }
+    finite(objective, "batch hierarchical objective");
+    finite(gradient, "batch hierarchical objective gradient");
+  }
+};
+
+struct LocalizedStart {
+  Vec mean;
+  std::shared_ptr<const LowRankBasis> basis;
+  TransportEvidence ev;
+  std::size_t iterations = 0;
+  bool valid = false;
+};
+
+inline LocalizedStart localize_lbfgs_path(
+    BudgetBatchTarget& work, const Vec& start, const Vec& units,
+    std::size_t max_iterations, std::size_t history,
+    std::size_t val_pairs, std::uint64_t val_seed) {
+  LocalizedStart out;
+  const std::size_t d = start.size();
+  variational_detail::InverseSecants inverse(d, std::clamp<std::size_t>(history, 1, 64));
+  pilot_detail::Evaluation current;
+  try {
+    current = pilot_detail::evaluate(work, start, units);
+  } catch (const NumericalError&) {
+    return out;
+  }
+
+  out.mean = current.q;
+  out.basis = std::make_shared<LowRankBasis>(units, std::vector<Vec>{}, Vec{});
+  try {
+    out.ev = batch_gaussian_evidence(work, out.mean, out.basis, val_pairs, val_seed);
+    out.valid = !out.ev.invalid;
+  } catch (const variational_detail::BudgetExhausted&) {
+    return out;
+  }
+
+  double radius = 5.0;
+  try {
+    for (std::size_t iter = 0; iter < max_iterations && work.available(8); ++iter) {
+      if (std::sqrt(pilot_detail::inner(current.g, current.g)) < 1e-9) break;
+      Vec direction = inverse.apply(current.g);
+      for (double& x : direction) x = -x;
+      if (!(pilot_detail::inner(current.g, direction) < 0.0)) {
+        inverse = variational_detail::InverseSecants(d, std::clamp<std::size_t>(history, 1, 64));
+        direction = current.g;
+        for (double& x : direction) x = -x;
+        if (!(pilot_detail::inner(current.g, direction) < 0.0)) break;
+      }
+      pilot_detail::Evaluation next;
+      if (!pilot_detail::line_search(work, units, current, direction, next, radius)) {
+        if (inverse.steps.empty()) break;
+        inverse = variational_detail::InverseSecants(d, std::clamp<std::size_t>(history, 1, 64));
+        direction = current.g;
+        for (double& x : direction) x = -x;
+        if (!pilot_detail::line_search(work, units, current, direction, next, radius)) break;
+      }
+      Vec s(d), y(d);
+      for (std::size_t j = 0; j < d; ++j) {
+        s[j] = (next.q[j] - current.q[j]) / units[j];
+        y[j] = next.g[j] - current.g[j];
+      }
+      inverse.add(std::move(s), std::move(y));
+      current = std::move(next);
+      out.iterations = iter + 1;
+
+      // Optional late-stage checkpointing after initial localization burn-in.
+      const bool check_here = (iter >= 60) && ((iter + 1) % 50 == 0) && (d <= 256);
+      if (check_here && work.available(2 * val_pairs + 4)) {
+        try {
+          auto ck_B = inverse.factor(units);
+          Vec ck_mean = current.q;
+          const Vec ck_shift = inverse.apply(current.g);
+          for (std::size_t j = 0; j < d; ++j) ck_mean[j] -= units[j] * ck_shift[j];
+          auto ck_ev = batch_gaussian_evidence(work, ck_mean, ck_B, val_pairs, val_seed);
+          if (!ck_ev.invalid && (!out.valid || ck_ev.mean > out.ev.mean)) {
+            out.mean = std::move(ck_mean);
+            out.basis = std::move(ck_B);
+            out.ev = ck_ev;
+            out.valid = true;
+          }
+        } catch (const NumericalError&) {}
+      }
+    }
+  } catch (const variational_detail::BudgetExhausted&) {}
+
+  // Compare final L-BFGS secant factor, Newton-shifted secant factor, and unit center at current.q.
+  std::vector<std::pair<Vec, std::shared_ptr<const LowRankBasis>>> candidates;
+  try {
+    auto sec_B = inverse.factor(units);
+    Vec shifted = current.q;
+    const Vec delta = inverse.apply(current.g);
+    for (std::size_t j = 0; j < d; ++j) shifted[j] -= units[j] * delta[j];
+    candidates.emplace_back(std::move(shifted), sec_B);
+    candidates.emplace_back(current.q, sec_B);
+  } catch (const NumericalError&) {}
+  candidates.emplace_back(current.q, std::make_shared<LowRankBasis>(units, std::vector<Vec>{}, Vec{}));
+
+  for (auto& cand : candidates) {
+    if (!work.available(2 * val_pairs)) break;
+    try {
+      auto ev = batch_gaussian_evidence(work, cand.first, cand.second, val_pairs, val_seed);
+      if (!ev.invalid && (!out.valid || ev.mean > out.ev.mean)) {
+        out.mean = std::move(cand.first);
+        out.basis = std::move(cand.second);
+        out.ev = ev;
+        out.valid = true;
+      }
+    } catch (const variational_detail::BudgetExhausted&) {
+      break;
+    } catch (const NumericalError&) {}
+  }
+
+  if (!out.valid && work.available(2 * val_pairs + 4)) {
+    out.mean = current.q;
+    try {
+      out.basis = inverse.factor(units);
+    } catch (const NumericalError&) {
+      out.basis = std::make_shared<LowRankBasis>(units, std::vector<Vec>{}, Vec{});
+    }
+    try {
+      out.ev = ensure_valid_batch_gaussian(work, out.mean, out.basis, val_pairs, val_seed);
+      out.valid = !out.ev.invalid;
+    } catch (const variational_detail::BudgetExhausted&) {}
+    catch (const NumericalError&) {}
+  }
+  return out;
+}
+
+}  // namespace stein_detail
+
+// First-order O(d*r) instrumental-variable Stein low-rank + diagonal VI with optional
+// parallel triangular/hierarchical transport refinement.
+inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
+                                  const Vec& units, RNG& random,
+                                  SteinViOptions options = {}) {
+  const std::size_t d = target.dimension();
+  require(d > 0 && initial.size() == d && units.size() == d, "stein_vi dimension mismatch");
+  finite(initial, "stein_vi initial position");
+  finite(units, "stein_vi coordinate units");
+  for (double u : units) require(u > 0.0, "stein_vi coordinate units must be positive");
+
+  const std::size_t rank = std::clamp<std::size_t>(options.rank, 1, std::min<std::size_t>(d, 128));
+  const std::size_t val_pairs = std::clamp<std::size_t>(options.holdout_pairs, 8, 256);
+  const std::uint64_t val_seed = random.seed64();
+  const std::uint64_t stein_seed = random.seed64();
+  const std::uint64_t dir_seed = random.seed64();
+  const std::uint64_t trans_seed = random.seed64();
+  const std::uint64_t trans_val_seed = random.seed64();
+  const std::uint64_t audit_seed = random.seed64();
+  const std::uint64_t start_seed = random.seed64();
+
+  SteinViResult out;
+  if (options.transport_mode == 0) {
+    out.mean = initial;
+    out.basis = std::make_shared<LowRankBasis>(Vec(d, 1.0), std::vector<Vec>{}, Vec{});
+    out.map = std::make_shared<LowRankTransport>(
+        initial, out.basis, std::vector<Vec>{}, transport_detail::identity_parameters(0));
+    out.marginal_scales.assign(d, 1.0);
+    out.conditional_scales.assign(d, 1.0);
+    out.gaussian_score_residual_ms.assign(d, 0.0);
+    out.transport_score_residual_ms.assign(d, 0.0);
+    out.z_start.assign(d, 0.0);
+    out.q_start = initial;
+    out.selected_kind = "none";
+    out.termination_reason = "transport_none";
+    return out;
+  }
+
+  stein_detail::BudgetBatchTarget work(target, std::max<std::size_t>(512, options.fit_budget));
+  const std::size_t lbfgs_budget = std::max<std::size_t>(128, (options.fit_budget * 2) / 5);
+  stein_detail::BudgetBatchTarget lbfgs_work(target, lbfgs_budget);
+
+  // 1. Mode localization via L-BFGS + Gilbert-Lemarechal secant initialization.
+  stein_detail::LocalizedStart best_loc = stein_detail::localize_lbfgs_path(
+      lbfgs_work, initial, units, options.lbfgs_iterations, options.lbfgs_history,
+      std::min<std::size_t>(16, val_pairs), val_seed);
+  out.selected_path = 0;
+
+  const bool non_zero_init = (initial != Vec(d, 0.0));
+  if (!options.preserve_basin && non_zero_init && lbfgs_work.available(64)) {
+    auto zero_loc = stein_detail::localize_lbfgs_path(
+        lbfgs_work, Vec(d, 0.0), units, options.lbfgs_iterations, options.lbfgs_history,
+        std::min<std::size_t>(16, val_pairs), val_seed);
+    if (zero_loc.valid && (!best_loc.valid || zero_loc.ev.mean > best_loc.ev.mean)) {
+      best_loc = std::move(zero_loc);
+      out.selected_path = 1;
+    }
+  }
+  if (!best_loc.valid && options.preserve_basin && non_zero_init) {
+    auto rescue_loc = stein_detail::localize_lbfgs_path(
+        lbfgs_work, Vec(d, 0.0), units, options.lbfgs_iterations, options.lbfgs_history,
+        std::min<std::size_t>(16, val_pairs), val_seed);
+    if (rescue_loc.valid) {
+      best_loc = std::move(rescue_loc);
+      out.selected_path = 1;
+    }
+  }
+  work.used += lbfgs_work.used;
+  if (!best_loc.valid || !best_loc.basis) {
+    throw NumericalError("stein_vi failed to locate a finite initial Gaussian neighborhood");
+  }
+
+  out.mean = std::move(best_loc.mean);
+  out.basis = std::move(best_loc.basis);
+  out.lbfgs_iterations = best_loc.iterations;
+
+  // Evaluate initial validation evidence on full val_pairs.
+  TransportEvidence curr_val = stein_detail::ensure_valid_batch_gaussian(
+      target, out.mean, out.basis, val_pairs, val_seed);
+  if (curr_val.invalid) {
+    throw NumericalError("stein_vi initial Gaussian failed held-out validation");
+  }
+
+  // 2. First-order O(d*r) Stein-IV low-rank + diagonal passes.
+  RNG stein_rng(stein_seed);
+  constexpr double kAlpha = 0.8;
+  constexpr double kBeta = 0.6;
+
+  for (std::size_t pass = 0; pass < options.stein_passes; ++pass) {
+    if (curr_val.log_ratio_sd < 1e-7 && curr_val.score_residual_rms < 1e-4 &&
+        std::abs(curr_val.mean) < 1e9) {
+      break;
+    }
+
+    const bool direct_dense = (d <= 64 && d <= rank);
+    const std::size_t K_pairs = direct_dense
+        ? std::max<std::size_t>(48, 4 * d)
+        : std::max<std::size_t>(48, 2 * std::min<std::size_t>(rank, 48) + 16);
+    if (!work.available(2 * K_pairs + 2 * val_pairs)) {
+      out.fitting_budget_exhausted = true;
+      break;
+    }
+
+    std::vector<Vec> Z_raw(K_pairs, Vec(d));
+    std::vector<Vec> U_raw(K_pairs, Vec(d));
+    for (std::size_t k = 0; k < K_pairs; ++k) {
+      for (std::size_t j = 0; j < d; ++j) {
+        const double z = stein_rng.normal();
+        const double e = stein_rng.normal();
+        Z_raw[k][j] = z;
+        U_raw[k][j] = kAlpha * z + kBeta * e;
+      }
+    }
+
+    double probe_scale = 1.0;
+    std::vector<Vec> Z_pos, U_pos, Y_pos;
+    Vec s_mean(d, 0.0);
+
+    for (int shrink_try = 0; shrink_try < 2; ++shrink_try) {
+      if (!work.available(2 * K_pairs)) { out.fitting_budget_exhausted = true; break; }
+      std::vector<double> q_batch(2 * K_pairs * d);
+      for (std::size_t k = 0; k < K_pairs; ++k) {
+        Vec u_scaled(d);
+        for (std::size_t j = 0; j < d; ++j) u_scaled[j] = probe_scale * U_raw[k][j];
+        const Vec off = out.basis->apply(u_scaled);
+        for (std::size_t j = 0; j < d; ++j) {
+          q_batch[(2 * k) * d + j] = out.mean[j] + off[j];
+          q_batch[(2 * k + 1) * d + j] = out.mean[j] - off[j];
+        }
+      }
+
+      std::vector<double> u_eval(2 * K_pairs, NAN);
+      std::vector<double> g_eval(2 * K_pairs * d, NAN);
+      std::vector<std::uint8_t> ok_eval(2 * K_pairs, 0);
+      work.evaluate_batch(2 * K_pairs, q_batch.data(), true,
+                          u_eval.data(), g_eval.data(), ok_eval.data());
+
+      Z_pos.clear();
+      U_pos.clear();
+      Y_pos.clear();
+      std::fill(s_mean.begin(), s_mean.end(), 0.0);
+      Vec g_p(d), g_n(d);
+
+      for (std::size_t k = 0; k < K_pairs; ++k) {
+        if (!ok_eval[2 * k] || !ok_eval[2 * k + 1]) continue;
+        std::memcpy(g_p.data(), g_eval.data() + (2 * k) * d, d * sizeof(double));
+        std::memcpy(g_n.data(), g_eval.data() + (2 * k + 1) * d, d * sizeof(double));
+        // Score s = -B0^T grad_U.
+        Vec s_p = out.basis->apply(g_p, true);
+        Vec s_n = out.basis->apply(g_n, true);
+        Vec u_k(d), y_k(d);
+        for (std::size_t j = 0; j < d; ++j) {
+          s_p[j] = -s_p[j];
+          s_n[j] = -s_n[j];
+          s_mean[j] += 0.5 * (s_p[j] + s_n[j]);
+          u_k[j] = probe_scale * U_raw[k][j];
+          // s(u) = a - P_w u => -0.5 * (s(+u) - s(-u)) = P_w u.
+          y_k[j] = -0.5 * (s_p[j] - s_n[j]);
+        }
+        Z_pos.push_back(Z_raw[k]);
+        U_pos.push_back(std::move(u_k));
+        Y_pos.push_back(std::move(y_k));
+      }
+
+      const std::size_t min_needed = direct_dense
+          ? (d + 4)
+          : std::max<std::size_t>(14, std::min<std::size_t>(rank, 16) + 6);
+      if (Z_pos.size() >= min_needed) {
+        const double inv_v = 1.0 / static_cast<double>(Z_pos.size());
+        for (double& sv : s_mean) sv *= inv_v;
+        break;
+      }
+      probe_scale *= 0.5;
+    }
+
+    SteinPassRecord rec;
+    rec.pass = pass + 1;
+    rec.valid_pairs = Z_pos.size();
+    if (out.fitting_budget_exhausted || Z_pos.size() < 8) {
+      out.passes.push_back(rec);
+      break;
+    }
+
+    const std::size_t Kv = Z_pos.size();
+    // Factor P_w ≈ Lam^{1/2} [I + Q_p diag(mu_p - 1) Q_p^T] Lam^{1/2}
+    // so for any damping gamma in (0, 1], P_{w,gamma} = (1 - gamma) I + gamma P_w
+    // can be inverted and composed cleanly.
+    Vec lam_pol(d, 1.0);
+    std::vector<Vec> Q_p;
+    Vec mu_p;
+    bool factor_ok = false;
+
+    if (direct_dense && Kv >= d + 4) {
+      Vec G_zu(d * d, 0.0), G_zy(d * d, 0.0), P_raw;
+      for (std::size_t k = 0; k < Kv; ++k) {
+        for (std::size_t i = 0; i < d; ++i) {
+          const double zi = Z_pos[k][i];
+          for (std::size_t j = 0; j < d; ++j) {
+            G_zu[i * d + j] += zi * U_pos[k][j];
+            G_zy[i * d + j] += zi * Y_pos[k][j];
+          }
+        }
+      }
+      if (stein_detail::solve_linear_system(std::move(G_zu), std::move(G_zy), d, d, P_raw)) {
+        Vec P_sym(d * d, 0.0);
+        for (std::size_t i = 0; i < d; ++i) {
+          for (std::size_t j = 0; j <= i; ++j) {
+            P_sym[i * d + j] = P_sym[j * d + i] = 0.5 * (P_raw[i * d + j] + P_raw[j * d + i]);
+          }
+        }
+        Vec evals, evecs;
+        pilot_detail::symmetric_eigen(std::move(P_sym), d, evals, evecs);
+        lam_pol.assign(d, 1.0);
+        if (d == 1) {
+          lam_pol[0] = std::clamp(std::isfinite(evals[0]) && evals[0] > 0.0 ? evals[0] : 1.0, 0.04, 64.0);
+          factor_ok = true;
+          rec.subspace_rank = 0;
+        } else {
+          std::vector<Vec> raw_dirs(d, Vec(d, 0.0));
+          mu_p.resize(d);
+          for (std::size_t k = 0; k < d; ++k) {
+            mu_p[k] = std::clamp(std::isfinite(evals[k]) && evals[k] > 0.0 ? evals[k] : 1.0, 0.04, 64.0);
+            for (std::size_t j = 0; j < d; ++j) raw_dirs[k][j] = evecs[j * d + k];
+          }
+          Q_p = stein_detail::orthonormalize_columns(raw_dirs, d, 1e-10);
+          if (Q_p.size() == d) {
+            rec.subspace_rank = d;
+            factor_ok = true;
+          }
+        }
+      }
+    }
+
+    if (!factor_ok) {
+      // Scalable O(d*r) Subspace + Diagonal Stein-IV solver (zero d x d matrices).
+      Vec rms_y(d, 0.0), den_full(d, 0.0), num_full(d, 0.0);
+      for (std::size_t k = 0; k < Kv; ++k) {
+        for (std::size_t j = 0; j < d; ++j) {
+          rms_y[j] += Y_pos[k][j] * Y_pos[k][j];
+          den_full[j] += Z_pos[k][j] * U_pos[k][j];
+          num_full[j] += Z_pos[k][j] * Y_pos[k][j];
+        }
+      }
+      Vec lam(d, 1.0);
+      for (std::size_t j = 0; j < d; ++j) {
+        rms_y[j] = std::sqrt(std::max(rms_y[j] / static_cast<double>(Kv), 1e-24));
+        const double raw_l = num_full[j] / std::max(den_full[j], 1e-8);
+        lam[j] = std::clamp(std::isfinite(raw_l) ? raw_l : rms_y[j],
+                            0.15 * rms_y[j], 4.0 * rms_y[j]);
+      }
+
+      const std::size_t max_sub_k = (Kv > 12) ? std::min(rank, Kv - 10) : 0;
+      for (std::size_t it = 0; it < 12 && max_sub_k > 0; ++it) {
+        Vec inv_s(d);
+        for (std::size_t j = 0; j < d; ++j) inv_s[j] = 1.0 / std::sqrt(lam[j]);
+        std::vector<Vec> R_sc(Kv, Vec(d));
+        for (std::size_t k = 0; k < Kv; ++k) {
+          for (std::size_t j = 0; j < d; ++j) {
+            R_sc[k][j] = (Y_pos[k][j] - lam[j] * U_pos[k][j]) * inv_s[j];
+          }
+        }
+        Vec G_k(Kv * Kv, 0.0), ev_k, evec_k;
+        for (std::size_t k1 = 0; k1 < Kv; ++k1) {
+          for (std::size_t k2 = 0; k2 <= k1; ++k2) {
+            G_k[k1 * Kv + k2] = G_k[k2 * Kv + k1] = pilot_detail::inner(R_sc[k1], R_sc[k2]);
+          }
+        }
+        pilot_detail::symmetric_eigen(std::move(G_k), Kv, ev_k, evec_k);
+        const double med_ev = std::max(stein_detail::median_of(ev_k), 1e-24);
+        std::vector<std::size_t> ord_k(Kv);
+        std::iota(ord_k.begin(), ord_k.end(), 0);
+        std::sort(ord_k.begin(), ord_k.end(), [&](std::size_t a, std::size_t b) {
+          return ev_k[a] > ev_k[b];
+        });
+        std::vector<Vec> Qk_cols;
+        for (std::size_t idx = 0; idx < max_sub_k; ++idx) {
+          const std::size_t col = ord_k[idx];
+          if (!(ev_k[col] > 1.8 * med_ev)) break;
+          Vec qcol(Kv);
+          for (std::size_t k = 0; k < Kv; ++k) qcol[k] = evec_k[k * Kv + col];
+          Qk_cols.push_back(std::move(qcol));
+        }
+        if (Qk_cols.empty()) break;
+
+        // Project Z_pos, U_pos, Y_pos onto orthogonal complement of Qk_cols in R^{Kv}.
+        std::vector<Vec> Up = U_pos, Zp = Z_pos, Yp = Y_pos;
+        for (const auto& qk : Qk_cols) {
+          Vec pu(d, 0.0), pz(d, 0.0), py(d, 0.0);
+          for (std::size_t k = 0; k < Kv; ++k) {
+            const double w = qk[k];
+            for (std::size_t j = 0; j < d; ++j) {
+              pu[j] += w * Up[k][j];
+              pz[j] += w * Zp[k][j];
+              py[j] += w * Yp[k][j];
+            }
+          }
+          for (std::size_t k = 0; k < Kv; ++k) {
+            const double w = qk[k];
+            for (std::size_t j = 0; j < d; ++j) {
+              Up[k][j] -= w * pu[j];
+              Zp[k][j] -= w * pz[j];
+              Yp[k][j] -= w * py[j];
+            }
+          }
+        }
+        const double min_den = 0.15 * probe_scale * static_cast<double>(Kv);
+        for (std::size_t j = 0; j < d; ++j) {
+          double den = 0.0, num = 0.0;
+          for (std::size_t k = 0; k < Kv; ++k) {
+            den += Zp[k][j] * Up[k][j];
+            num += Zp[k][j] * Yp[k][j];
+          }
+          if (den > min_den && std::isfinite(num / den)) {
+            lam[j] = std::clamp(num / den, 0.02 * rms_y[j], 4.0 * rms_y[j]);
+          }
+        }
+      }
+
+      // Extract orthonormal subspace V_corr in correlation-scaled coordinates.
+      Vec inv_s(d), sqrt_lam(d);
+      for (std::size_t j = 0; j < d; ++j) {
+        sqrt_lam[j] = std::sqrt(lam[j]);
+        inv_s[j] = 1.0 / sqrt_lam[j];
+      }
+      std::vector<Vec> R_sc(Kv, Vec(d));
+      for (std::size_t k = 0; k < Kv; ++k) {
+        for (std::size_t j = 0; j < d; ++j) R_sc[k][j] = (Y_pos[k][j] - lam[j] * U_pos[k][j]) * inv_s[j];
+      }
+      Vec G_k(Kv * Kv, 0.0), ev_k, evec_k;
+      for (std::size_t k1 = 0; k1 < Kv; ++k1) {
+        for (std::size_t k2 = 0; k2 <= k1; ++k2) {
+          G_k[k1 * Kv + k2] = G_k[k2 * Kv + k1] = pilot_detail::inner(R_sc[k1], R_sc[k2]);
+        }
+      }
+      pilot_detail::symmetric_eigen(std::move(G_k), Kv, ev_k, evec_k);
+      std::vector<std::size_t> ord_k(Kv);
+      std::iota(ord_k.begin(), ord_k.end(), 0);
+      std::sort(ord_k.begin(), ord_k.end(), [&](std::size_t a, std::size_t b) {
+        return ev_k[a] > ev_k[b];
+      });
+      const std::size_t med_idx = Kv / 2;
+      Vec ev_copy = ev_k;
+      const double med_ev_final = std::max(stein_detail::median_of(std::move(ev_copy)), 1e-24);
+      const std::size_t want_r = (Kv > 6) ? std::min<std::size_t>({rank, Kv / 2, (d + 1) / 2}) : 0;
+      std::vector<Vec> V_raw;
+      for (std::size_t idx = 0; idx < want_r; ++idx) {
+        const std::size_t col = ord_k[idx];
+        if (!(ev_k[col] > 1e-20)) break;
+        if (idx >= 6 && !(ev_k[col] > 1.6 * med_ev_final)) break;
+        Vec v(d, 0.0);
+        for (std::size_t k = 0; k < Kv; ++k) {
+          const double w = evec_k[k * Kv + col];
+          for (std::size_t j = 0; j < d; ++j) v[j] += R_sc[k][j] * w;
+        }
+        V_raw.push_back(std::move(v));
+      }
+      (void)med_idx;
+      std::vector<Vec> V_corr = stein_detail::orthonormalize_columns(V_raw, d, 1e-10);
+      lam_pol = lam;
+
+      if (!V_corr.empty() && work.available(2 * std::max<std::size_t>(24, 3 * V_corr.size()) + 2 * val_pairs)) {
+        const std::size_t r_eff = V_corr.size();
+        const std::size_t K_sub = std::max<std::size_t>(24, 3 * r_eff);
+        std::vector<Vec> Z_sub(K_sub, Vec(r_eff)), A_sub(K_sub, Vec(r_eff));
+        std::vector<double> q_sub_batch(2 * K_sub * d, 0.0);
+        for (std::size_t k = 0; k < K_sub; ++k) {
+          Vec u_sub(d, 0.0);
+          for (std::size_t i = 0; i < r_eff; ++i) {
+            const double z = stein_rng.normal();
+            const double e = stein_rng.normal();
+            Z_sub[k][i] = z;
+            A_sub[k][i] = probe_scale * (kAlpha * z + kBeta * e);
+            const double ai = A_sub[k][i];
+            for (std::size_t j = 0; j < d; ++j) u_sub[j] += ai * V_corr[i][j];
+          }
+          for (std::size_t j = 0; j < d; ++j) u_sub[j] *= inv_s[j];
+          const Vec off = out.basis->apply(u_sub);
+          for (std::size_t j = 0; j < d; ++j) {
+            q_sub_batch[(2 * k) * d + j] = out.mean[j] + off[j];
+            q_sub_batch[(2 * k + 1) * d + j] = out.mean[j] - off[j];
+          }
+        }
+
+        std::vector<double> u_sub_eval(2 * K_sub, NAN);
+        std::vector<double> g_sub_eval(2 * K_sub * d, NAN);
+        std::vector<std::uint8_t> ok_sub(2 * K_sub, 0);
+        work.evaluate_batch(2 * K_sub, q_sub_batch.data(), true,
+                            u_sub_eval.data(), g_sub_eval.data(), ok_sub.data());
+
+        Vec G_za(r_eff * r_eff, 0.0), G_zy(r_eff * r_eff, 0.0);
+        std::size_t sub_valid = 0;
+        Vec gp(d), gn(d);
+        for (std::size_t k = 0; k < K_sub; ++k) {
+          if (!ok_sub[2 * k] || !ok_sub[2 * k + 1]) continue;
+          ++sub_valid;
+          std::memcpy(gp.data(), g_sub_eval.data() + (2 * k) * d, d * sizeof(double));
+          std::memcpy(gn.data(), g_sub_eval.data() + (2 * k + 1) * d, d * sizeof(double));
+          Vec sp = out.basis->apply(gp, true);
+          Vec sn = out.basis->apply(gn, true);
+          Vec y_scaled(d);
+          for (std::size_t j = 0; j < d; ++j) y_scaled[j] = 0.5 * (sp[j] - sn[j]) * inv_s[j];
+          Vec y_proj(r_eff, 0.0);
+          for (std::size_t i = 0; i < r_eff; ++i) y_proj[i] = dot(V_corr[i], y_scaled);
+          for (std::size_t i = 0; i < r_eff; ++i) {
+            const double zi = Z_sub[k][i];
+            for (std::size_t j = 0; j < r_eff; ++j) {
+              G_za[i * r_eff + j] += zi * A_sub[k][j];
+              G_zy[i * r_eff + j] += zi * y_proj[j];
+            }
+          }
+        }
+
+        Vec P_sub_raw;
+        if (sub_valid >= r_eff + 2 &&
+            stein_detail::solve_linear_system(std::move(G_za), std::move(G_zy), r_eff, r_eff, P_sub_raw)) {
+          Vec Delta_sub(r_eff * r_eff, 0.0);
+          for (std::size_t i = 0; i < r_eff; ++i) {
+            for (std::size_t j = 0; j <= i; ++j) {
+              const double p_ij = 0.5 * (P_sub_raw[i * r_eff + j] + P_sub_raw[j * r_eff + i]);
+              Delta_sub[i * r_eff + j] = Delta_sub[j * r_eff + i] = p_ij - (i == j ? 1.0 : 0.0);
+            }
+          }
+          // Polish diagonal lam by subtracting the measured rank-r_eff action on (U_pos, Y_pos).
+          Vec pol_num(d, 0.0);
+          for (std::size_t k = 0; k < Kv; ++k) {
+            Vec u_sc(d);
+            for (std::size_t j = 0; j < d; ++j) u_sc[j] = U_pos[k][j] * sqrt_lam[j];
+            Vec u_v(r_eff, 0.0), d_uv(r_eff, 0.0);
+            for (std::size_t i = 0; i < r_eff; ++i) u_v[i] = dot(V_corr[i], u_sc);
+            for (std::size_t i = 0; i < r_eff; ++i) {
+              double s = 0.0;
+              for (std::size_t l = 0; l < r_eff; ++l) s += Delta_sub[i * r_eff + l] * u_v[l];
+              d_uv[i] = s;
+            }
+            Vec off_row(d, 0.0);
+            for (std::size_t i = 0; i < r_eff; ++i) {
+              const double c = d_uv[i];
+              for (std::size_t j = 0; j < d; ++j) off_row[j] += c * V_corr[i][j];
+            }
+            for (std::size_t j = 0; j < d; ++j) {
+              const double y_res = Y_pos[k][j] - off_row[j] * sqrt_lam[j];
+              pol_num[j] += Z_pos[k][j] * y_res;
+            }
+          }
+          for (std::size_t j = 0; j < d; ++j) {
+            const double cand = pol_num[j] / std::max(den_full[j], 1e-8);
+            lam_pol[j] = std::clamp(std::isfinite(cand) ? cand : lam[j],
+                                    0.02 * rms_y[j], 8.0 * rms_y[j]);
+          }
+
+          // Re-express P_w = Lam_pol^{1/2} [I + Qw (Rw Delta_sub Rw^T) Qw^T] Lam_pol^{1/2}.
+          std::vector<Vec> M_cols(r_eff, Vec(d));
+          for (std::size_t i = 0; i < r_eff; ++i) {
+            for (std::size_t j = 0; j < d; ++j) {
+              M_cols[i][j] = (sqrt_lam[j] / std::sqrt(lam_pol[j])) * V_corr[i][j];
+            }
+          }
+          std::vector<Vec> Qw = stein_detail::orthonormalize_columns(M_cols, d, 1e-10);
+          const std::size_t rw_rows = Qw.size();
+          if (rw_rows > 0) {
+            Vec Rw(rw_rows * r_eff, 0.0);
+            for (std::size_t i = 0; i < rw_rows; ++i) {
+              for (std::size_t j = 0; j < r_eff; ++j) Rw[i * r_eff + j] = dot(Qw[i], M_cols[j]);
+            }
+            Vec inner_mat(rw_rows * rw_rows, 0.0);
+            for (std::size_t i = 0; i < rw_rows; ++i) {
+              for (std::size_t j = 0; j <= i; ++j) {
+                double s = (i == j) ? 1.0 : 0.0;
+                for (std::size_t a = 0; a < r_eff; ++a) {
+                  double da = 0.0;
+                  for (std::size_t b = 0; b < r_eff; ++b) da += Delta_sub[a * r_eff + b] * Rw[j * r_eff + b];
+                  s += Rw[i * r_eff + a] * da;
+                }
+                inner_mat[i * rw_rows + j] = inner_mat[j * rw_rows + i] = s;
+              }
+            }
+            Vec ev_c, W_c;
+            pilot_detail::symmetric_eigen(std::move(inner_mat), rw_rows, ev_c, W_c);
+            std::vector<Vec> qc_raw(rw_rows, Vec(d, 0.0));
+            mu_p.resize(rw_rows);
+            for (std::size_t k = 0; k < rw_rows; ++k) {
+              mu_p[k] = std::clamp(std::isfinite(ev_c[k]) && ev_c[k] > 0.0 ? ev_c[k] : 1.0, 0.02, 64.0);
+              for (std::size_t i = 0; i < rw_rows; ++i) {
+                const double w = W_c[i * rw_rows + k];
+                for (std::size_t j = 0; j < d; ++j) qc_raw[k][j] += Qw[i][j] * w;
+              }
+            }
+            Q_p = stein_detail::orthonormalize_columns(qc_raw, d, 1e-10);
+            if (Q_p.size() == rw_rows) {
+              rec.subspace_rank = rw_rows;
+              factor_ok = true;
+            } else {
+              Q_p.clear();
+              mu_p.clear();
+              factor_ok = true;
+            }
+          } else {
+            factor_ok = true;
+          }
+        } else {
+          factor_ok = true;
+        }
+      } else {
+        factor_ok = true;
+      }
+    }
+
+    // Compute Newton/Stein mean displacement P_w^{-1} s_mean once, then test damped steps.
+    Vec d_c_full(d);
+    for (std::size_t j = 0; j < d; ++j) {
+      d_c_full[j] = 1.0 / std::sqrt(std::clamp(lam_pol[j], 1e-8, 1e8));
+    }
+    Vec psi_c_full(mu_p.size());
+    for (std::size_t k = 0; k < mu_p.size(); ++k) {
+      psi_c_full[k] = 1.0 / std::sqrt(std::clamp(mu_p[k], 1e-8, 1e8));
+    }
+    LowRankBasis C_full(d_c_full, Q_p, psi_c_full);
+    const Vec du_full = C_full.apply(C_full.apply(s_mean, true), false);
+    const double du_norm = std::sqrt(dot(du_full, du_full));
+    const double max_step = 4.0 * std::sqrt(static_cast<double>(std::max<std::size_t>(d, 4)));
+    const double step_clip = (du_norm > max_step) ? (max_step / du_norm) : 1.0;
+
+    bool accepted = false;
+    for (double gamma : {1.0, 0.5, 0.25, 0.1}) {
+      if (!work.available(2 * val_pairs)) { out.fitting_budget_exhausted = true; break; }
+      try {
+        Vec d_c(d);
+        for (std::size_t j = 0; j < d; ++j) {
+          const double lam_g = std::pow(lam_pol[j], gamma);
+          d_c[j] = 1.0 / std::sqrt(std::clamp(lam_g, 1e-8, 1e8));
+        }
+        Vec psi_c(mu_p.size());
+        for (std::size_t k = 0; k < mu_p.size(); ++k) {
+          const double mu_g = std::pow(mu_p[k], gamma);
+          psi_c[k] = 1.0 / std::sqrt(std::clamp(mu_g, 1e-8, 1e8));
+        }
+        Vec du = du_full;
+        for (double& x : du) x *= gamma * step_clip;
+        const Vec dq = out.basis->apply(du);
+        Vec cand_mean(d);
+        for (std::size_t j = 0; j < d; ++j) cand_mean[j] = out.mean[j] + dq[j];
+
+        auto cand_basis = stein_detail::compose_low_rank_bases(*out.basis, d_c, Q_p, psi_c, rank);
+        const auto cand_val = stein_detail::batch_gaussian_evidence(
+            work, cand_mean, cand_basis, val_pairs, val_seed);
+        if (!cand_val.invalid && cand_val.mean > curr_val.mean + 1e-6) {
+          out.mean = std::move(cand_mean);
+          out.basis = std::move(cand_basis);
+          curr_val = cand_val;
+          rec.step_scale = gamma;
+          rec.holdout_elbo = curr_val.mean;
+          rec.score_residual_rms = curr_val.score_residual_rms;
+          rec.accepted = true;
+          accepted = true;
+          break;
+        }
+      } catch (const NumericalError&) {
+        continue;
+      }
+    }
+    if (!accepted) {
+      rec.holdout_elbo = curr_val.mean;
+      rec.score_residual_rms = curr_val.score_residual_rms;
+    }
+    out.passes.push_back(rec);
+    if (!accepted || out.fitting_budget_exhausted) break;
+  }
+
+  out.marginal_scales = out.basis->marginal_scales();
+  out.conditional_scales = out.basis->conditional_scales();
+
+  // 3. Odd log-curvature funnel coupling detection & optional nonlinear transport fitting.
+  const bool want_nonlinear = (options.transport_mode == 2) && (options.transport_rank > 0);
+  stein_detail::ParallelDirectionAnalysis analysis;
+  if (work.available(2 * options.direction_pairs)) {
+    try {
+      analysis = stein_detail::analyze_residuals_parallel(
+          work, out.mean, *out.basis,
+          want_nonlinear ? std::min(options.transport_rank, d) : 0,
+          options.direction_pairs, dir_seed, options.enable_hierarchical);
+    } catch (const variational_detail::BudgetExhausted&) {
+      out.fitting_budget_exhausted = true;
+    }
+  }
+  out.parent_couplings = analysis.couplings;
+  out.detected_parents = analysis.parents;
+
+  auto affine = std::make_shared<LowRankTransport>(
+      out.mean, out.basis, std::vector<Vec>{}, transport_detail::identity_parameters(0));
+  std::shared_ptr<const TransportMap> candidate = affine;
+  std::size_t fitted_rank = 0;
+
+  if (want_nonlinear && !out.fitting_budget_exhausted) {
+    TransportFit fit_tracker;
+    TransportFitOptions t_opts;
+    t_opts.rank = std::min(options.transport_rank, d);
+    t_opts.direction_pairs = options.direction_pairs;
+    t_opts.objective_pairs = options.objective_pairs;
+    t_opts.steps = options.transport_steps;
+    t_opts.iterations_per_step = options.transport_iterations;
+    t_opts.holdout_pairs = val_pairs;
+    t_opts.tau = options.tau;
+    t_opts.enable_hierarchical = options.enable_hierarchical;
+
+    if (!analysis.parents.empty() && !analysis.fibers.empty()) {
+      fitted_rank = analysis.parents.size();
+      std::vector<bool> is_parent(d, false);
+      for (auto idx : analysis.parents) is_parent[idx] = true;
+      auto hier_basis = transport_detail::decouple_parent_basis(*out.basis, is_parent);
+      TransportFitOptions hier_opts = t_opts;
+      hier_opts.history = std::max<std::size_t>(t_opts.history, 16);
+      hier_opts.steps = std::max<std::size_t>(t_opts.steps, 5);
+      hier_opts.iterations_per_step = std::max<std::size_t>(t_opts.iterations_per_step, 45);
+      Vec values(transport_detail::hierarchical_parameter_count_mr(analysis.fibers.size(), fitted_rank), 0.0);
+      fit_tracker.termination_reason = "maximum_outer_steps";
+      try {
+        transport_detail::run_proximal_lbfgs(
+            [&](const Vec& prev) {
+              return stein_detail::BatchHierarchicalObjective(
+                  work, out.mean, *hier_basis, analysis.parents, analysis.fibers,
+                  prev, t_opts.objective_pairs, trans_seed, t_opts.tau);
+            },
+            values, hier_opts, fit_tracker);
+      } catch (const variational_detail::BudgetExhausted&) {
+        out.fitting_budget_exhausted = true;
+        fit_tracker.termination_reason = "fitting_budget_exhausted";
+      }
+      candidate = std::make_shared<HierarchicalTransport>(
+          out.mean, hier_basis, analysis.parents, analysis.fibers, values);
+      out.transport_steps = fit_tracker.steps;
+      out.transport_iterations = fit_tracker.iterations;
+      out.termination_reason = fit_tracker.termination_reason;
+    } else if (!analysis.residual_directions.empty() &&
+               !(d >= 64 && curr_val.log_ratio_sd > 1.85)) {
+      fitted_rank = analysis.residual_directions.size();
+      Vec values(transport_detail::parameter_count(fitted_rank), 0.0);
+      fit_tracker.termination_reason = "maximum_outer_steps";
+      try {
+        transport_detail::run_proximal_lbfgs(
+            [&](const Vec& prev) {
+              return stein_detail::BatchSharedCouplingObjective(
+                  work, out.mean, *out.basis, analysis.residual_directions,
+                  prev, t_opts.objective_pairs, trans_seed, t_opts.tau);
+            },
+            values, t_opts, fit_tracker);
+      } catch (const variational_detail::BudgetExhausted&) {
+        out.fitting_budget_exhausted = true;
+        fit_tracker.termination_reason = "fitting_budget_exhausted";
+      }
+      candidate = std::make_shared<LowRankTransport>(
+          out.mean, out.basis, analysis.residual_directions, values);
+      out.transport_steps = fit_tracker.steps;
+      out.transport_iterations = fit_tracker.iterations;
+      out.termination_reason = fit_tracker.termination_reason;
+    } else if (!analysis.residual_directions.empty()) {
+      out.termination_reason = "shared_coupling_skipped_high_dim";
+    } else {
+      out.termination_reason = "no_nonlinear_directions";
+    }
+  }
+
+  out.fit_evaluations = work.used;
+
+  // 4. Held-out comparison & final untouched audit (recording per-coordinate score residuals).
+  std::vector<double> aff_pairs, cand_pairs;
+  out.gaussian_holdout = stein_detail::batch_transport_evidence(
+      target, *affine, val_pairs, trans_val_seed, &aff_pairs, &out.gaussian_score_residual_ms);
+
+  if (fitted_rank > 0) {
+    out.transport_holdout = stein_detail::batch_transport_evidence(
+        target, *candidate, val_pairs, trans_val_seed, &cand_pairs);
+    out.holdout_comparison = paired_transport_comparison(aff_pairs, cand_pairs);
+
+    const bool is_low_rank = std::string(candidate->kind()) == "low_rank";
+    bool improved = out.gaussian_holdout.invalid;
+    const double min_gain = std::isfinite(out.holdout_comparison.mcse)
+        ? std::max(0.05, 1.5 * out.holdout_comparison.mcse)
+        : 0.05;
+    if (!improved && out.transport_holdout.mean > out.gaussian_holdout.mean + min_gain) {
+      improved = true;
+      if (is_low_rank) {
+        const double aff_rmax = std::max(6.0, out.gaussian_holdout.score_residual_max);
+        const double aff_sd = std::max(1.2, out.gaussian_holdout.log_ratio_sd);
+        if (out.transport_holdout.log_ratio_sd > 1.50 * aff_sd ||
+            out.transport_holdout.score_residual_max > 2.00 * aff_rmax ||
+            (d >= 8 && out.transport_holdout.log_ratio_sd > 1.50)) {
+          improved = false;
+          out.fallback_reason = "low_rank_conditioning_degraded";
+        }
+      } else {
+        const double aff_rmax = std::max(12.0, out.gaussian_holdout.score_residual_max);
+        const double aff_sd = std::max(1.5, out.gaussian_holdout.log_ratio_sd);
+        if (out.transport_holdout.log_ratio_sd > 1.35 * aff_sd ||
+            out.transport_holdout.score_residual_max > 3.50 * aff_rmax) {
+          improved = false;
+          out.fallback_reason = "hierarchical_conditioning_degraded";
+        }
+      }
+    }
+
+    if (!out.transport_holdout.invalid && improved) {
+      out.selected_audit = stein_detail::batch_transport_evidence(
+          target, *candidate, val_pairs, audit_seed, nullptr, &out.transport_score_residual_ms);
+      bool audit_bad = false;
+      if (!out.gaussian_holdout.invalid) {
+        if (is_low_rank) {
+          const double aff_rmax = std::max(6.0, out.gaussian_holdout.score_residual_max);
+          const double aff_sd = std::max(1.2, out.gaussian_holdout.log_ratio_sd);
+          audit_bad = out.selected_audit.log_ratio_sd > 1.60 * aff_sd ||
+                      out.selected_audit.score_residual_max > 2.20 * aff_rmax ||
+                      (d >= 8 && out.selected_audit.log_ratio_sd > 1.60);
+        } else {
+          const double aff_rmax = std::max(12.0, out.gaussian_holdout.score_residual_max);
+          const double aff_sd = std::max(1.5, out.gaussian_holdout.log_ratio_sd);
+          audit_bad = out.selected_audit.log_ratio_sd > 1.50 * aff_sd ||
+                      out.selected_audit.score_residual_max > 4.00 * aff_rmax;
+        }
+      }
+      if (!out.selected_audit.invalid && !audit_bad) {
+        out.transport_accepted = true;
+        out.map = std::move(candidate);
+        out.selected_kind = out.map->kind();
+      } else {
+        out.fallback_reason = out.selected_audit.invalid ? "nonlinear_final_audit_nonfinite"
+                                                         : "nonlinear_audit_conditioning_degraded";
+      }
+    } else if (out.fallback_reason.empty()) {
+      out.fallback_reason = out.transport_holdout.invalid ? "nonlinear_validation_nonfinite"
+                                                          : "nonlinear_not_improved";
+    }
+  } else if (want_nonlinear && out.fallback_reason.empty()) {
+    out.fallback_reason = out.fitting_budget_exhausted ? "fitting_budget_exhausted"
+                                                       : "no_nonlinear_directions";
+  }
+
+  if (!out.transport_accepted) {
+    out.map = affine;
+    out.selected_kind = "affine";
+    out.selected_audit = stein_detail::batch_transport_evidence(
+        target, *affine, val_pairs, audit_seed, nullptr, &out.transport_score_residual_ms);
+    if (out.gaussian_score_residual_ms.empty()) {
+      out.gaussian_score_residual_ms = out.transport_score_residual_ms;
+    }
+  }
+
+  // Generate a validated starting point in latent and physical coordinates.
+  RNG start_rng(start_seed);
+  bool start_ok = false;
+  for (int attempt = 0; attempt < 8 && !start_ok; ++attempt) {
+    Vec z_try(d);
+    for (double& x : z_try) x = start_rng.normal();
+    try {
+      Vec q_try = out.map->forward(z_try);
+      double u_s = 0.0;
+      Vec g_s;
+      target.evaluate(q_try, u_s, g_s);
+      finite(u_s, "stein_vi start potential");
+      finite(g_s, "stein_vi start gradient");
+      out.z_start = std::move(z_try);
+      out.q_start = std::move(q_try);
+      start_ok = true;
+    } catch (const NumericalError&) {}
+  }
+  if (!start_ok) {
+    out.z_start.assign(d, 0.0);
+    out.q_start = out.map->forward(out.z_start);
+  }
+
+  return out;
+}
+
+}  // namespace weftmc

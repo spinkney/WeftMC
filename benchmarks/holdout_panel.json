@@ -1,0 +1,133 @@
+{
+  "database_commit": "5545a1dd07ae297c36edecbcd82aa49097b4c385",
+  "exposure_status": "untouched_holdout",
+  "development_regression_panels": {
+    "families": "benchmarks/panel.json",
+    "walnutpie": "benchmarks/walnutpie.json"
+  },
+  "seeds": [
+    518209,
+    629317
+  ],
+  "models": {
+    "kilpisjarvi_mod-kilpisjarvi": {
+      "family": "linear regression",
+      "dimension": 3,
+      "published": true,
+      "reference_name": "kilpisjarvi_mod-kilpisjarvi",
+      "exposure_category": "untouched_program_and_data",
+      "stan_file": "kilpisjarvi.stan",
+      "data_name": "kilpisjarvi_mod",
+      "parameter_names": [
+        "alpha",
+        "beta",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "source_sha256": "49c1f6d1d7a12595957549ffac0159496c7216037dd07e7ff345e088394aba0a",
+      "data_sha256": "cfd9a8ffe8aa475511d65962b28b0e219cda61a7be926f43bf2e2f162bd20204",
+      "starts_sha256": "b7038de3ed7ea48f20b43d5a801ac42f5d65eae2a0785ec5487786d77436f08f",
+      "reference_sha256": "a7ee0f8ca2808fdd80c0eb7441a0269861c27597e8076fadf5130b1f39023988"
+    },
+    "nes_logit_data-nes_logit_model": {
+      "family": "logistic regression",
+      "dimension": 2,
+      "published": true,
+      "reference_name": "nes_logit_data-nes_logit_model",
+      "exposure_category": "untouched_program_and_data",
+      "stan_file": "nes_logit_model.stan",
+      "data_name": "nes_logit_data",
+      "parameter_names": [
+        "alpha",
+        "beta[1]"
+      ],
+      "diagnostic_only": [],
+      "source_sha256": "d72a517f816195755bb5e25f743320a0a85d9107c30ce0ae970f9332983bb6a1",
+      "data_sha256": "f24e9396fa71e24b6e5be47b15a62e32e90721882a261aae76bfca022c8de277",
+      "starts_sha256": "e6bbe349e7b96f5e1d11a8ffbc6c4aed1c4ae9937861dc9f18004d4d6012974e",
+      "reference_sha256": "614b44204371174bb33f66706939e28357afc00e506c2b99fbacfa3223d38c0b"
+    },
+    "dogs-dogs_hierarchical": {
+      "family": "bounded power-law learning",
+      "dimension": 2,
+      "published": true,
+      "reference_name": "dogs-dogs_hierarchical",
+      "exposure_category": "untouched_program_new_model",
+      "stan_file": "dogs_hierarchical.stan",
+      "data_name": "dogs",
+      "parameter_names": [
+        "a",
+        "b"
+      ],
+      "diagnostic_only": [],
+      "source_sha256": "779b2a41c4a7affab0704780336aa92def39e1c91b655c845eaa8dd4bc873d80",
+      "data_sha256": "37b5bc5aa96bb79ec320a3e45b8dbb643f83218001eda35fb0ae842a5fba4aa6",
+      "starts_sha256": "37c77260b8537f66f30663811880ba9727a0fe1ad304475a593f7482f29d0970",
+      "reference_sha256": "06353303f2bda1cfb111a0c1d936040aa25702875763f9d51e92b8c96fe1bcc5"
+    },
+    "radon_mn-radon_pooled": {
+      "family": "pooled regression",
+      "dimension": 3,
+      "published": true,
+      "reference_name": "radon_mn-radon_pooled",
+      "exposure_category": "untouched_posterior_id",
+      "stan_file": "radon_pooled.stan",
+      "data_name": "radon_mn",
+      "parameter_names": [
+        "alpha",
+        "beta",
+        "sigma_y"
+      ],
+      "diagnostic_only": [],
+      "source_sha256": "680277f397ca17ab3603fa8acb0042fe547cdedfd19d4bc22aedd40e3ae7d0de",
+      "data_sha256": "c6eb95da6a11cf3623682941b6a0ea5d8a7cfbf1a56fa2bfcfdad90b43fdf0ba",
+      "starts_sha256": "710726c2bf6fbfd3acdc5527f371848a0d0605a0c6afd76b149241cffbd8fd45",
+      "reference_sha256": "d3489bfdbf9d1eb65529837a26fb1d1ed18ce7824b707e3177c838961181a55e"
+    },
+    "earnings-logearn_interaction_z": {
+      "family": "standardized interaction regression",
+      "dimension": 5,
+      "published": true,
+      "reference_name": "earnings-logearn_interaction_z",
+      "exposure_category": "untouched_posterior_id",
+      "stan_file": "logearn_interaction_z.stan",
+      "data_name": "earnings",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "beta[3]",
+        "beta[4]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "source_sha256": "37e04ae7ae7e92d3d4fffc6720298a56d0a13d87f376ae34b19d3ba731551749",
+      "data_sha256": "d349142f9eb3db014f921a6b96b7cec720469a90436ff187d2978b2b0b72d695",
+      "starts_sha256": "cfa13187d5ef9e74a32edfc0d96ea502bafbe8fb05b4f720a24b8eee3bb622e9",
+      "reference_sha256": "e117bd2ffb322ca6d4c95c64be7da938566796d8b41ea614c050a44f4fe245d0"
+    },
+    "mesquite-mesquite": {
+      "family": "multivariate regression",
+      "dimension": 8,
+      "published": true,
+      "reference_name": "mesquite-mesquite",
+      "exposure_category": "untouched_posterior_id",
+      "stan_file": "mesquite.stan",
+      "data_name": "mesquite",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "beta[3]",
+        "beta[4]",
+        "beta[5]",
+        "beta[6]",
+        "beta[7]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "source_sha256": "5233a18e3656e4239b9a5e1c4bddc31803d3ce69c2dbb46a80b50c67e5efa036",
+      "data_sha256": "a141aa7ae6a5967c0745067747e633ee9e924935d4c956b3a9c51786b5c49b88",
+      "starts_sha256": "df15a6afa3807b5b04b7fb573407abdc683707a79545493f5ddb6e5bdbe41a8a",
+      "reference_sha256": "93742386e061be314d1e6fa1c2c7ba5724ff8eb01769000cd033dbccbd2d1397"
+    }
+  }
+}

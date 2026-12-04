@@ -1,0 +1,146 @@
+# Reparameterization Advisor (`PosteriorInsights`)
+
+`weftmc.diagnose` and `weftmc.fit_vi` inspect posterior geometry from a single $O(d \cdot r)$ Stein-IV variational fit—without running Markov chain Monte Carlo—and return a `PosteriorInsights` report via Python or the CLI (`weftmc vi model.so --data data.json --insights`).
+
+## Running the advisor
+
+From the command line:
+
+```sh
+python -c "import bridgestan; bridgestan.compile_model('examples/sir.stan', make_args=['STAN_THREADS=true'])"
+weftmc vi examples/sir_model.so --data examples/sir_data.json --threads 4 --insights
+```
+
+From Python:
+
+```python
+from weftmc import StanTarget, fit_vi
+
+target = StanTarget("examples/sir_model.so", data="examples/sir_data.json")
+vi = fit_vi(target, draws=2000, threads=4, seed=1234)
+print(vi.summary())
+```
+
+Pass `--insights json` on the CLI or call `vi.insights.to_dict()` in Python for machine-readable output.
+
+## Four structural diagnostic families
+
+Given the fitted low-rank plus diagonal scale factor $B_0$, marginal standard deviations $\sigma_{\mathrm{marg}, j}$, conditional standard deviations $\sigma_{\mathrm{cond}, j}$, coordinatewise Gaussian and post-transport Fisher score residuals, and proposal draws, `PosteriorInsights` checks four structural families:
+
+1. **Sum-to-zero and covariate-centering ridges (`s2z_ridges`).** Evaluates marginal and conditional correlations between high-inflation scalar anchors ($\rho_j = \sigma_{\mathrm{marg}, j} / \sigma_{\mathrm{cond}, j} > 4$) and random-effect block sums $B_0^\top \mathbf 1_g$ in $O(d \cdot r)$ time, recommending `sum_to_zero_vector` when an intercept shifts against an unanchored group vector. Also checks equal-length parameter blocks for elementwise intercept-slope collinearity caused by uncentered covariates.
+2. **Hierarchical partial-centering weights (`centering_weights`).** For Gaussian random-effect blocks with prior scale $\sigma_{\mathrm{prior}, i}$, computes
+
+$$
+\lambda_g = \mathrm{clip}\Bigl(1 - \mathrm{med}_{i \in g}\frac{\sigma_{\mathrm{cond}, i}^2}{\sigma_{\mathrm{prior}, i}^2},\; 0,\; 1\Bigr),
+$$
+
+   recommending non-centered ($\lambda_g < 0.20$), partially centered ($0.20 \le \lambda_g \le 0.80$), or centered / `sum_to_zero_vector` ($\lambda_g > 0.80$) parameterizations.
+3. **Funnel scale-parent couplings (`funnel_couplings`).** Uses 48 antithetic gradient evaluations around the mode to cancel even $\log\lvert x_j \rvert$ terms and isolate parent coordinates whose displacements linearly modulate the conditional log-scales of downstream fiber blocks.
+4. **Nonlinear link and boundary lever-arm couplings (`nonlinear_couplings`).** Calls `probe_stan_constraints` at four reference vectors ($`z \in \{\mathbf 0, +\mathbf 1, -\mathbf 1, +2\mathbf 1\}`$ with `include_tp=False, include_gq=False`, `~0.25 ms`, without evaluating `transformed parameters` or ODE solvers) to classify each 1-to-1 Stan coordinate as `identity`, `affine`, `exp_lower` ($`a + e^z`$), `exp_upper` ($`b - e^z`$), or `logit_bounded` ($`a + (b - a)\mathrm{logit}^{-1}(z)`$), then checks for coupled exponential rate ridges and boundary-pinned initial states.
+
+---
+
+## Walkthrough: Nonlinear SIR ODE (`examples/sir.stan` $\to$ `examples/sir_reparam.stan`)
+
+[examples/sir.stan](../examples/sir.stan) integrates the compartmental SIR system
+
+$$
+\frac{\mathrm d S}{\mathrm d t} = -\beta S I, \qquad \frac{\mathrm d I}{\mathrm d t} = \beta S I - \gamma I, \qquad \frac{\mathrm d R}{\mathrm d t} = \gamma I
+$$
+
+from $`t_0 = 0`$ with $`y_{\mathrm{init}} = (S_0, 1 - S_0, 0)`$ in a population of $`N = 763`$, modeling infected counts $`y_i \sim \mathrm{Poisson}(N I(t_i))`$ under `array[2] real<lower=0> theta` ($`(\beta, \gamma) \sim \mathrm{Lognormal}(0, 1)`$) and `real<lower=0, upper=1> S0` ($`S_0 \sim \mathrm{Beta}(1, 1)`$). [examples/sir_data.json](../examples/sir_data.json) contains $`n = 30`$ pre-peak observations across days $`t \in [1.0, 5.1]`$.
+
+### Step 1: Inspect the baseline advisor report
+
+Running `fit_vi` on `examples/sir.stan` with `examples/sir_data.json` finishes in ~50 ms and prints:
+
+```text
+VariationalResult: d=3, draws=2000, threads=4, transport=low_rank, PSIS k_hat=5.009, ESS=0.1%, grad_calls=5419, wall=0.052s
+---------------------------------------------------------------------------------------------------------------------------
+PosteriorInsights (d=3, rank=3, transport=low_rank, PSIS k_hat=5.009, ESS=0.1%)
+
+Parameter Blocks:
+  Block                 Size   Max rho   Med rho  Score res Shape           
+  theta                    2      1.24      1.14   326.4929 skewed_or_funnel
+  S0                       1      1.25      1.25    98.8252 skewed_or_funnel
+
+Sum-to-Zero (s2z) Collinearity Ridges: none detected (all anchor rho <= 4.0).
+
+Partial-Centering Weights: no hierarchical blocks detected.
+
+Funnel Scale-Parent Couplings: none detected.
+
+Nonlinear Link & Boundary Couplings:
+  - theta[1] <-> theta[2] (difference_rate_softplus): Parameterize net growth r = theta[1] - theta[2] = log1p_exp(u_r) and theta[2] = log1p_exp(u_gamma) so theta[1] = theta[2] + r decouples net growth from recovery/decay and avoids the double exponential exp(t * exp(z)) (net rate ~ 0.72; add target += log_inv_logit(u_r) + log_inv_logit(u_gamma)).
+  - S0 <-> theta (boundary_lever_arm): S0 is pinned near upper bound 1 (z=+4.40, 96.2 SDs from z=0; 1 - S0 ~ 1.21e-02) and coupled to net growth r (corr=+0.944, implied t_ref - t0 = 3.08). Anchor complement log-odds at the count-weighted rising-phase time t_ref in transformed data and pull back to t0 via u_I0 = logit(i_ref) + z_I_ref - r * (t_ref - t0), S0 = 1 - inv_logit(u_I0) (add target += log_inv_logit(u_I0) + log1m_inv_logit(u_I0)).
+```
+
+`PSIS k_hat = 5.009` (`0.1%` ESS) flags that the variational fit stalled, and `Nonlinear Link & Boundary Couplings` explains both geometric causes:
+
+1. **Growth-decay collinearity and double-exponential log link (`difference_rate_softplus`).** While $S(t) \approx 1$, $\mathrm d I / \mathrm d t \approx (\beta - \gamma) I$, so expected counts follow $\lambda(t) \approx N I_0 e^{r t}$ with net growth rate $r = \beta - \gamma$. Pre-peak data constrain $r$ tightly while leaving $\gamma$ wide ($\mathrm{Corr}(\beta, \gamma) = 0.987$ in MCMC), bending $e^{z_1} - e^{z_2} = r$ in log-rate coordinates. Declaring `<lower=0>` also sets $r = e^{z_r}$, making $\lambda(t) \propto \exp(t e^{z_r})$ doubly exponential in $z_r$.
+2. **Boundary origin trap and observation lever arm (`boundary_lever_arm`).** `real<lower=0, upper=1> S0` puts unconstrained `z = 0` at $S_0 = 0.50$ ($381.5$ initially infected out of $763$), over 8 logit units from the posterior at $\mathrm{logit}(S_0) = +8.13$. Because $\log\lambda(t) \approx u_{I_0} + r(t - t_0)$ is observed over $t \in [1.0, 5.1]$ (mean $\bar t = 3.05$) rather than at $t_0 = 0$, the advisor's slope $-\mathrm{Cov}(u_{I_0}, r)/\mathrm{Var}(r) = 3.08$ recovers the time lever arm $t_{\mathrm{ref}} - t_0$.
+
+### Step 2: Apply the advisor reparameterization (`examples/sir_reparam.stan`)
+
+[examples/sir_reparam.stan](../examples/sir_reparam.stan) applies both recommendations directly, restricting to a growing outbreak ($\beta > \gamma > 0$) and adding the exact softplus and logistic Jacobians:
+
+```stan
+transformed data {
+  int k_peak = 1;
+  for (i in 2:n_obs) {
+    if (y[i] > y[k_peak]) k_peak = i;
+  }
+  real w_sum = 0.0;
+  real wt_sum = 0.0;
+  real wy_sum = 0.0;
+  for (i in 1:k_peak) {
+    real w = y[i] + 0.5;
+    w_sum += w;
+    wt_sum += w * ts[i];
+    wy_sum += w * y[i];
+  }
+  real t_ref = wt_sum / w_sum;
+  real dt_ref = t_ref - t0;
+  real i_ref = fmin(0.5, fmax(1.0 / n_pop, (wy_sum / w_sum) / n_pop));
+  real logit_i_ref = logit(i_ref);
+}
+
+parameters {
+  real u_r;     // softplus net growth rate: r = log1p_exp(u_r) = beta - gamma > 0
+  real u_gamma; // softplus recovery rate:   gamma = log1p_exp(u_gamma) > 0
+  real z_I_ref; // log-odds offset of infected fraction anchored at t_ref
+}
+
+transformed parameters {
+  real r     = log1p_exp(u_r);
+  real gamma = log1p_exp(u_gamma);
+  real beta  = gamma + r;
+  array[2] real theta = {beta, gamma};
+
+  real u_I0 = logit_i_ref + z_I_ref - r * dt_ref;
+  real I0   = inv_logit(u_I0);
+  real S0   = 1.0 - I0;
+  // ... identical ode_rk45 call ...
+}
+
+model {
+  theta ~ lognormal(0, 1);
+  target += log_inv_logit(u_r) + log_inv_logit(u_gamma);
+  target += beta_lpdf(S0 | 1, 1) + log_inv_logit(u_I0) + log1m_inv_logit(u_I0);
+  y ~ poisson(lambda);
+}
+```
+
+Re-running `weftmc vi` on `examples/sir_reparam.stan` clears all warnings, lowers `PSIS k_hat` from `5.009` to `0.579` (`58.7%` ESS; `-0.102` and `85.8%` ESS on the full 15-day outbreak), drops every block's score residual to `0.10–0.28` (`mild_nongaussian`), and raises 4-chain `weftmc.sample` throughput on the 5-day pre-peak split from `3.6 ESS/s` ($\widehat R = 1.04$) to `355.3 ESS/s` ($\widehat R = 1.001$):
+
+```text
+PosteriorInsights (d=3, rank=3, transport=low_rank, PSIS k_hat=0.579, ESS=58.7%)
+
+Parameter Blocks:
+  Block                 Size   Max rho   Med rho  Score res Shape           
+  u_r                      1      1.57      1.57     0.1043 mild_nongaussian
+  u_gamma                  1      2.13      2.13     0.2827 mild_nongaussian
+  z_I_ref                  1      1.99      1.99     0.1840 mild_nongaussian
+
+Nonlinear Link & Boundary Couplings: none detected.
+```

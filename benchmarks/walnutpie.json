@@ -1,0 +1,679 @@
+{
+  "source_url": "https://discourse.mc-stan.org/t/walnutpie-version-0-0-1-release/41487/5",
+  "source_post_id": 162496,
+  "database_commit": "5545a1dd07ae297c36edecbcd82aa49097b4c385",
+  "sampler_commit": "12bc67a061ebd8e7d97b3d0f46a95ec3ba6d4a4b",
+  "seeds": [
+    4148705,
+    4148706
+  ],
+  "published_rows": 34,
+  "models": {
+    "arma-arma11": {
+      "dimension": 4,
+      "published": true,
+      "reference_name": "arma-arma11",
+      "stan_file": "arma11.stan",
+      "data_name": "arma",
+      "source_sha256": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8",
+      "data_sha256": "42dae9f7ccca02a5e62f6e89e6e0ffcc15dee5d42638d7540147b0c8b88b8cab",
+      "starts_sha256": "e007fa50c15ab70f2a94106f8dd86297939d8d12bc258b3eb939b7f04c09b6a2",
+      "reference_sha256": "64a61f627a90bdd5bfbcb5f4bca781f2e3d27550f2e6c2543aabf3eb1fdae10b",
+      "parameter_names": [
+        "mu",
+        "phi",
+        "theta",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "sblrc-blr": {
+      "dimension": 6,
+      "published": true,
+      "reference_name": "sblrc-blr",
+      "stan_file": "blr.stan",
+      "data_name": "sblrc",
+      "source_sha256": "e6407c4391ab11c0b59f17f3a04132df87aa69b7dae459e173036f16f9e8b161",
+      "data_sha256": "d78239c2ff72fb578461d3ed4494f8c5d46e9089c61b4275d7c2f530452e3e9e",
+      "starts_sha256": "1fed5956cef46a189e08a200c92f20f05c06c41541f95ee0762ed9f1fcea3f21",
+      "reference_sha256": "474c2bda0588744e98d1167c7cc51b2083c1a432e769563d628a1cb2e504d8b3",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "beta[3]",
+        "beta[4]",
+        "beta[5]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "FLAG",
+        "unit": "FLAG"
+      }
+    },
+    "sblri-blr": {
+      "dimension": 6,
+      "published": true,
+      "reference_name": "sblri-blr",
+      "stan_file": "blr.stan",
+      "data_name": "sblri",
+      "source_sha256": "e6407c4391ab11c0b59f17f3a04132df87aa69b7dae459e173036f16f9e8b161",
+      "data_sha256": "5a0a7eec0d478e0aa194a2e7b1597f6589d3c5862abebf440f4c32c2dd4b814c",
+      "starts_sha256": "3433728ebe47fbe564a229358d6c4964478fb531c20fa9ab6f10ae75c527bae0",
+      "reference_sha256": "d45da5f634a18802e26fa0759aef6ee2f92b60a986defe56e222ff88949a664e",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "beta[3]",
+        "beta[4]",
+        "beta[5]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "FLAG",
+        "unit": "FLAG"
+      }
+    },
+    "earnings-logearn_interaction": {
+      "dimension": 5,
+      "published": true,
+      "reference_name": "earnings-logearn_interaction",
+      "stan_file": "logearn_interaction.stan",
+      "data_name": "earnings",
+      "source_sha256": "44c458ff3828043954961741018ee98c56bc14716d6e93dc046c31499e40c7fb",
+      "data_sha256": "a3c1192078b1e08b68bed1c075ebb3072c84db7dc031b678ab66293d3691504c",
+      "starts_sha256": "21ccf71bc57dd12776c8f9a926372e993b87d2120d17291cfee9119b2b2e9392",
+      "reference_sha256": "1b07b592cccda351a23c7b0d0e19da8f8499122c5a7225bffc8afac703de0da9",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "beta[3]",
+        "beta[4]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "earnings-logearn_height": {
+      "dimension": 3,
+      "published": true,
+      "reference_name": "earnings-logearn_height",
+      "stan_file": "logearn_height.stan",
+      "data_name": "earnings",
+      "source_sha256": "2eca5eaba6ba31d6964eec624e819d84f7ba0a06a0289920b2276d933a31d64e",
+      "data_sha256": "a3c1192078b1e08b68bed1c075ebb3072c84db7dc031b678ab66293d3691504c",
+      "starts_sha256": "beb93b94e51334a10ce09f56843d402e4bd175ddeaf23e82986e12b95ffebe2c",
+      "reference_sha256": "43984f0f9f51b5ba145f7e2233809026c9918b69171c182105b83ecc59381938",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "mesquite-logmesquite_logvolume": {
+      "dimension": 3,
+      "published": true,
+      "reference_name": "mesquite-logmesquite_logvolume",
+      "stan_file": "logmesquite_logvolume.stan",
+      "data_name": "mesquite",
+      "source_sha256": "14615192a3579e2b9bdfd474389da63fbd32a0a5e1cd392c897560b8886b8aad",
+      "data_sha256": "32002e710ee5228e3d7d96109932de86f4e6490cdf0840f472f648b17ff3fb92",
+      "starts_sha256": "f458f1727872e22b6d5122af7a905b01298e1cca80b7daa33e405520dc8736a5",
+      "reference_sha256": "44fccc260d40b1e30e60838f8e443625ba66293730369fc7b95ceb1bcc261aa4",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "diamonds-diamonds": {
+      "dimension": 26,
+      "published": true,
+      "reference_name": "diamonds-diamonds",
+      "stan_file": "diamonds.stan",
+      "data_name": "diamonds",
+      "source_sha256": "b499b08e74598f65a5db338ea31cb9db868d1d56a6f580ddf28280dbe7425657",
+      "data_sha256": "681cd95077f24986782f8ad2b52f1a0ca80b337d368d6be155264b6abe3ba21d",
+      "starts_sha256": "396df4234301984a83d7ea09a980773b9ce51cb50b1d70c716a20486c4328d89",
+      "reference_sha256": "9f504f89afb71006651e8390ec00351c899799b78b199d7ddc9213e6a1ef51ac",
+      "parameter_names": [
+        "b[1]",
+        "b[2]",
+        "b[3]",
+        "b[4]",
+        "b[5]",
+        "b[6]",
+        "b[7]",
+        "b[8]",
+        "b[9]",
+        "b[10]",
+        "b[11]",
+        "b[12]",
+        "b[13]",
+        "b[14]",
+        "b[15]",
+        "b[16]",
+        "b[17]",
+        "b[18]",
+        "b[19]",
+        "b[20]",
+        "b[21]",
+        "b[22]",
+        "b[23]",
+        "b[24]",
+        "Intercept",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS",
+        "unit": "PASS"
+      }
+    },
+    "bball_drive_event_0-hmm_drive_0": {
+      "dimension": 6,
+      "published": true,
+      "reference_name": "bball_drive_event_0-hmm_drive_0",
+      "stan_file": "hmm_drive_0.stan",
+      "data_name": "bball_drive_event_0",
+      "source_sha256": "febb25a020c125d594c0c39058e68847fbfe49c20f80ec3c6ea0851a3b8f75e1",
+      "data_sha256": "8f9d94a824c181e13fe939c2e52d2f59ddf61deebe6653fedba2ba1d4477ed8a",
+      "starts_sha256": "e163594b993025185a65d4cd0c980b8b3282763df6b78d1630ed4e7bd33eca3d",
+      "reference_sha256": "fddada7979544d40fd2725e3a0fceaf2a9782c350e6ee84912933860743b718c",
+      "parameter_names": [
+        "theta1[1]",
+        "theta1[2]",
+        "theta2[1]",
+        "theta2[2]",
+        "phi[1]",
+        "phi[2]",
+        "lambda[1]",
+        "lambda[2]"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "bball_drive_event_1-hmm_drive_1": {
+      "dimension": 6,
+      "published": true,
+      "reference_name": "bball_drive_event_1-hmm_drive_1",
+      "stan_file": "hmm_drive_1.stan",
+      "data_name": "bball_drive_event_1",
+      "source_sha256": "295e47fe6cf70adb9c16af0697fb6f3803aad993c3ee800a34e9b437883abb75",
+      "data_sha256": "c283aee9403f0e8aad499cdaf8e501f5473d879839441dc6af7b0a8a7b017dd5",
+      "starts_sha256": "57a944e82a013ecc84d64a71888eb3c09b655d9ecedafd5b19f209a082c547df",
+      "reference_sha256": "ae289cd768ec45b644696e57f31be4bafc592469b040dea0b47c691f57b22604",
+      "parameter_names": [
+        "theta1[1]",
+        "theta1[2]",
+        "theta2[1]",
+        "theta2[2]",
+        "phi[1]",
+        "phi[2]",
+        "lambda[1]",
+        "lambda[2]"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "new target",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "hudson_lynx_hare-lotka_volterra": {
+      "dimension": 8,
+      "published": true,
+      "reference_name": "hudson_lynx_hare-lotka_volterra",
+      "stan_file": "lotka_volterra.stan",
+      "data_name": "hudson_lynx_hare",
+      "source_sha256": "f1cb4dda6af07ea721d5a38c6cbe8e3b60f7d48294db0374f331dc9803fe4328",
+      "data_sha256": "381934bf92c9f86e938da824fda8adcc0b5b43dd3c0eb62c0686006beea0893d",
+      "starts_sha256": "a16b2d599767a7e9920c7f847eedeac4bc1ab6f7f917033b2735dae6a4089a22",
+      "reference_sha256": "4374875fd2109da7d1c973f406f3342dbc08fd69aa27cc634cf399e2e9f7ce2c",
+      "parameter_names": [
+        "theta[1]",
+        "theta[2]",
+        "theta[3]",
+        "theta[4]",
+        "z_init[1]",
+        "z_init[2]",
+        "sigma[1]",
+        "sigma[2]"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS",
+        "unit": "PASS"
+      }
+    },
+    "low_dim_gauss_mix-low_dim_gauss_mix": {
+      "dimension": 5,
+      "published": true,
+      "reference_name": "low_dim_gauss_mix-low_dim_gauss_mix",
+      "stan_file": "low_dim_gauss_mix.stan",
+      "data_name": "low_dim_gauss_mix",
+      "source_sha256": "b94ee44ab73502a0053c4a52b7e9d582ca4f466994d7beef4a4e606ff8582344",
+      "data_sha256": "9adb76f51fed5426f26090ce18c2bf732aef7695aadb57fa12e11efc5f0d9efb",
+      "starts_sha256": "2439de340a55af979cd2b731034d1dbf8bf036f1eccbf14891da6426ebfa0f92",
+      "reference_sha256": "ae952bfd04fb900a1c5e7f878261b8eda1dd4a21885594c595dc61bcbcfd3f0d",
+      "parameter_names": [
+        "mu[1]",
+        "mu[2]",
+        "sigma[1]",
+        "sigma[2]",
+        "theta"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "gp_pois_regr-gp_regr": {
+      "dimension": 3,
+      "published": true,
+      "reference_name": "gp_pois_regr-gp_regr",
+      "stan_file": "gp_regr.stan",
+      "data_name": "gp_pois_regr",
+      "source_sha256": "bfbba64339a06d6ca5e0619aa0e3bffee2865504ee00768dd999066182db9873",
+      "data_sha256": "9094c25b7653ba5f347178b2614d697fd7b709d4ee16ca33112ffd6266936e12",
+      "starts_sha256": "17ecc92a1773392a42070cf930d455f95971b5496863d52711d341de648fa33b",
+      "reference_sha256": "7896769731f9ae43b00acf93609b554edf0a70ebe1ce4e384b5a5f56ab7782f9",
+      "parameter_names": [
+        "rho",
+        "alpha",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "new target",
+      "walnutpie_rows": {
+        "default": "PASS",
+        "unit": "PASS"
+      }
+    },
+    "gp_pois_regr-gp_pois_regr": {
+      "dimension": 13,
+      "published": true,
+      "reference_name": "gp_pois_regr-gp_pois_regr",
+      "stan_file": "gp_pois_regr.stan",
+      "data_name": "gp_pois_regr",
+      "source_sha256": "d44142b5a950cfa68302de8d14c57e0ef0f9bcb7069375d22a74f84b7f78c270",
+      "data_sha256": "9094c25b7653ba5f347178b2614d697fd7b709d4ee16ca33112ffd6266936e12",
+      "starts_sha256": "d91586d43293fb387c06f6d6c37f088a5b7748fd15943a1cdd14bb4cc68464fc",
+      "reference_sha256": "50e96c67d12cde4d9f5ad36a7f8f454c2c180bc4bc57c557d282c5e1740dbb49",
+      "parameter_names": [
+        "rho",
+        "alpha",
+        "f_tilde[1]",
+        "f_tilde[2]",
+        "f_tilde[3]",
+        "f_tilde[4]",
+        "f_tilde[5]",
+        "f_tilde[6]",
+        "f_tilde[7]",
+        "f_tilde[8]",
+        "f_tilde[9]",
+        "f_tilde[10]",
+        "f_tilde[11]"
+      ],
+      "diagnostic_only": [
+        "f_tilde[1]",
+        "f_tilde[2]",
+        "f_tilde[3]",
+        "f_tilde[4]",
+        "f_tilde[5]",
+        "f_tilde[6]",
+        "f_tilde[7]",
+        "f_tilde[8]",
+        "f_tilde[9]",
+        "f_tilde[10]",
+        "f_tilde[11]"
+      ],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "dogs-dogs": {
+      "dimension": 3,
+      "published": true,
+      "reference_name": "dogs-dogs",
+      "stan_file": "dogs.stan",
+      "data_name": "dogs",
+      "source_sha256": "bc4c096706d2bb0558cdd88f171ccafda252d7a62b3cd7d1210642c3508b613a",
+      "data_sha256": "a0a846b35922994afb60ed464eecf3e118efe06fa04b917eda5e642668986211",
+      "starts_sha256": "67608edad33b189e06fc1e38b9a461e41b13665e433c2cf5374b4e16df9f87cd",
+      "reference_sha256": "b79ae7c005872096bad425ee8e8136417ce1fc2a78fc92be1e2675e439c73b84",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "beta[3]"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "FLAG",
+        "unit": "FLAG"
+      }
+    },
+    "dogs-dogs_log": {
+      "dimension": 2,
+      "published": false,
+      "reference_name": null,
+      "stan_file": "dogs_log.stan",
+      "data_name": "dogs",
+      "source_sha256": "f0257153c50d7ef91d9958607c159ae9097d622e3d5ed9778cd3be60fd91b56b",
+      "data_sha256": "a0a846b35922994afb60ed464eecf3e118efe06fa04b917eda5e642668986211",
+      "starts_sha256": "8f22b896384e6b4d068f21e6bbf189ff1d46b5a4a80f2e06416c9ee195a7a85c",
+      "reference_sha256": "5a6c315ca6aebf0fa696f8377c65a6ac852929df033f4ce3586fb69da7c2dc85",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "new target",
+      "walnutpie_rows": {
+        "default": "FLAG"
+      }
+    },
+    "one_comp_mm_elim_abs-one_comp_mm_elim_abs": {
+      "dimension": 4,
+      "published": true,
+      "reference_name": "one_comp_mm_elim_abs-one_comp_mm_elim_abs",
+      "stan_file": "one_comp_mm_elim_abs.stan",
+      "data_name": "one_comp_mm_elim_abs",
+      "source_sha256": "dbb2bdf39dd21bdf83f062b59a2d5f210b5ccd372d93631302d723a5b5f57d9c",
+      "data_sha256": "8df0f4206783394f97241d81f8ba53680dd559f1bc9ad3a721ee438c9151093e",
+      "starts_sha256": "404523f70f36c2ed1ae2d390e1cf9123d6beab545c49a55616ed65834bdbc609",
+      "reference_sha256": "f502aeb067c0f593176effc739856528445f5f42cb2fe77d69511572a4476dbe",
+      "parameter_names": [
+        "k_a",
+        "K_m",
+        "V_m",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS",
+        "unit": "PASS"
+      }
+    },
+    "nes2000-nes": {
+      "dimension": 10,
+      "published": true,
+      "reference_name": "nes2000-nes",
+      "stan_file": "nes.stan",
+      "data_name": "nes2000",
+      "source_sha256": "260e7acec9bef905cae306ff6defb97e525c116f018aba9c687af154c10c8e70",
+      "data_sha256": "336edc63ad7d647a5a0d6532bad705383517a7fd95e178b0056617267442e95b",
+      "starts_sha256": "3fd30c8c483647d3b138e120a13c26f1b49d3051d1a95010b31eb0d0895c9ca2",
+      "reference_sha256": "42b9f153b8e219a5eb1ee13717bc183db994b2c448625f60801bc76d0d4bbdae",
+      "parameter_names": [
+        "beta[1]",
+        "beta[2]",
+        "beta[3]",
+        "beta[4]",
+        "beta[5]",
+        "beta[6]",
+        "beta[7]",
+        "beta[8]",
+        "beta[9]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "arK-arK": {
+      "dimension": 7,
+      "published": true,
+      "reference_name": "arK-arK",
+      "stan_file": "arK.stan",
+      "data_name": "arK",
+      "source_sha256": "fd5c71a891f648de3b9b65e2a65885c974fd9478b0a137b6b229f76ff4e01de6",
+      "data_sha256": "8c561dcceb3e74654097f25f07277cd5448fc175f4a2589962bb817a54e4e742",
+      "starts_sha256": "8a7c5c33e9c523a5cd66cfa327cb74c4b65205492a24e589a199b8275804c597",
+      "reference_sha256": "8af66ace2238a269d3b3c0aa15ed784f43eb23919a074fdbe2b6d6a0f7e36e04",
+      "parameter_names": [
+        "alpha",
+        "beta[1]",
+        "beta[2]",
+        "beta[3]",
+        "beta[4]",
+        "beta[5]",
+        "sigma"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS",
+        "unit": "PASS"
+      }
+    },
+    "hmm_example-hmm_example": {
+      "dimension": 4,
+      "published": true,
+      "reference_name": "hmm_example-hmm_example",
+      "stan_file": "hmm_example.stan",
+      "data_name": "hmm_example",
+      "source_sha256": "8ebe19f3469e97153177d69c9dea248207278cc6f3d1d16885f83a791b11c476",
+      "data_sha256": "8fe2ad2a4ceb9f006694dced959f4fb8190277cfaadde2a281ebef92b6a36019",
+      "starts_sha256": "de4d5a3a4a86897526c249c135af06d865db1dade40794f998fbeb3fb9b45ca9",
+      "reference_sha256": "3ead59725cb20561451f311b03b50bd7725e4eb67eeb4a66d216bfc18fd34c57",
+      "parameter_names": [
+        "theta1[1]",
+        "theta1[2]",
+        "theta2[1]",
+        "theta2[2]",
+        "mu[1]",
+        "mu[2]"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "new target",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "mcycle_gp-accel_gp": {
+      "dimension": 66,
+      "published": true,
+      "reference_name": "mcycle_gp-accel_gp",
+      "stan_file": "accel_gp.stan",
+      "data_name": "mcycle_gp",
+      "source_sha256": "a65f0d579c6feb398e345ebe37dbb88017a7ecc00f199f6b07d3377cac419835",
+      "data_sha256": "e0c31958c493d78c921cd3795901e0197f5e532d851ec1a8a2e413813d3c1046",
+      "starts_sha256": "79528f6b34eedf740d45cd10b5588d30faebf2a164e6dbb1339716f43cddd491",
+      "reference_sha256": "178cc3b063ea52987eba6bf95508e28e741635be5dc0157b9bfd0ed137645030",
+      "parameter_names": [
+        "Intercept",
+        "sdgp_1",
+        "lscale_1",
+        "zgp_1[1]",
+        "zgp_1[2]",
+        "zgp_1[3]",
+        "zgp_1[4]",
+        "zgp_1[5]",
+        "zgp_1[6]",
+        "zgp_1[7]",
+        "zgp_1[8]",
+        "zgp_1[9]",
+        "zgp_1[10]",
+        "zgp_1[11]",
+        "zgp_1[12]",
+        "zgp_1[13]",
+        "zgp_1[14]",
+        "zgp_1[15]",
+        "zgp_1[16]",
+        "zgp_1[17]",
+        "zgp_1[18]",
+        "zgp_1[19]",
+        "zgp_1[20]",
+        "zgp_1[21]",
+        "zgp_1[22]",
+        "zgp_1[23]",
+        "zgp_1[24]",
+        "zgp_1[25]",
+        "zgp_1[26]",
+        "zgp_1[27]",
+        "zgp_1[28]",
+        "zgp_1[29]",
+        "zgp_1[30]",
+        "zgp_1[31]",
+        "zgp_1[32]",
+        "zgp_1[33]",
+        "zgp_1[34]",
+        "zgp_1[35]",
+        "zgp_1[36]",
+        "zgp_1[37]",
+        "zgp_1[38]",
+        "zgp_1[39]",
+        "zgp_1[40]",
+        "Intercept_sigma",
+        "sdgp_sigma_1",
+        "lscale_sigma_1",
+        "zgp_sigma_1[1]",
+        "zgp_sigma_1[2]",
+        "zgp_sigma_1[3]",
+        "zgp_sigma_1[4]",
+        "zgp_sigma_1[5]",
+        "zgp_sigma_1[6]",
+        "zgp_sigma_1[7]",
+        "zgp_sigma_1[8]",
+        "zgp_sigma_1[9]",
+        "zgp_sigma_1[10]",
+        "zgp_sigma_1[11]",
+        "zgp_sigma_1[12]",
+        "zgp_sigma_1[13]",
+        "zgp_sigma_1[14]",
+        "zgp_sigma_1[15]",
+        "zgp_sigma_1[16]",
+        "zgp_sigma_1[17]",
+        "zgp_sigma_1[18]",
+        "zgp_sigma_1[19]",
+        "zgp_sigma_1[20]"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS"
+      }
+    },
+    "garch-garch11": {
+      "dimension": 4,
+      "published": true,
+      "reference_name": "garch-garch11",
+      "stan_file": "garch11.stan",
+      "data_name": "garch",
+      "source_sha256": "bbfe1929a9dbf6f5a4066f6099d90fc8c3e1bf1c65e1072b47af19534c60a679",
+      "data_sha256": "6f5dd0d191c8f5f0dd655d1936a78dded65c41807d9c733e18d08a2fb0437ce0",
+      "starts_sha256": "631ad4f4be4e05c49bad2c628814234267aaf92dfc631ddf86308625cb40f454",
+      "reference_sha256": "01aca5ce61613400f3571fbeada1429fd95b8e22923c4b647e54a3a6503afb39",
+      "parameter_names": [
+        "mu",
+        "alpha0",
+        "alpha1",
+        "beta1"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "PASS",
+        "unit": "PASS"
+      }
+    },
+    "eight_schools-eight_schools_noncentered": {
+      "dimension": 10,
+      "published": true,
+      "reference_name": "eight_schools-eight_schools_noncentered",
+      "stan_file": "eight_schools_noncentered.stan",
+      "data_name": "eight_schools",
+      "source_sha256": "b28d5326b1936cce0014c98c2591d1ba5c1d21987ea5a5d0d9c074c6d6ce9253",
+      "data_sha256": "f06889e8cae3755c00a4a44f002d5fc3acf3263ff9ae8ffe5655b1907bcadd80",
+      "starts_sha256": "1daa533f2beef728376ca6c72e06942e975ae46f8eaede64785d24f32fe4beb8",
+      "reference_sha256": "3f27f29b4454814d6f684b9612e6cb8c76b90a2eab82477edc829cf904c1d9d6",
+      "parameter_names": [
+        "theta_trans[1]",
+        "theta_trans[2]",
+        "theta_trans[3]",
+        "theta_trans[4]",
+        "theta_trans[5]",
+        "theta_trans[6]",
+        "theta_trans[7]",
+        "theta_trans[8]",
+        "mu",
+        "tau"
+      ],
+      "diagnostic_only": [
+        "theta_trans[1]",
+        "theta_trans[2]",
+        "theta_trans[3]",
+        "theta_trans[4]",
+        "theta_trans[5]",
+        "theta_trans[6]",
+        "theta_trans[7]",
+        "theta_trans[8]"
+      ],
+      "previous_exposure": "previously tested ID",
+      "walnutpie_rows": {
+        "default": "FLAG",
+        "unit": "FLAG"
+      }
+    },
+    "eight_schools-eight_schools_centered": {
+      "dimension": 10,
+      "published": true,
+      "reference_name": "eight_schools-eight_schools_noncentered",
+      "stan_file": "eight_schools_centered.stan",
+      "data_name": "eight_schools",
+      "source_sha256": "ccaf2d7beed22602f62f276cd4096194ab5de5b5c1d6bb2bae9a3655a3845c05",
+      "data_sha256": "f06889e8cae3755c00a4a44f002d5fc3acf3263ff9ae8ffe5655b1907bcadd80",
+      "starts_sha256": "d8a77ce1aabc07943130f84865d5c22b91932cc30d03d3c05ff660124712c6db",
+      "reference_sha256": "3f27f29b4454814d6f684b9612e6cb8c76b90a2eab82477edc829cf904c1d9d6",
+      "parameter_names": [
+        "theta[1]",
+        "theta[2]",
+        "theta[3]",
+        "theta[4]",
+        "theta[5]",
+        "theta[6]",
+        "theta[7]",
+        "theta[8]",
+        "mu",
+        "tau"
+      ],
+      "diagnostic_only": [],
+      "previous_exposure": "equivalent centered fixture",
+      "walnutpie_rows": {
+        "default": "FLAG",
+        "unit": "FLAG"
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.zip -text
+*.stan -text
+benchmarks/cases/*/data.json -text whitespace=cr-at-eol
+tests/fixtures/lotka_volterra/data.json -text
+# Preserve PosteriorDB's original whitespace and file hashes.
+benchmarks/cases/*/*.stan -text whitespace=-blank-at-eol,-blank-at-eof,cr-at-eol
+tests/fixtures/lotka_volterra/*.stan -text whitespace=-blank-at-eol,-blank-at-eof,cr-at-eol

@@ -1,0 +1,1313 @@
+{
+  "database_commit": "5545a1dd07ae297c36edecbcd82aa49097b4c385",
+  "seeds": [
+    214091,
+    324503
+  ],
+  "models": {
+    "M0_data-M0_model": {
+      "family": "closed-population capture\u2013recapture",
+      "dimension": 2,
+      "published": false,
+      "source_sha256": "56f27cc21218cfe634e3d02596617dac693c9f08c724a85bbebbf1fe86bb901c",
+      "data_sha256": "4a6ce969573049c11bad3e5ea4970826431e3b21158fb423a4617f2237268ee6",
+      "stan_file": "M0_model.stan",
+      "starts_sha256": "18c8dfb4eda30052437731ab8867cd1f3a802550fd6b181df72adfae9fbc6564",
+      "reference_sha256": "a18a530d455fc84690d7e80523ac0a41a1941800fee01e6051f31e279481d1b6",
+      "qualification_sha256": "2aaba29881b593a9384f1e714b7aeb8e0c011b78433c8a99700cf45e699d7b8a"
+    },
+    "Survey_data-Survey_model": {
+      "family": "unknown binomial trial count",
+      "dimension": 1,
+      "published": false,
+      "source_sha256": "6253492299891332a7746d44976a161a2a557816ef177d68ddedaa703a144f87",
+      "data_sha256": "8e2c1f37de9116c12a3a5efab9002ad73dda1a27ad7d7480751f966c3f482afb",
+      "stan_file": "Survey_model.stan",
+      "starts_sha256": "39e93c776a32fe2de1352378a3d8881f3b08c1d60a9022e4c18db2f097a71ff1",
+      "reference_sha256": "155fb0c1652fd9115709b15a2115d96a3709909e74d2f0953eb7b936c0053350",
+      "qualification_sha256": "2b025407ebbfe5ec47c70407bb7fff5d81e71d0a89e7544694d83cde981011c7"
+    },
+    "three_docs1200-ldaK2": {
+      "family": "latent Dirichlet allocation",
+      "dimension": 7,
+      "published": false,
+      "source_sha256": "2b943b45446d68148c94c9089ee17f45597eb839e0cd4f94410a817f787327d5",
+      "data_sha256": "fb52039f21de5fd0937f5da83924be69d2132adff6dca1f0f1a51eb95b658736",
+      "stan_file": "ldaK2.stan",
+      "starts_sha256": "b311937f5c5144d2c84edf984bd2f47cddff2b09228920915b07d0af37fa045c",
+      "reference_sha256": "a2f9e9517825a503eaaaf9192378a1d7661de45a64d591472dcb079c5f92b3dd",
+      "qualification_sha256": "2a9be3948e020bc8a57424dfb12e9cbb3fe66fb74442bd4dc7bc6abee41e641d"
+    },
+    "loss_curves-losscurve_sislob": {
+      "family": "nonlinear growth curve",
+      "dimension": 15,
+      "published": false,
+      "source_sha256": "b7e3d55e53d230a391b87e03fc9eec6007322a79ddec748ac1a4dee1741bc4b4",
+      "data_sha256": "800b40c561a61f75411031e04398967ab094f443808b7b11403679dca7c96757",
+      "stan_file": "losscurve_sislob.stan",
+      "starts_sha256": "8ee6c23a19e2fbb1646dae86494315b493b437ca7d725405680f88d02bafae27",
+      "reference_sha256": "3eec72f776e82e093c2bc119b831d381de81fc8c8b02aadbf39f71a788e54b84",
+      "qualification_sha256": "388221eba396d5d8642060051e91bdde8621cb99ca7272eea568a9e07246b4ec"
+    },
+    "bones_data-bones_model": {
+      "family": "graded-response item model",
+      "dimension": 13,
+      "published": false,
+      "source_sha256": "0d478060e879cf4c26f5a5d8eafb2de3e166a1d9e581999c26c00d3a002cf2c4",
+      "data_sha256": "1838297b396d0a632ea73f0d5d0fd09c17f6aa39d0b34303a5308245537f85a1",
+      "stan_file": "bones_model.stan",
+      "starts_sha256": "ed7d5fce64536f216e6090a61507df9bc10882c112b5bb02919fef204c3997f8",
+      "reference_sha256": "a7b61c1ee751606f24f5996fbfa80764ba2d39bba5902103d80db179e7379968",
+      "qualification_sha256": "0e41aaf69aaffccf000c13d686e8f16acfb2abf48afad31d2ee2423ff376cf83"
+    },
+    "garch-garch11": {
+      "family": "GARCH volatility",
+      "dimension": 4,
+      "published": true,
+      "source_sha256": "bbfe1929a9dbf6f5a4066f6099d90fc8c3e1bf1c65e1072b47af19534c60a679",
+      "data_sha256": "6f5dd0d191c8f5f0dd655d1936a78dded65c41807d9c733e18d08a2fb0437ce0",
+      "stan_file": "garch11.stan",
+      "starts_sha256": "631ad4f4be4e05c49bad2c628814234267aaf92dfc631ddf86308625cb40f454",
+      "reference_sha256": "01aca5ce61613400f3571fbeada1429fd95b8e22923c4b647e54a3a6503afb39"
+    }
+  },
+  "published_reference_cases": [
+    "garch-garch11"
+  ],
+  "previous_cases": [
+    "Rate_1_data-Rate_1_model",
+    "Rate_2_data-Rate_2_model",
+    "Rate_3_data-Rate_3_model",
+    "Rate_5_data-Rate_5_model",
+    "arK-arK",
+    "arma-arma11",
+    "bball_drive_event_0-hmm_drive_0",
+    "diamonds-diamonds",
+    "dogs-dogs",
+    "earnings-earn_height",
+    "earnings-log10earn_height",
+    "earnings-logearn_height",
+    "earnings-logearn_height_male",
+    "earnings-logearn_interaction",
+    "earnings-logearn_logheight_male",
+    "eight_schools",
+    "eight_schools-eight_schools_noncentered",
+    "funnel",
+    "gamma",
+    "gaussian",
+    "gp_pois_regr-gp_pois_regr",
+    "hudson_lynx_hare-lotka_volterra",
+    "kidiq-kidscore_interaction",
+    "kidiq-kidscore_momhs",
+    "kidiq-kidscore_momhsiq",
+    "kidiq-kidscore_momiq",
+    "kidiq_with_mom_work-kidscore_interaction_c",
+    "kidiq_with_mom_work-kidscore_interaction_c2",
+    "kidiq_with_mom_work-kidscore_interaction_z",
+    "kidiq_with_mom_work-kidscore_mom_work",
+    "logistic",
+    "low_dim_gauss_mix-low_dim_gauss_mix",
+    "mcycle_gp-accel_gp",
+    "mesquite-logmesquite_logva",
+    "mesquite-logmesquite_logvash",
+    "mesquite-logmesquite_logvolume",
+    "moving_nongaussian",
+    "nes2000-nes",
+    "one_comp_mm_elim_abs-one_comp_mm_elim_abs",
+    "poisson",
+    "radon_all-radon_pooled",
+    "sblrc-blr",
+    "sblri-blr",
+    "separated_modes",
+    "simplex",
+    "student_t",
+    "wells_data-wells_dist",
+    "wells_data-wells_dist100_model"
+  ],
+  "screening": {
+    "dogs-dogs_nonhierarchical": {
+      "program": "dogs_nonhierarchical",
+      "data": "dogs",
+      "dimension": 65,
+      "family": "dog learning",
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_all-radon_partially_pooled_noncentered": {
+      "program": "radon_partially_pooled_noncentered",
+      "data": "radon_all",
+      "dimension": 389,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_mn-radon_variable_slope_centered": {
+      "program": "radon_variable_slope_centered",
+      "data": "radon_mn",
+      "dimension": 89,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "seeds_data-seeds_stanified_model": {
+      "program": "seeds_stanified_model",
+      "data": "seeds_data",
+      "dimension": 26,
+      "family": "hierarchical regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "Rate_3_data-Rate_3_model": {
+      "program": "Rate_3_model",
+      "data": "Rate_3_data",
+      "dimension": 1,
+      "family": "binomial rates",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "wells_data-wells_interaction_model": {
+      "program": "wells_interaction_model",
+      "data": "wells_data",
+      "dimension": 4,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "radon_mn-radon_county_intercept": {
+      "program": "radon_county_intercept",
+      "data": "radon_mn",
+      "dimension": 87,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "Rate_2_data-Rate_2_model": {
+      "program": "Rate_2_model",
+      "data": "Rate_2_data",
+      "dimension": 2,
+      "family": "binomial rates",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "radon_all-radon_variable_slope_centered": {
+      "program": "radon_variable_slope_centered",
+      "data": "radon_all",
+      "dimension": 390,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_all-radon_variable_slope_noncentered": {
+      "program": "radon_variable_slope_noncentered",
+      "data": "radon_all",
+      "dimension": 390,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "irt_2pl-irt_2pl": {
+      "program": "irt_2pl",
+      "data": "irt_2pl",
+      "dimension": 144,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "three_men2-ldaK2": {
+      "program": "ldaK2",
+      "data": "three_men2",
+      "dimension": 510,
+      "family": "latent Dirichlet allocation",
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "mesquite-logmesquite_logva": {
+      "program": "logmesquite_logva",
+      "data": "mesquite",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "butterfly-multi_occupancy": {
+      "program": "multi_occupancy",
+      "data": "butterfly",
+      "dimension": 106,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "mcycle_gp-accel_gp": {
+      "program": "accel_gp",
+      "data": "mcycle_gp",
+      "dimension": 66,
+      "family": "Gaussian process",
+      "published": true,
+      "reason": "unprepared or outside dimension range"
+    },
+    "wells_data-wells_daae_c_model": {
+      "program": "wells_daae_c_model",
+      "data": "wells_data",
+      "dimension": 6,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "GLMM_data-GLMM1_model": {
+      "program": "GLMM1_model",
+      "data": "GLMM_data",
+      "dimension": 237,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "arK-arK": {
+      "program": "arK",
+      "data": "arK",
+      "dimension": 7,
+      "family": "autoregressive mean",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "nes2000-nes": {
+      "program": "nes",
+      "data": "nes2000",
+      "dimension": 10,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "dogs-dogs": {
+      "program": "dogs",
+      "data": "dogs",
+      "dimension": 3,
+      "family": "dog learning",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "sblri-blr": {
+      "program": "blr",
+      "data": "sblri",
+      "dimension": 6,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "radon_all-radon_hierarchical_intercept_centered": {
+      "program": "radon_hierarchical_intercept_centered",
+      "data": "radon_all",
+      "dimension": 391,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "GLMM_Poisson_data-GLMM_Poisson_model": {
+      "program": "GLMM_Poisson_model",
+      "data": "GLMM_Poisson_data",
+      "dimension": 45,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "Mtbh_data-Mtbh_model": {
+      "program": "Mtbh_model",
+      "data": "Mtbh_data",
+      "dimension": 154,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "iohmm_reg_simulated-iohmm_reg": {
+      "program": "iohmm_reg",
+      "data": "iohmm_reg_simulated",
+      "dimension": 29,
+      "family": "hidden Markov",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "wells_data-wells_dist100_model": {
+      "program": "wells_dist100_model",
+      "data": "wells_data",
+      "dimension": 2,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "radon_all-radon_variable_intercept_centered": {
+      "program": "radon_variable_intercept_centered",
+      "data": "radon_all",
+      "dimension": 390,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "kidiq-kidscore_momiq": {
+      "program": "kidscore_momiq",
+      "data": "kidiq",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "election88-election88_full": {
+      "program": "election88_full",
+      "data": "election88",
+      "dimension": 90,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "fims_Aus_Jpn_irt-2pl_latent_reg_irt": {
+      "program": "2pl_latent_reg_irt",
+      "data": "fims_Aus_Jpn_irt",
+      "dimension": 531,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "Rate_4_data-Rate_4_model": {
+      "program": "Rate_4_model",
+      "data": "Rate_4_data",
+      "dimension": 2,
+      "family": "binomial rates",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "kidiq-kidscore_momhs": {
+      "program": "kidscore_momhs",
+      "data": "kidiq",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "mesquite-logmesquite_logvash": {
+      "program": "logmesquite_logvash",
+      "data": "mesquite",
+      "dimension": 7,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "traffic_accident_nyc-bym2_offset_only": {
+      "program": "bym2_offset_only",
+      "data": "traffic_accident_nyc",
+      "dimension": 3845,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "earnings-logearn_height": {
+      "program": "logearn_height",
+      "data": "earnings",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "ecdc0401-covid19imperial_v3": {
+      "program": "covid19imperial_v3",
+      "data": "ecdc0401",
+      "dimension": 51,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "low_dim_gauss_mix-low_dim_gauss_mix": {
+      "program": "low_dim_gauss_mix",
+      "data": "low_dim_gauss_mix",
+      "dimension": 5,
+      "family": "finite Gaussian mixture",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "M0_data-M0_model": {
+      "program": "M0_model",
+      "data": "M0_data",
+      "dimension": 2,
+      "family": "closed-population capture\u2013recapture",
+      "published": false,
+      "reason": "selected"
+    },
+    "radon_all-radon_pooled": {
+      "program": "radon_pooled",
+      "data": "radon_all",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "hudson_lynx_hare-lotka_volterra": {
+      "program": "lotka_volterra",
+      "data": "hudson_lynx_hare",
+      "dimension": 8,
+      "family": "ODE",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "kidiq-kidscore_interaction": {
+      "program": "kidscore_interaction",
+      "data": "kidiq",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "Rate_1_data-Rate_1_model": {
+      "program": "Rate_1_model",
+      "data": "Rate_1_data",
+      "dimension": 1,
+      "family": "binomial rates",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "nes1972-nes": {
+      "program": "nes",
+      "data": "nes1972",
+      "dimension": 10,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "state_wide_presidential_votes-hierarchical_gp": {
+      "program": "hierarchical_gp",
+      "data": "state_wide_presidential_votes",
+      "dimension": 933,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "synthetic_grid_RBF_kernels-kronecker_gp": {
+      "program": "kronecker_gp",
+      "data": "synthetic_grid_RBF_kernels",
+      "dimension": 438,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_mn-radon_variable_intercept_slope_centered": {
+      "program": "radon_variable_intercept_slope_centered",
+      "data": "radon_mn",
+      "dimension": 175,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "ecdc0501-covid19imperial_v2": {
+      "program": "covid19imperial_v2",
+      "data": "ecdc0501",
+      "dimension": 51,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "gp_pois_regr-gp_pois_regr": {
+      "program": "gp_pois_regr",
+      "data": "gp_pois_regr",
+      "dimension": 13,
+      "family": "Gaussian process",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "nes1984-nes": {
+      "program": "nes",
+      "data": "nes1984",
+      "dimension": 10,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "radon_mn-radon_partially_pooled_centered": {
+      "program": "radon_partially_pooled_centered",
+      "data": "radon_mn",
+      "dimension": 88,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "earnings-logearn_logheight_male": {
+      "program": "logearn_logheight_male",
+      "data": "earnings",
+      "dimension": 4,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "science_irt-grsm_latent_reg_irt": {
+      "program": "grsm_latent_reg_irt",
+      "data": "science_irt",
+      "dimension": 408,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_mn-radon_partially_pooled_noncentered": {
+      "program": "radon_partially_pooled_noncentered",
+      "data": "radon_mn",
+      "dimension": 88,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "one_comp_mm_elim_abs-one_comp_mm_elim_abs": {
+      "program": "one_comp_mm_elim_abs",
+      "data": "one_comp_mm_elim_abs",
+      "dimension": 4,
+      "family": "ODE",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "radon_mn-radon_hierarchical_intercept_noncentered": {
+      "program": "radon_hierarchical_intercept_noncentered",
+      "data": "radon_mn",
+      "dimension": 90,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "nes1992-nes": {
+      "program": "nes",
+      "data": "nes1992",
+      "dimension": 10,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "three_men1-ldaK2": {
+      "program": "ldaK2",
+      "data": "three_men1",
+      "dimension": 502,
+      "family": "latent Dirichlet allocation",
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_mn-radon_variable_intercept_noncentered": {
+      "program": "radon_variable_intercept_noncentered",
+      "data": "radon_mn",
+      "dimension": 89,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "earnings-earn_height": {
+      "program": "earn_height",
+      "data": "earnings",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "nes1988-nes": {
+      "program": "nes",
+      "data": "nes1988",
+      "dimension": 10,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "kidiq-kidscore_momhsiq": {
+      "program": "kidscore_momhsiq",
+      "data": "kidiq",
+      "dimension": 4,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "Survey_data-Survey_model": {
+      "program": "Survey_model",
+      "data": "Survey_data",
+      "dimension": 1,
+      "family": "unknown binomial trial count",
+      "published": false,
+      "reason": "selected"
+    },
+    "sesame_data-sesame_one_pred_a": {
+      "program": "sesame_one_pred_a",
+      "data": "sesame_data",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "earnings-logearn_interaction": {
+      "program": "logearn_interaction",
+      "data": "earnings",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "earnings-logearn_height_male": {
+      "program": "logearn_height_male",
+      "data": "earnings",
+      "dimension": 4,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "prostate-logistic_regression_rhs": {
+      "program": "logistic_regression_rhs",
+      "data": "prostate",
+      "dimension": 11935,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_mn-radon_pooled": {
+      "program": "radon_pooled",
+      "data": "radon_mn",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "radon_all-radon_variable_intercept_noncentered": {
+      "program": "radon_variable_intercept_noncentered",
+      "data": "radon_all",
+      "dimension": 390,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "uk_drivers-state_space_stochastic_level_stochastic_seasonal": {
+      "program": "state_space_stochastic_level_stochastic_seasonal",
+      "data": "uk_drivers",
+      "dimension": 389,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "ecdc0401-covid19imperial_v2": {
+      "program": "covid19imperial_v2",
+      "data": "ecdc0401",
+      "dimension": 51,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "nes1980-nes": {
+      "program": "nes",
+      "data": "nes1980",
+      "dimension": 10,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "radon_all-radon_county_intercept": {
+      "program": "radon_county_intercept",
+      "data": "radon_all",
+      "dimension": 388,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "kidiq_with_mom_work-kidscore_interaction_c2": {
+      "program": "kidscore_interaction_c2",
+      "data": "kidiq_with_mom_work",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "three_docs1200-ldaK2": {
+      "program": "ldaK2",
+      "data": "three_docs1200",
+      "dimension": 7,
+      "family": "latent Dirichlet allocation",
+      "published": false,
+      "reason": "selected"
+    },
+    "Mth_data-Mth_model": {
+      "program": "Mth_model",
+      "data": "Mth_data",
+      "dimension": 394,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "loss_curves-losscurve_sislob": {
+      "program": "losscurve_sislob",
+      "data": "loss_curves",
+      "dimension": 15,
+      "family": "nonlinear growth curve",
+      "published": false,
+      "reason": "selected"
+    },
+    "wells_data-wells_interaction_c_model": {
+      "program": "wells_interaction_c_model",
+      "data": "wells_data",
+      "dimension": 4,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "sat-hier_2pl": {
+      "program": "hier_2pl",
+      "data": "sat",
+      "dimension": 669,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "wells_data-wells_dist100ars_model": {
+      "program": "wells_dist100ars_model",
+      "data": "wells_data",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "radon_mod-radon_county": {
+      "program": "radon_county",
+      "data": "radon_mod",
+      "dimension": 389,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "kidiq_with_mom_work-kidscore_interaction_c": {
+      "program": "kidscore_interaction_c",
+      "data": "kidiq_with_mom_work",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "mnist_100-nn_rbm1bJ10": {
+      "program": "nn_rbm1bJ10",
+      "data": "mnist_100",
+      "dimension": 7951,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_mn-radon_hierarchical_intercept_centered": {
+      "program": "radon_hierarchical_intercept_centered",
+      "data": "radon_mn",
+      "dimension": 90,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "bball_drive_event_0-hmm_drive_0": {
+      "program": "hmm_drive_0",
+      "data": "bball_drive_event_0",
+      "dimension": 6,
+      "family": "hidden Markov",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "mcycle_splines-accel_splines": {
+      "program": "accel_splines",
+      "data": "mcycle_splines",
+      "dimension": 82,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "seeds_data-seeds_centered_model": {
+      "program": "seeds_centered_model",
+      "data": "seeds_data",
+      "dimension": 26,
+      "family": "hierarchical regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "Mb_data-Mb_model": {
+      "program": "Mb_model",
+      "data": "Mb_data",
+      "dimension": 3,
+      "family": "closed-population capture\u2013recapture",
+      "published": false,
+      "reason": "same family as M0_data-M0_model"
+    },
+    "dogs-dogs_log": {
+      "program": "dogs_log",
+      "data": "dogs",
+      "dimension": 2,
+      "family": "dog learning",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "wells_data-wells_dae_c_model": {
+      "program": "wells_dae_c_model",
+      "data": "wells_data",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "nes1976-nes": {
+      "program": "nes",
+      "data": "nes1976",
+      "dimension": 10,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "kidiq_with_mom_work-kidscore_interaction_z": {
+      "program": "kidscore_interaction_z",
+      "data": "kidiq_with_mom_work",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "radon_mn-radon_variable_intercept_slope_noncentered": {
+      "program": "radon_variable_intercept_slope_noncentered",
+      "data": "radon_mn",
+      "dimension": 175,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "wells_data-wells_dae_model": {
+      "program": "wells_dae_model",
+      "data": "wells_data",
+      "dimension": 4,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "normal_2-normal_mixture": {
+      "program": "normal_mixture",
+      "data": "normal_2",
+      "dimension": 3,
+      "family": "finite Gaussian mixture",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "sblrc-blr": {
+      "program": "blr",
+      "data": "sblrc",
+      "dimension": 6,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "eight_schools-eight_schools_noncentered": {
+      "program": "eight_schools_noncentered",
+      "data": "eight_schools",
+      "dimension": 10,
+      "family": "hierarchical regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "prideprejudice_paragraph-ldaK5": {
+      "program": "ldaK5",
+      "data": "prideprejudice_paragraph",
+      "dimension": 15570,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "Mt_data-Mt_model": {
+      "program": "Mt_model",
+      "data": "Mt_data",
+      "dimension": 4,
+      "family": "closed-population capture\u2013recapture",
+      "published": false,
+      "reason": "same family as M0_data-M0_model"
+    },
+    "surgical_data-surgical_model": {
+      "program": "surgical_model",
+      "data": "surgical_data",
+      "dimension": 14,
+      "family": "hierarchical regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "three_men3-ldaK2": {
+      "program": "ldaK2",
+      "data": "three_men3",
+      "dimension": 505,
+      "family": "latent Dirichlet allocation",
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "prideprejudice_chapter-ldaK5": {
+      "program": "ldaK5",
+      "data": "prideprejudice_chapter",
+      "dimension": 7714,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "wells_data-wells_dae_inter_model": {
+      "program": "wells_dae_inter_model",
+      "data": "wells_data",
+      "dimension": 7,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "Rate_5_data-Rate_5_model": {
+      "program": "Rate_5_model",
+      "data": "Rate_5_data",
+      "dimension": 1,
+      "family": "binomial rates",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "wells_data-wells_dist": {
+      "program": "wells_dist",
+      "data": "wells_data",
+      "dimension": 2,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "mesquite-logmesquite_logvolume": {
+      "program": "logmesquite_logvolume",
+      "data": "mesquite",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "hmm_gaussian_simulated-hmm_gaussian": {
+      "program": "hmm_gaussian",
+      "data": "hmm_gaussian_simulated",
+      "dimension": 14,
+      "family": "hidden Markov",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "kidiq_with_mom_work-kidscore_mom_work": {
+      "program": "kidscore_mom_work",
+      "data": "kidiq_with_mom_work",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "timssAusTwn_irt-gpcm_latent_reg_irt": {
+      "program": "gpcm_latent_reg_irt",
+      "data": "timssAusTwn_irt",
+      "dimension": 530,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "earnings-log10earn_height": {
+      "program": "log10earn_height",
+      "data": "earnings",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "eight_schools-eight_schools_centered": {
+      "program": "eight_schools_centered",
+      "data": "eight_schools",
+      "dimension": 10,
+      "family": "hierarchical regression",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "pilots-pilots": {
+      "program": "pilots",
+      "data": "pilots",
+      "dimension": 18,
+      "family": "hierarchical regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "earnings-logearn_interaction_z": {
+      "program": "logearn_interaction_z",
+      "data": "earnings",
+      "dimension": 5,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "hmm_example-hmm_example": {
+      "program": "hmm_example",
+      "data": "hmm_example",
+      "dimension": 4,
+      "family": "hidden Markov",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "radon_all-radon_variable_intercept_slope_noncentered": {
+      "program": "radon_variable_intercept_slope_noncentered",
+      "data": "radon_all",
+      "dimension": 777,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "seeds_data-seeds_model": {
+      "program": "seeds_model",
+      "data": "seeds_data",
+      "dimension": 26,
+      "family": "hierarchical regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "arma-arma11": {
+      "program": "arma11",
+      "data": "arma",
+      "dimension": 4,
+      "family": "autoregressive mean",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "dugongs_data-dugongs_model": {
+      "program": "dugongs_model",
+      "data": "dugongs_data",
+      "dimension": 4,
+      "family": "nonlinear growth curve",
+      "published": false,
+      "reason": "same family as loss_curves-losscurve_sislob"
+    },
+    "bones_data-bones_model": {
+      "program": "bones_model",
+      "data": "bones_data",
+      "dimension": 13,
+      "family": "graded-response item model",
+      "published": false,
+      "reason": "selected"
+    },
+    "ecdc0501-covid19imperial_v3": {
+      "program": "covid19imperial_v3",
+      "data": "ecdc0501",
+      "dimension": 51,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "mesquite-logmesquite": {
+      "program": "logmesquite",
+      "data": "mesquite",
+      "dimension": 8,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "soil_carbon-soil_incubation": {
+      "program": "soil_incubation",
+      "data": "soil_carbon",
+      "dimension": 6,
+      "family": "ODE",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "Mh_data-Mh_model": {
+      "program": "Mh_model",
+      "data": "Mh_data",
+      "dimension": 388,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "mesquite-mesquite": {
+      "program": "mesquite",
+      "data": "mesquite",
+      "dimension": 8,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "diamonds-diamonds": {
+      "program": "diamonds",
+      "data": "diamonds",
+      "dimension": 26,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    },
+    "rats_data-rats_model": {
+      "program": "rats_model",
+      "data": "rats_data",
+      "dimension": 65,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "GLM_Binomial_data-GLM_Binomial_model": {
+      "program": "GLM_Binomial_model",
+      "data": "GLM_Binomial_data",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "ovarian-logistic_regression_rhs": {
+      "program": "logistic_regression_rhs",
+      "data": "ovarian",
+      "dimension": 3075,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "bball_drive_event_1-hmm_drive_1": {
+      "program": "hmm_drive_1",
+      "data": "bball_drive_event_1",
+      "dimension": 6,
+      "family": "hidden Markov",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "lsat_data-lsat_model": {
+      "program": "lsat_model",
+      "data": "lsat_data",
+      "dimension": 1006,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_all-radon_hierarchical_intercept_noncentered": {
+      "program": "radon_hierarchical_intercept_noncentered",
+      "data": "radon_all",
+      "dimension": 391,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "GLM_Poisson_Data-GLM_Poisson_model": {
+      "program": "GLM_Poisson_model",
+      "data": "GLM_Poisson_Data",
+      "dimension": 4,
+      "family": "ordinary regression",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "rstan_downloads-prophet": {
+      "program": "prophet",
+      "data": "rstan_downloads",
+      "dimension": 62,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_mn-radon_variable_intercept_centered": {
+      "program": "radon_variable_intercept_centered",
+      "data": "radon_mn",
+      "dimension": 89,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "nes_logit_data-nes_logit_model": {
+      "program": "nes_logit_model",
+      "data": "nes_logit_data",
+      "dimension": 2,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "gp_pois_regr-gp_regr": {
+      "program": "gp_regr",
+      "data": "gp_pois_regr",
+      "dimension": 3,
+      "family": "Gaussian process",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "garch-garch11": {
+      "program": "garch11",
+      "data": "garch",
+      "dimension": 4,
+      "family": "GARCH volatility",
+      "published": true,
+      "reason": "selected"
+    },
+    "M0_data-M0_model_discrete": {
+      "program": "M0_model_discrete",
+      "data": "M0_data",
+      "dimension": null,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_mn-radon_variable_slope_noncentered": {
+      "program": "radon_variable_slope_noncentered",
+      "data": "radon_mn",
+      "dimension": 89,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "radon_all-radon_variable_intercept_slope_centered": {
+      "program": "radon_variable_intercept_slope_centered",
+      "data": "radon_all",
+      "dimension": 777,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "dogs-dogs_hierarchical": {
+      "program": "dogs_hierarchical",
+      "data": "dogs",
+      "dimension": 2,
+      "family": "dog learning",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "mnist-nn_rbm1bJ100": {
+      "program": "nn_rbm1bJ100",
+      "data": "mnist",
+      "dimension": 79411,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "kilpisjarvi_mod-kilpisjarvi": {
+      "program": "kilpisjarvi",
+      "data": "kilpisjarvi_mod",
+      "dimension": 3,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "radon_all-radon_partially_pooled_centered": {
+      "program": "radon_partially_pooled_centered",
+      "data": "radon_all",
+      "dimension": 389,
+      "family": null,
+      "published": false,
+      "reason": "unprepared or outside dimension range"
+    },
+    "sir-sir": {
+      "program": "sir",
+      "data": "sir",
+      "dimension": 4,
+      "family": "ODE",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "mesquite-logmesquite_logvas": {
+      "program": "logmesquite_logvas",
+      "data": "mesquite",
+      "dimension": 8,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested data or family"
+    },
+    "normal_5-normal_mixture_k": {
+      "program": "normal_mixture_k",
+      "data": "normal_5",
+      "dimension": 14,
+      "family": "finite Gaussian mixture",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "low_dim_gauss_mix_collapse-low_dim_gauss_mix_collapse": {
+      "program": "low_dim_gauss_mix_collapse",
+      "data": "low_dim_gauss_mix_collapse",
+      "dimension": 5,
+      "family": "finite Gaussian mixture",
+      "published": false,
+      "reason": "previously tested data or family"
+    },
+    "nes1996-nes": {
+      "program": "nes",
+      "data": "nes1996",
+      "dimension": 10,
+      "family": "ordinary regression",
+      "published": true,
+      "reason": "previously tested posterior or Stan source"
+    }
+  }
+}
