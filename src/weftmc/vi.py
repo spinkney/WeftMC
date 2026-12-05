@@ -15,6 +15,7 @@ from .bridge import (
     StanTarget,
     WeftEvalCounts,
     WeftSteinViConfig,
+    WeftViRefineConfig,
     load_kernel,
     resolve_threads,
 )
@@ -659,7 +660,9 @@ def _evaluate_latent_mt(
 
 
 def _stein_chart_nuts_refine(
-    target,
+    kernel_lib,
+    backend,
+    is_stan: bool,
     best_plan: NativePlan,
     *,
     mean0: np.ndarray,
@@ -669,20 +672,19 @@ def _stein_chart_nuts_refine(
     log_weights: np.ndarray,
     draws: int,
     threads: int | str,
-    seed: int,
+    seed64: int,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Run short multi-chain C++17 NUTS inside the fitted Stein-IV transport chart when PSIS k_hat >= 0.5.
+    """Run native C++17 multi-chain NUTS inside the fitted Stein-IV chart when PSIS k_hat > 0.5.
 
-    Each chain receives its own deterministic RNG stream independent of ``threads``, ensuring
-    exact bit-for-bit reproducibility across single-threaded and multi-threaded execution.
+    Chains run concurrently across ``WorkerPool`` worker threads (with 16 MB POSIX stacks) while
+    deriving per-chain SplitMix64 seeds solely from ``seed64`` and chain index, ensuring exact
+    bit-for-bit reproducibility across single-threaded and multi-threaded execution.
     """
-    from .sampler import sample
-
     t0 = time.perf_counter()
     d = int(mean0.shape[0])
-    n_chains = 4
+    n_chains = 4 if d <= 16 else 8
     draws_per_chain = max(32, int(np.ceil(draws / float(n_chains))))
-    warmup_steps = 200 if d <= 32 else 150
+    warmup_steps = 200 if d <= 32 else 120
 
     # Select n_chains distinct finite starting states from SIR and top-weighted proposal draws.
     candidates: list[np.ndarray] = []
@@ -702,42 +704,85 @@ def _stein_chart_nuts_refine(
                 candidates.append(arr)
                 if len(candidates) == n_chains:
                     break
-    rng_pad = np.random.default_rng(seed)
+    rng_pad = np.random.default_rng(seed64)
     scale = np.where(np.isfinite(marginal_scales) & (marginal_scales > 0), marginal_scales, 0.1)
     while len(candidates) < n_chains:
         candidates.append(np.ascontiguousarray(mean0 + 0.2 * scale * rng_pad.normal(size=d), dtype=np.float64))
-    starts = np.stack(candidates[:n_chains])
+    starts_c = np.ascontiguousarray(np.stack(candidates[:n_chains]), dtype=np.float64)
 
-    unc_3d, mc_diag = sample(
-        target,
-        starts,
-        draws=draws_per_chain,
-        warmup=warmup_steps,
+    cfg = WeftViRefineConfig(
+        seed=int(seed64),
         chains=n_chains,
-        seed=int(seed % (2**31 - 1)),
-        kernel="nuts",
-        transport="auto",
-        threads=threads,
-        warmup_refit=False,
-        use_vi_plan=False,
-        _initial_plans=[best_plan] * n_chains,
-        _target_fidelity=0.95,
+        warmup=warmup_steps,
+        draws_per_chain=draws_per_chain,
+        max_depth=8 if d < 8 else 10,
+        target_fidelity=0.95,
+        recovery_windows=2 if d <= 32 else 1,
     )
-    # Interleave across chains so slicing [:draws] balances all chains evenly.
-    interleaved = np.transpose(unc_3d, (1, 0, 2)).reshape(-1, d)[:draws]
-    draws_2d = np.ascontiguousarray(interleaved, dtype=np.float64)
-    ref_grads = sum(int(c.get("total_grad_calls", 0)) for c in mc_diag.get("nuts_chains", ()))
-    ref_info = {
-        "enabled": True,
-        "method": "stein_nuts",
-        "chains": n_chains,
-        "warmup_steps": warmup_steps,
-        "draws_per_chain": draws_per_chain,
-        "gradient_calls": int(ref_grads),
-        "invalid_evaluations": int(mc_diag.get("invalid_pilot_evaluations", 0)),
-        "wall_seconds": float(time.perf_counter() - t0),
-    }
-    return draws_2d, unc_3d, ref_info
+    out_3d = np.empty((n_chains, draws_per_chain, d), dtype=np.float64)
+    out_inter = np.empty((n_chains * draws_per_chain, d), dtype=np.float64)
+    out_lp = np.empty((n_chains, draws_per_chain), dtype=np.float64)
+    counts = WeftEvalCounts()
+    diag_buf = ct.create_string_buffer(131072)
+    err_buf = ct.create_string_buffer(4096)
+
+    if is_stan:
+        eff_w, model_arr = (
+            backend.worker_models(threads, need_grad=True)
+            if threads != 1
+            else (1, None)
+        )
+        m = backend.model
+        if model_arr is None or eff_w <= 1:
+            eff_w = 1
+            model_arr = (ct.c_void_p * 1)(m.model)
+        rc = kernel_lib.weft_refine_vi_stan(
+            best_plan.ptr,
+            eff_w,
+            model_arr,
+            m.stanlib.bs_log_density,
+            m.stanlib.bs_log_density_gradient,
+            m.stanlib.bs_free_error_msg,
+            int(bool(backend.sensitivity_density)),
+            starts_c.reshape(-1),
+            ct.byref(cfg),
+            out_3d.reshape(-1),
+            out_inter.reshape(-1),
+            out_lp.reshape(-1),
+            ct.byref(counts),
+            diag_buf,
+            len(diag_buf),
+            err_buf,
+            len(err_buf),
+        )
+        backend.record_native_counts(counts)
+    else:
+        rc = kernel_lib.weft_refine_vi_callback(
+            best_plan.ptr,
+            backend.callback,
+            None,
+            starts_c.reshape(-1),
+            ct.byref(cfg),
+            out_3d.reshape(-1),
+            out_inter.reshape(-1),
+            out_lp.reshape(-1),
+            ct.byref(counts),
+            diag_buf,
+            len(diag_buf),
+            err_buf,
+            len(err_buf),
+        )
+        backend.record_native_counts(counts)
+        if rc == 2:
+            backend.reraise_if_fatal()
+
+    if rc != 0:
+        raise FloatingPointError(err_buf.value.decode("utf-8", errors="replace"))
+
+    ref_info = json.loads(diag_buf.value.decode("utf-8"))
+    ref_info["wall_seconds"] = float(time.perf_counter() - t0)
+    draws_2d = np.ascontiguousarray(out_inter[:draws], dtype=np.float64)
+    return draws_2d, out_3d, ref_info
 
 
 def fit_vi(
@@ -920,6 +965,7 @@ def fit_vi(
 
         sir_rng = np.random.default_rng(_seed64(sir_seq))
         sir_draws = _systematic_sir(sir_rng, q_all, smoothed_lw_all, draws)
+        stein_grads = int(backend.score_calls - grad0)
 
         k_val = float(psis_info.get("k_hat", float("inf")))
         need_refine = refine_mode == "always" or (
@@ -930,7 +976,9 @@ def fit_vi(
         final_draws = sir_draws
         if need_refine:
             ref_draws_2d, ref_3d, ref_info = _stein_chart_nuts_refine(
-                target,
+                kernel_lib,
+                backend,
+                is_stan,
                 best_plan,
                 mean0=stein_arrays["mean"],
                 marginal_scales=stein_arrays["marginal_scales"],
@@ -939,7 +987,7 @@ def fit_vi(
                 log_weights=prop_log_weights,
                 draws=draws,
                 threads=threads,
-                seed=int(_seed64(ref_seq) % (2**31 - 1)),
+                seed64=_seed64(ref_seq),
             )
             if ref_info.get("enabled"):
                 final_draws = ref_draws_2d
@@ -1004,6 +1052,7 @@ def fit_vi(
             ensemble_refinement=ref_info,
             constraint_specs=resolved_constraints,
             transport_score_residual_ms=stein_arrays["transport_score_residual_ms"],
+            stein_gradient_calls=stein_grads,
             gradient_calls=int(backend.score_calls - grad0),
             log_density_calls=int(backend.lp_calls - lp0),
             invalid_evaluations=int(backend.invalid_pilot - inv0),

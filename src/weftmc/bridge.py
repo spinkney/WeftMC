@@ -130,6 +130,18 @@ class WeftWarmupRefitConfig(ct.Structure):
     ]
 
 
+class WeftViRefineConfig(ct.Structure):
+    _fields_ = [
+        ("seed", U64),
+        ("chains", I),
+        ("warmup", I),
+        ("draws_per_chain", I),
+        ("max_depth", I),
+        ("target_fidelity", ct.c_double),
+        ("recovery_windows", I),
+    ]
+
+
 def resolve_threads(threads: int | str = "auto") -> int:
     """Resolve thread count from 'auto' or an explicit positive integer."""
     if isinstance(threads, str):
@@ -343,6 +355,22 @@ def _cached_kernel(resolved: str):
         P, ct.c_size_t,
     ]
     lib.weft_gist_involution_check_callback.restype = I
+
+    lib.weft_refine_vi_stan.argtypes = [
+        P, I, ct.POINTER(P), P, P, P, I,
+        DOUBLE, ct.POINTER(WeftViRefineConfig),
+        DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_refine_vi_stan.restype = I
+
+    lib.weft_refine_vi_callback.argtypes = [
+        P, WEFT_EVAL_CB, P,
+        DOUBLE, ct.POINTER(WeftViRefineConfig),
+        DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_refine_vi_callback.restype = I
 
     return lib
 

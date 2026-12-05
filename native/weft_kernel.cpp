@@ -182,6 +182,16 @@ struct WeftWarmupRefitConfig {
   int allow_woodbury;        // default 1
 };
 
+struct WeftViRefineConfig {
+  std::uint64_t seed;
+  int chains;                // default 8
+  int warmup;                // default 150 (d <= 32) or 120 (d > 32)
+  int draws_per_chain;       // default ceil(draws / chains)
+  int max_depth;             // default 8 (d < 8) or 10 (d >= 8)
+  double target_fidelity;    // default 0.95
+  int recovery_windows;      // default 1
+};
+
 } // extern "C"
 
 namespace {
@@ -2633,6 +2643,210 @@ int weft_gist_involution_check_callback(weft_eval_cb cb, void* ctx, int dim,
     return 2;
   } catch (const std::exception& e) {
     write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_refine_vi_stan(const void* raw_plan,
+                        int n_threads, const void* const* models,
+                        void* density, void* score, void* release,
+                        int sensitivity_density,
+                        const double* initial_states,
+                        const WeftViRefineConfig* cfg,
+                        double* out_draws_3d,
+                        double* out_interleaved,
+                        double* out_lp_2d,
+                        WeftEvalCounts* out_counts,
+                        char* diag_json, std::size_t diag_cap,
+                        char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && plan->map && cfg != nullptr &&
+                       models != nullptr && initial_states != nullptr &&
+                       out_draws_3d != nullptr && out_interleaved != nullptr &&
+                       out_lp_2d != nullptr && cfg->chains >= 1 &&
+                       cfg->draws_per_chain >= 1 && cfg->warmup >= 0,
+                   "invalid arguments in weft_refine_vi_stan");
+    const std::size_t d = plan->dimension;
+    const std::size_t n_c = static_cast<std::size_t>(cfg->chains);
+    const std::size_t n_s = static_cast<std::size_t>(cfg->draws_per_chain);
+    const std::size_t nt = std::min<std::size_t>(
+        static_cast<std::size_t>(std::max(1, n_threads)), n_c);
+    for (std::size_t t = 0; t < nt; ++t) {
+      weftmc::require(models[t] != nullptr, "null worker model pointer in weft_refine_vi_stan");
+    }
+
+    std::vector<WeftEvalCounts> chain_counts(n_c, WeftEvalCounts{0, 0, 0});
+    std::vector<std::string> chain_jsons(n_c);
+    const int eff_depth = cfg->max_depth > 0 ? cfg->max_depth : (d < 8 ? 8 : 10);
+    const double eff_fid =
+        (cfg->target_fidelity > 0.0 && cfg->target_fidelity < 1.0) ? cfg->target_fidelity : 0.95;
+    const int eff_rec = std::max(0, cfg->recovery_windows);
+
+    weftmc::WorkerPool pool(nt);
+    pool.parallel_rows(n_c, [&](std::size_t tid, std::size_t begin, std::size_t end) {
+      const void* mod = models[tid];
+      for (std::size_t c = begin; c < end; ++c) {
+        BridgeStanCAbiTarget target(mod, density, score, release,
+                                    static_cast<int>(d), sensitivity_density != 0);
+        WeftNutsConfig ncfg{};
+        ncfg.seed = weftmc::stein_detail::splitmix64_seed(cfg->seed, c);
+        ncfg.warmup = cfg->warmup;
+        ncfg.draws = cfg->draws_per_chain;
+        ncfg.max_depth = eff_depth;
+        ncfg.min_size = 8;
+        ncfg.step_size = 0.2;
+        ncfg.gamma = 0.0;
+        ncfg.step_jitter = 0.2;
+        ncfg.target_fidelity = eff_fid;
+        ncfg.start_policy = 0;
+        ncfg.step_guard = 1;
+        ncfg.root_cache = 1;
+        ncfg.lean_brackets = 1;
+        ncfg.recovery_windows = eff_rec;
+        ncfg.refusal_flag = 1;
+
+        sample_nuts_impl(target, target.counts, plan,
+                         initial_states + c * d, ncfg,
+                         out_draws_3d + c * n_s * d,
+                         out_lp_2d + c * n_s,
+                         &chain_counts[c], chain_jsons[c]);
+      }
+    });
+
+    for (std::size_t s = 0; s < n_s; ++s) {
+      for (std::size_t c = 0; c < n_c; ++c) {
+        std::memcpy(out_interleaved + (s * n_c + c) * d,
+                    out_draws_3d + (c * n_s + s) * d,
+                    d * sizeof(double));
+      }
+    }
+
+    WeftEvalCounts total{0, 0, 0};
+    for (std::size_t c = 0; c < n_c; ++c) {
+      total.grad_calls += chain_counts[c].grad_calls;
+      total.lp_calls += chain_counts[c].lp_calls;
+      total.invalid_calls += chain_counts[c].invalid_calls;
+    }
+    if (out_counts) *out_counts = total;
+
+    std::ostringstream js;
+    js << "{\"enabled\":true,\"method\":\"stein_nuts\""
+       << ",\"chains\":" << n_c
+       << ",\"warmup_steps\":" << cfg->warmup
+       << ",\"draws_per_chain\":" << n_s
+       << ",\"gradient_calls\":" << total.grad_calls
+       << ",\"lp_calls\":" << total.lp_calls
+       << ",\"invalid_evaluations\":" << total.invalid_calls
+       << ",\"nuts_chains\":[";
+    for (std::size_t c = 0; c < n_c; ++c) {
+      if (c > 0) js << ",";
+      js << chain_jsons[c];
+    }
+    js << "]}";
+    copy_json_out(js.str(), diag_json, diag_cap);
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  } catch (...) {
+    write_err(err, err_len, "unhandled C++ exception in weft_refine_vi_stan");
+    return 1;
+  }
+}
+
+int weft_refine_vi_callback(const void* raw_plan,
+                            weft_eval_cb cb, void* ctx,
+                            const double* initial_states,
+                            const WeftViRefineConfig* cfg,
+                            double* out_draws_3d,
+                            double* out_interleaved,
+                            double* out_lp_2d,
+                            WeftEvalCounts* out_counts,
+                            char* diag_json, std::size_t diag_cap,
+                            char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && plan->map && cfg != nullptr &&
+                       cb != nullptr && initial_states != nullptr &&
+                       out_draws_3d != nullptr && out_interleaved != nullptr &&
+                       out_lp_2d != nullptr && cfg->chains >= 1 &&
+                       cfg->draws_per_chain >= 1 && cfg->warmup >= 0,
+                   "invalid arguments in weft_refine_vi_callback");
+    const std::size_t d = plan->dimension;
+    const std::size_t n_c = static_cast<std::size_t>(cfg->chains);
+    const std::size_t n_s = static_cast<std::size_t>(cfg->draws_per_chain);
+    const int eff_depth = cfg->max_depth > 0 ? cfg->max_depth : (d < 8 ? 8 : 10);
+    const double eff_fid =
+        (cfg->target_fidelity > 0.0 && cfg->target_fidelity < 1.0) ? cfg->target_fidelity : 0.95;
+    const int eff_rec = std::max(0, cfg->recovery_windows);
+
+    WeftEvalCounts total{0, 0, 0};
+    std::vector<std::string> chain_jsons(n_c);
+    for (std::size_t c = 0; c < n_c; ++c) {
+      CallbackCAbiTarget target(cb, ctx, static_cast<int>(d));
+      WeftNutsConfig ncfg{};
+      ncfg.seed = weftmc::stein_detail::splitmix64_seed(cfg->seed, c);
+      ncfg.warmup = cfg->warmup;
+      ncfg.draws = cfg->draws_per_chain;
+      ncfg.max_depth = eff_depth;
+      ncfg.min_size = 8;
+      ncfg.step_size = 0.2;
+      ncfg.gamma = 0.0;
+      ncfg.step_jitter = 0.2;
+      ncfg.target_fidelity = eff_fid;
+      ncfg.start_policy = 0;
+      ncfg.step_guard = 1;
+      ncfg.root_cache = 1;
+      ncfg.lean_brackets = 1;
+      ncfg.recovery_windows = eff_rec;
+      ncfg.refusal_flag = 1;
+
+      WeftEvalCounts cc{0, 0, 0};
+      sample_nuts_impl(target, target.counts, plan,
+                       initial_states + c * d, ncfg,
+                       out_draws_3d + c * n_s * d,
+                       out_lp_2d + c * n_s,
+                       &cc, chain_jsons[c]);
+      total.grad_calls += cc.grad_calls;
+      total.lp_calls += cc.lp_calls;
+      total.invalid_calls += cc.invalid_calls;
+    }
+
+    for (std::size_t s = 0; s < n_s; ++s) {
+      for (std::size_t c = 0; c < n_c; ++c) {
+        std::memcpy(out_interleaved + (s * n_c + c) * d,
+                    out_draws_3d + (c * n_s + s) * d,
+                    d * sizeof(double));
+      }
+    }
+
+    if (out_counts) *out_counts = total;
+
+    std::ostringstream js;
+    js << "{\"enabled\":true,\"method\":\"stein_nuts\""
+       << ",\"chains\":" << n_c
+       << ",\"warmup_steps\":" << cfg->warmup
+       << ",\"draws_per_chain\":" << n_s
+       << ",\"gradient_calls\":" << total.grad_calls
+       << ",\"lp_calls\":" << total.lp_calls
+       << ",\"invalid_evaluations\":" << total.invalid_calls
+       << ",\"nuts_chains\":[";
+    for (std::size_t c = 0; c < n_c; ++c) {
+      if (c > 0) js << ",";
+      js << chain_jsons[c];
+    }
+    js << "]}";
+    copy_json_out(js.str(), diag_json, diag_cap);
+    return 0;
+  } catch (const CallbackFatalError& e) {
+    write_err(err, err_len, e.what());
+    return 2;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  } catch (...) {
+    write_err(err, err_len, "unhandled C++ exception in weft_refine_vi_callback");
     return 1;
   }
 }
