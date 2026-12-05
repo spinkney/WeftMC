@@ -152,7 +152,7 @@ def main(argv=None):
         "--refine",
         choices=("auto", "always", "never"),
         default="auto",
-        help="Ensemble ChESS-HMC VI refinement when PSIS k_hat > 0.5 (default: auto when saving draws)",
+        help="C++17 Stein-chart NUTS VI refinement when PSIS k_hat > 0.5 (default: auto when saving draws)",
     )
     parser.add_argument(
         "--start-policy",
@@ -221,8 +221,10 @@ def main(argv=None):
             k_val = res.psis.get("k_hat", float("inf"))
             k_txt = f"{k_val:.3f}" if np.isfinite(k_val) else "inf"
             if args.insights != "json":
+                ref_enabled = bool(res.diagnostics.get("ensemble_refinement", {}).get("enabled", False))
+                draw_kind = "Stein-NUTS refined draws" if ref_enabled else "PSIS-SIR draws"
                 print(
-                    f"{args.out}  {args.draws} PSIS-SIR draws "
+                    f"{args.out}  {args.draws} {draw_kind} "
                     f"(stein_iv, k_hat={k_txt}, threads={res.diagnostics['threads']})"
                 )
         if args.insights == "json":

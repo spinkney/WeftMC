@@ -2668,6 +2668,19 @@ int weft_refine_vi_stan(const void* raw_plan,
                        cfg->draws_per_chain >= 1 && cfg->warmup >= 0,
                    "invalid arguments in weft_refine_vi_stan");
     const std::size_t d = plan->dimension;
+    WeftPlan affine_holder;
+    const WeftPlan* exec_plan = plan;
+    if (plan->gaussian_basis && plan->gaussian_mean.size() == d &&
+        std::string(plan->map->kind()) != "affine") {
+      affine_holder = *plan;
+      affine_holder.map = std::make_shared<weftmc::LowRankTransport>(
+          plan->gaussian_mean, plan->gaussian_basis,
+          std::vector<weftmc::Vec>{}, weftmc::transport_detail::identity_parameters(0));
+      affine_holder.z_start.assign(d, 0.0);
+      affine_holder.q_start = plan->gaussian_mean;
+      affine_holder.user_initial = plan->gaussian_mean;
+      exec_plan = &affine_holder;
+    }
     const std::size_t n_c = static_cast<std::size_t>(cfg->chains);
     const std::size_t n_s = static_cast<std::size_t>(cfg->draws_per_chain);
     const std::size_t nt = std::min<std::size_t>(
@@ -2706,7 +2719,7 @@ int weft_refine_vi_stan(const void* raw_plan,
         ncfg.recovery_windows = eff_rec;
         ncfg.refusal_flag = 1;
 
-        sample_nuts_impl(target, target.counts, plan,
+        sample_nuts_impl(target, target.counts, exec_plan,
                          initial_states + c * d, ncfg,
                          out_draws_3d + c * n_s * d,
                          out_lp_2d + c * n_s,
@@ -2774,6 +2787,19 @@ int weft_refine_vi_callback(const void* raw_plan,
                        cfg->draws_per_chain >= 1 && cfg->warmup >= 0,
                    "invalid arguments in weft_refine_vi_callback");
     const std::size_t d = plan->dimension;
+    WeftPlan affine_holder;
+    const WeftPlan* exec_plan = plan;
+    if (plan->gaussian_basis && plan->gaussian_mean.size() == d &&
+        std::string(plan->map->kind()) != "affine") {
+      affine_holder = *plan;
+      affine_holder.map = std::make_shared<weftmc::LowRankTransport>(
+          plan->gaussian_mean, plan->gaussian_basis,
+          std::vector<weftmc::Vec>{}, weftmc::transport_detail::identity_parameters(0));
+      affine_holder.z_start.assign(d, 0.0);
+      affine_holder.q_start = plan->gaussian_mean;
+      affine_holder.user_initial = plan->gaussian_mean;
+      exec_plan = &affine_holder;
+    }
     const std::size_t n_c = static_cast<std::size_t>(cfg->chains);
     const std::size_t n_s = static_cast<std::size_t>(cfg->draws_per_chain);
     const int eff_depth = cfg->max_depth > 0 ? cfg->max_depth : (d < 8 ? 8 : 10);
@@ -2803,7 +2829,7 @@ int weft_refine_vi_callback(const void* raw_plan,
       ncfg.refusal_flag = 1;
 
       WeftEvalCounts cc{0, 0, 0};
-      sample_nuts_impl(target, target.counts, plan,
+      sample_nuts_impl(target, target.counts, exec_plan,
                        initial_states + c * d, ncfg,
                        out_draws_3d + c * n_s * d,
                        out_lp_2d + c * n_s,

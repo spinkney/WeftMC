@@ -682,9 +682,9 @@ def _stein_chart_nuts_refine(
     """
     t0 = time.perf_counter()
     d = int(mean0.shape[0])
-    n_chains = 4 if d <= 16 else 8
+    n_chains = 4
     draws_per_chain = max(32, int(np.ceil(draws / float(n_chains))))
-    warmup_steps = 200 if d <= 32 else 120
+    warmup_steps = 200 if d <= 32 else 150
 
     # Select n_chains distinct finite starting states from SIR and top-weighted proposal draws.
     candidates: list[np.ndarray] = []
@@ -717,7 +717,7 @@ def _stein_chart_nuts_refine(
         draws_per_chain=draws_per_chain,
         max_depth=8 if d < 8 else 10,
         target_fidelity=0.95,
-        recovery_windows=2 if d <= 32 else 1,
+        recovery_windows=2,
     )
     out_3d = np.empty((n_chains, draws_per_chain, d), dtype=np.float64)
     out_inter = np.empty((n_chains * draws_per_chain, d), dtype=np.float64)
