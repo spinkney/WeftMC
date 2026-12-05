@@ -481,6 +481,44 @@ model {
             self.assertAlmostEqual(float(lp), -0.5, places=12)
             self.assertAlmostEqual(float(grad[0]), -1.0, places=12)
 
+    def test_automatic_vi_ensemble_refinement_recovers_curved_posterior_moments(self):
+        # Exact moments: z1 ~ N(0, 1.5), z2 | z1 ~ N(0.5 * (z1^2 - 2.25), 0.35)
+        # => E[z1] = 0, SD[z1] = 1.5; E[z2] = 0, Var[z2] = 0.25 * (2 * 1.5^4) + 0.35^2 = 2.65375 => SD[z2] = 1.6290.
+        stan_banana = """
+parameters {
+  real z1;
+  real z2;
+}
+model {
+  z1 ~ normal(0.0, 1.5);
+  z2 ~ normal(0.5 * (square(z1) - 2.25), 0.35);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "banana.stan"
+            sp.write_text(stan_banana)
+            t1 = StanTarget(sp, "{}", seed=51)
+            t4 = StanTarget(sp, "{}", seed=51)
+
+            vi_unrefined = fit_vi(t1, draws=1500, threads=1, transport="affine", refine=False, seed=911)
+            self.assertGreater(vi_unrefined.psis["k_hat"], 0.5)
+            self.assertFalse(vi_unrefined.diagnostics["ensemble_refinement"]["enabled"])
+            sd2_unref = float(np.std(vi_unrefined.draws[:, 1], ddof=1))
+            self.assertLess(sd2_unref, 0.90)  # Gaussian VI compresses SD[z2] = 1.63 by >2x
+
+            vi_auto_1 = fit_vi(t1, draws=1600, threads=1, transport="affine", seed=911)
+            vi_auto_4 = fit_vi(t4, draws=1600, threads=4, transport="affine", seed=911)
+            self.assertTrue(vi_auto_1.diagnostics["ensemble_refinement"]["enabled"])
+            self.assertGreater(vi_auto_1.diagnostics["ensemble_refinement"]["gradient_calls"], 0)
+            np.testing.assert_array_equal(vi_auto_1.draws, vi_auto_4.draws)
+
+            m1, m2 = np.mean(vi_auto_1.draws, axis=0)
+            sd1, sd2 = np.std(vi_auto_1.draws, axis=0, ddof=1)
+            self.assertAlmostEqual(float(m1), 0.0, delta=0.25)
+            self.assertAlmostEqual(float(m2), 0.0, delta=0.35)
+            self.assertAlmostEqual(float(sd1), 1.5, delta=0.25)
+            self.assertAlmostEqual(float(sd2), 1.6290, delta=0.45)
+
 
 if __name__ == "__main__":
     unittest.main()

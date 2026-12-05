@@ -363,6 +363,14 @@ inline double median_of(Vec v) {
   return 0.5 * (v[mid - 1] + hi);
 }
 
+// Deterministic 64-bit SplitMix64 stream mixer for thread-count-invariant per-chain VI refinement.
+inline std::uint64_t splitmix64_seed(std::uint64_t base_seed, std::size_t stream_id) {
+  std::uint64_t z = base_seed + (static_cast<std::uint64_t>(stream_id) + 1ULL) * 0x9e3779b97f4a7c15ULL;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
 // Compose B_new * B_new^T ≈ B_old * C * C^T * B_old^T in O(d * (r_old + r_c)^2),
 // where C = diag(d_c) [I + Q_c diag(psi_c - 1) Q_c^T], keeping at most max_rank modes
 // while preserving exact marginal diagonal variances when truncating.

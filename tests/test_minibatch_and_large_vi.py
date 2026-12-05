@@ -207,9 +207,13 @@ class TestMiniBatchAndLargeVi(unittest.TestCase):
 
     def test_high_dim_cpp_stein_vi_skips_wasteful_shared_coupling(self):
         target = HighDimNonGaussianTarget(dim=96, seed=77)
+        res_unref = fit_vi(target, start=np.zeros(target.dimension), rank=24, refine=False, seed=2026, threads=1)
+        self.assertEqual(res_unref.diagnostics["termination_reason"], "shared_coupling_skipped_high_dim")
+        self.assertLess(res_unref.diagnostics["gradient_calls"], 4500)
         res = fit_vi(target, start=np.zeros(target.dimension), rank=24, seed=2026, threads=1)
         self.assertEqual(res.diagnostics["termination_reason"], "shared_coupling_skipped_high_dim")
-        self.assertLess(res.diagnostics["gradient_calls"], 4500)
+        self.assertLess(res.diagnostics["stein_gradient_calls"], 4500)
+        self.assertTrue(res.diagnostics["ensemble_refinement"]["enabled"])
         mean_err = float(np.linalg.norm(res.mean - target.shift) / np.sqrt(target.dimension))
         self.assertLess(mean_err, 0.05)
 

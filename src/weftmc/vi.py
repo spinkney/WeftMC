@@ -15,6 +15,7 @@ from .bridge import (
     StanTarget,
     WeftEvalCounts,
     WeftSteinViConfig,
+    WeftViRefineConfig,
     load_kernel,
     resolve_threads,
 )
@@ -43,6 +44,7 @@ class VariationalResult:
     insights: PosteriorInsights
     diagnostics: dict
     _stan_target: StanTarget | None = None
+    ensemble_draws_3d: np.ndarray | None = None
 
     def constrain(
         self,
@@ -89,6 +91,18 @@ class VariationalResult:
         """Compute posterior summary rows with automatic Stan parameter label discovery."""
         from .stan_io import summarize_draws
 
+        if resampled and self.ensemble_draws_3d is not None:
+            p_chains, r_steps, d_dim = self.ensemble_draws_3d.shape
+            flat_ens = self.ensemble_draws_3d.reshape(-1, d_dim)
+            if self._stan_target is not None:
+                flat_con = self._stan_target.transform(flat_ens, outputs=outputs, seed=seed)
+                arr_3d = flat_con.reshape(p_chains, r_steps, -1)
+                names = self.parameter_labels(outputs=outputs, coords=coords, dims=dims)
+            else:
+                arr_3d = self.ensemble_draws_3d
+                names = list(self.insights.parameter_names)
+            return summarize_draws(arr_3d, names, ci_prob=ci_prob)
+
         if self._stan_target is not None:
             arr = self.constrain(outputs=outputs, resampled=resampled, seed=seed)
             names = self.parameter_labels(outputs=outputs, coords=coords, dims=dims)
@@ -126,7 +140,8 @@ class VariationalResult:
             filtered = [r for r in rows if str(r["name"]).startswith(pfx)]
             if filtered:
                 rows = filtered
-        return format_summary_table(rows, ci_prob=ci_prob, digits=digits, include_mcmc_cols=False)
+        has_mc = bool(resampled and self.ensemble_draws_3d is not None)
+        return format_summary_table(rows, ci_prob=ci_prob, digits=digits, include_mcmc_cols=has_mc)
 
     def save_csv(
         self,
@@ -265,6 +280,8 @@ class VariationalResult:
             "psis": json.dumps(self.psis),
             "insights": json.dumps(self.insights.to_dict()),
         }
+        if self.ensemble_draws_3d is not None:
+            payload["ensemble_draws_3d"] = self.ensemble_draws_3d
         if self._stan_target is not None:
             all_out = self.constrain(outputs=outputs, resampled=True, seed=seed)
             n_p = self._stan_target.model.param_num()
@@ -303,6 +320,12 @@ class VariationalResult:
                 if "raw_log_ratios" in files
                 else lw.copy()
             )
+            ens_3d = (
+                np.ascontiguousarray(archive["ensemble_draws_3d"], dtype=np.float64)
+                if "ensemble_draws_3d" in files
+                else None
+            )
+            diag_saved = json.loads(str(archive["diagnostics"])) if "diagnostics" in files else None
             ins_dict = json.loads(str(archive["insights"])) if "insights" in files else {}
             psis_dict = (
                 json.loads(str(archive["psis"]))
@@ -384,8 +407,9 @@ class VariationalResult:
             basis_directions=b_dirs,
             basis_multipliers=b_mults,
             insights=insights,
-            diagnostics={"selected_kind": "affine", "source": str(path)},
+            diagnostics=diag_saved if isinstance(diag_saved, dict) else {"selected_kind": "affine", "source": str(path)},
             _stan_target=target,
+            ensemble_draws_3d=ens_3d,
         )
 
     def reparameterize_stan(
@@ -428,7 +452,15 @@ class VariationalResult:
             f"grad_calls={self.diagnostics.get('gradient_calls', 0)}, "
             f"wall={self.diagnostics.get('wall_seconds', 0.0):.3f}s"
         )
-        return header + "\n" + "-" * len(header) + "\n" + self.insights.summary()
+        ref = self.diagnostics.get("ensemble_refinement")
+        if isinstance(ref, Mapping) and ref.get("enabled"):
+            header += (
+                f"\nTrajectoryRefinement: method={ref.get('method', 'stein_nuts')}, "
+                f"chains={ref.get('chains')}, warmup={ref.get('warmup_steps')}, "
+                f"draws_per_chain={ref.get('draws_per_chain')}, "
+                f"grads={ref.get('gradient_calls', 0)}, wall={ref.get('wall_seconds', 0.0):.3f}s"
+            )
+        return header + "\n" + "-" * min(124, max(len(line) for line in header.splitlines())) + "\n" + self.insights.summary()
 
 
 def _systematic_sir(rng: np.random.Generator, proposal_draws: np.ndarray, log_weights: np.ndarray, n_out: int) -> np.ndarray:
@@ -627,6 +659,132 @@ def _evaluate_latent_mt(
     return out_q, out_lp
 
 
+def _stein_chart_nuts_refine(
+    kernel_lib,
+    backend,
+    is_stan: bool,
+    best_plan: NativePlan,
+    *,
+    mean0: np.ndarray,
+    marginal_scales: np.ndarray,
+    sir_draws: np.ndarray,
+    proposal_draws: np.ndarray,
+    log_weights: np.ndarray,
+    draws: int,
+    threads: int | str,
+    seed64: int,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Run native C++17 multi-chain NUTS inside the fitted Stein-IV chart when PSIS k_hat > 0.5.
+
+    Chains run concurrently across ``WorkerPool`` worker threads (with 16 MB POSIX stacks) while
+    deriving per-chain SplitMix64 seeds solely from ``seed64`` and chain index, ensuring exact
+    bit-for-bit reproducibility across single-threaded and multi-threaded execution.
+    """
+    t0 = time.perf_counter()
+    d = int(mean0.shape[0])
+    n_chains = 4
+    draws_per_chain = max(32, int(np.ceil(draws / float(n_chains))))
+    warmup_steps = 200 if d <= 32 else 150
+
+    # Select n_chains distinct finite starting states from SIR and top-weighted proposal draws.
+    candidates: list[np.ndarray] = []
+    seen: set[bytes] = set()
+    if len(sir_draws) >= n_chains:
+        grid = np.linspace(0, len(sir_draws) - 1, n_chains, dtype=int)
+        ordered_sir = list(sir_draws[grid]) + list(sir_draws)
+    else:
+        ordered_sir = list(sir_draws)
+    order_prop = np.argsort(-np.where(np.isfinite(log_weights), log_weights, -np.inf))
+    for row in ordered_sir + [proposal_draws[int(i)] for i in order_prop]:
+        arr = np.ascontiguousarray(row, dtype=np.float64)
+        if arr.shape == (d,) and np.all(np.isfinite(arr)):
+            key = arr.tobytes()
+            if key not in seen:
+                seen.add(key)
+                candidates.append(arr)
+                if len(candidates) == n_chains:
+                    break
+    rng_pad = np.random.default_rng(seed64)
+    scale = np.where(np.isfinite(marginal_scales) & (marginal_scales > 0), marginal_scales, 0.1)
+    while len(candidates) < n_chains:
+        candidates.append(np.ascontiguousarray(mean0 + 0.2 * scale * rng_pad.normal(size=d), dtype=np.float64))
+    starts_c = np.ascontiguousarray(np.stack(candidates[:n_chains]), dtype=np.float64)
+
+    cfg = WeftViRefineConfig(
+        seed=int(seed64),
+        chains=n_chains,
+        warmup=warmup_steps,
+        draws_per_chain=draws_per_chain,
+        max_depth=8 if d < 8 else 10,
+        target_fidelity=0.95,
+        recovery_windows=2,
+    )
+    out_3d = np.empty((n_chains, draws_per_chain, d), dtype=np.float64)
+    out_inter = np.empty((n_chains * draws_per_chain, d), dtype=np.float64)
+    out_lp = np.empty((n_chains, draws_per_chain), dtype=np.float64)
+    counts = WeftEvalCounts()
+    diag_buf = ct.create_string_buffer(131072)
+    err_buf = ct.create_string_buffer(4096)
+
+    if is_stan:
+        eff_w, model_arr = (
+            backend.worker_models(threads, need_grad=True)
+            if threads != 1
+            else (1, None)
+        )
+        m = backend.model
+        if model_arr is None or eff_w <= 1:
+            eff_w = 1
+            model_arr = (ct.c_void_p * 1)(m.model)
+        rc = kernel_lib.weft_refine_vi_stan(
+            best_plan.ptr,
+            eff_w,
+            model_arr,
+            m.stanlib.bs_log_density,
+            m.stanlib.bs_log_density_gradient,
+            m.stanlib.bs_free_error_msg,
+            int(bool(backend.sensitivity_density)),
+            starts_c.reshape(-1),
+            ct.byref(cfg),
+            out_3d.reshape(-1),
+            out_inter.reshape(-1),
+            out_lp.reshape(-1),
+            ct.byref(counts),
+            diag_buf,
+            len(diag_buf),
+            err_buf,
+            len(err_buf),
+        )
+        backend.record_native_counts(counts)
+    else:
+        rc = kernel_lib.weft_refine_vi_callback(
+            best_plan.ptr,
+            backend.callback,
+            None,
+            starts_c.reshape(-1),
+            ct.byref(cfg),
+            out_3d.reshape(-1),
+            out_inter.reshape(-1),
+            out_lp.reshape(-1),
+            ct.byref(counts),
+            diag_buf,
+            len(diag_buf),
+            err_buf,
+            len(err_buf),
+        )
+        backend.record_native_counts(counts)
+        if rc == 2:
+            backend.reraise_if_fatal()
+
+    if rc != 0:
+        raise FloatingPointError(err_buf.value.decode("utf-8", errors="replace"))
+
+    ref_info = json.loads(diag_buf.value.decode("utf-8"))
+    ref_info["wall_seconds"] = float(time.perf_counter() - t0)
+    draws_2d = np.ascontiguousarray(out_inter[:draws], dtype=np.float64)
+    return draws_2d, out_3d, ref_info
+
+
 def fit_vi(
     target,
     start: np.ndarray | Sequence[float] | None = None,
@@ -640,6 +798,8 @@ def fit_vi(
     stein_passes: int = 5,
     lbfgs_iterations: int | None = None,
     holdout_pairs: int = 32,
+    refine: str | bool = "auto",
+    refine_k_threshold: float = 0.5,
     epochs: float = 20.0,
     method: str = "auto",
     chains: int | None = None,
@@ -687,6 +847,12 @@ def fit_vi(
         raise ValueError("lbfgs_iterations must be None or a nonnegative integer")
     if isinstance(holdout_pairs, bool) or not isinstance(holdout_pairs, (int, np.integer)) or int(holdout_pairs) < 4:
         raise ValueError("holdout_pairs must be an integer >= 4")
+    if isinstance(refine, bool):
+        refine_mode = "always" if refine else "never"
+    elif refine in ("auto", "always", "never"):
+        refine_mode = str(refine)
+    else:
+        raise ValueError("refine must be 'auto', 'always', 'never', or a bool")
     resolve_threads(threads)
 
     is_stan = isinstance(target, StanTarget)
@@ -713,7 +879,7 @@ def fit_vi(
     if is_stan and target.dimension != dim:
         raise ValueError("start dimension does not match StanTarget.dimension")
 
-    init_seq, fit_seq, psis_seq, sir_seq = np.random.SeedSequence(seed).spawn(4)
+    init_seq, fit_seq, psis_seq, sir_seq, ref_seq = np.random.SeedSequence(seed).spawn(5)
 
     if is_stan:
         backend = target
@@ -799,6 +965,33 @@ def fit_vi(
 
         sir_rng = np.random.default_rng(_seed64(sir_seq))
         sir_draws = _systematic_sir(sir_rng, q_all, smoothed_lw_all, draws)
+        stein_grads = int(backend.score_calls - grad0)
+
+        k_val = float(psis_info.get("k_hat", float("inf")))
+        need_refine = refine_mode == "always" or (
+            refine_mode == "auto" and (not bool(psis_info.get("valid", False)) or not np.isfinite(k_val) or k_val > float(refine_k_threshold))
+        )
+        ens_draws_3d: np.ndarray | None = None
+        ref_info: dict = {"enabled": False}
+        final_draws = sir_draws
+        if need_refine:
+            ref_draws_2d, ref_3d, ref_info = _stein_chart_nuts_refine(
+                kernel_lib,
+                backend,
+                is_stan,
+                best_plan,
+                mean0=stein_arrays["mean"],
+                marginal_scales=stein_arrays["marginal_scales"],
+                sir_draws=sir_draws,
+                proposal_draws=q_prop,
+                log_weights=prop_log_weights,
+                draws=draws,
+                threads=threads,
+                seed64=_seed64(ref_seq),
+            )
+            if ref_info.get("enabled"):
+                final_draws = ref_draws_2d
+                ens_draws_3d = ref_3d
 
         resolved_names: Sequence[str] | None = param_names
         auto_groups: Mapping[str, Sequence[int]] | None = None
@@ -856,8 +1049,10 @@ def fit_vi(
             psis_eval_draws=n_eval,
             density_check=density_check,
             psis=psis_info,
+            ensemble_refinement=ref_info,
             constraint_specs=resolved_constraints,
             transport_score_residual_ms=stein_arrays["transport_score_residual_ms"],
+            stein_gradient_calls=stein_grads,
             gradient_calls=int(backend.score_calls - grad0),
             log_density_calls=int(backend.lp_calls - lp0),
             invalid_evaluations=int(backend.invalid_pilot - inv0),
@@ -865,7 +1060,7 @@ def fit_vi(
         )
 
         return VariationalResult(
-            draws=sir_draws,
+            draws=final_draws,
             proposal_draws=q_prop,
             latent_draws=z_prop,
             log_weights=prop_log_weights,
@@ -881,6 +1076,7 @@ def fit_vi(
             insights=insights,
             diagnostics=diagnostics,
             _stan_target=backend if is_stan else None,
+            ensemble_draws_3d=ens_draws_3d,
         )
     finally:
         for p in plans:
@@ -931,6 +1127,7 @@ def diagnose(
         rank=rank,
         threads=threads,
         transport=transport,
+        refine=False,
         seed=seed,
         prior_scales=prior_scales,
         param_names=param_names,
