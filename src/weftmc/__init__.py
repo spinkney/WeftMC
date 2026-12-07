@@ -4,16 +4,17 @@ from .insights import NonlinearLinkFinding, PosteriorInsights, Reparameterizatio
 from .minibatch_vi import MiniBatchTarget, fit_minibatch_vi
 from .psis import psis_diagnostics, psis_smooth_weights
 from .reparam import AppliedReparameterization, StanReparamResult, reparameterize_stan
-from .sampler import sample
+from .sampler import SampleResult, sample, sample_ensemble, sample_stan
 from .stan_io import (
     StanModelSchema,
     discover_stan_schema,
+    extract_structured_draws,
     format_summary_table,
     prepare_stan_data,
     resolve_stan_library,
     summarize_draws,
 )
-from .vi import VariationalResult, diagnose, fit_vi
+from .vi import VariationalResult, diagnose, fit_sr_vi, fit_vi
 
 __all__ = [
     "AppliedReparameterization",
@@ -22,13 +23,16 @@ __all__ = [
     "PosteriorInsights",
     "PythonTargetAdapter",
     "ReparameterizationTrick",
+    "SampleResult",
     "StanModelSchema",
     "StanReparamResult",
     "StanTarget",
     "VariationalResult",
     "diagnose",
     "discover_stan_schema",
+    "extract_structured_draws",
     "fit_minibatch_vi",
+    "fit_sr_vi",
     "fit_vi",
     "format_summary_table",
     "prepare_stan_data",
@@ -37,5 +41,7 @@ __all__ = [
     "reparameterize_stan",
     "resolve_stan_library",
     "sample",
+    "sample_ensemble",
+    "sample_stan",
     "summarize_draws",
 ]

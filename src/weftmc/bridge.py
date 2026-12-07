@@ -142,20 +142,40 @@ class WeftViRefineConfig(ct.Structure):
     ]
 
 
+class WeftEnsembleNutsConfig(ct.Structure):
+    _fields_ = [
+        ("seed", U64),
+        ("chains", I),
+        ("warmup", I),
+        ("draws_per_chain", I),
+        ("max_depth", I),
+        ("min_size", I),
+        ("step_size", ct.c_double),
+        ("gamma", ct.c_double),
+        ("step_jitter", ct.c_double),
+        ("target_fidelity", ct.c_double),
+        ("start_policy", I),
+        ("step_guard", I),
+    ]
+
+
 def resolve_threads(threads: int | str = "auto") -> int:
-    """Resolve thread count from 'auto' or an explicit positive integer."""
+    """Resolve thread count from 'auto', 'max', or an explicit positive integer."""
     if isinstance(threads, str):
-        if threads != "auto":
-            raise ValueError("threads must be 'auto' or a positive integer")
+        if threads not in ("auto", "max"):
+            raise ValueError("threads must be 'auto', 'max', or a positive integer")
         for env_key in ("WEFTMC_THREADS", "STAN_NUM_THREADS"):
             raw = os.environ.get(env_key)
             if raw is not None:
                 val = int(raw)
                 if val >= 1:
                     return val
-        return max(1, min(os.cpu_count() or 1, 4))
+        cpu = os.cpu_count() or 1
+        if threads == "max":
+            return max(1, cpu)
+        return max(1, min(cpu, 4))
     if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or int(threads) < 1:
-        raise ValueError("threads must be 'auto' or a positive integer")
+        raise ValueError("threads must be 'auto', 'max', or a positive integer")
     return int(threads)
 
 
@@ -372,6 +392,65 @@ def _cached_kernel(resolved: str):
     ]
     lib.weft_refine_vi_callback.restype = I
 
+    lib.weft_clone_plan.argtypes = [P, ct.POINTER(P), P, ct.c_size_t]
+    lib.weft_clone_plan.restype = I
+
+    lib.weft_sample_ensemble_nuts_stan.argtypes = [
+        P, I, ct.POINTER(P), P, P, P, I,
+        DOUBLE, ct.POINTER(WeftEnsembleNutsConfig),
+        DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_sample_ensemble_nuts_stan.restype = I
+
+    lib.weft_sample_ensemble_nuts_callback.argtypes = [
+        P, WEFT_EVAL_CB, P,
+        DOUBLE, ct.POINTER(WeftEnsembleNutsConfig),
+        DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_sample_ensemble_nuts_callback.restype = I
+
+    lib.weft_plan_atlas_size.argtypes = [P]
+    lib.weft_plan_atlas_size.restype = I
+
+    lib.weft_plan_atlas_elbos.argtypes = [P, I, DOUBLE, P, ct.c_size_t]
+    lib.weft_plan_atlas_elbos.restype = I
+
+    lib.weft_plan_atlas_forward.argtypes = [
+        P, I, I, DOUBLE, INT32, DOUBLE, P, ct.c_size_t,
+    ]
+    lib.weft_plan_atlas_forward.restype = I
+
+    lib.weft_eval_atlas_stan_mt.argtypes = [
+        P, I, ct.POINTER(P), P, P, P, I, I, I, I,
+        DOUBLE, INT32, DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_eval_atlas_stan_mt.restype = I
+
+    lib.weft_eval_atlas_callback.argtypes = [
+        P, WEFT_EVAL_CB, P, I, I, I, I,
+        DOUBLE, INT32, DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_eval_atlas_callback.restype = I
+
+    lib.weft_create_projective_blowup_plan.argtypes = [
+        I, I, DOUBLE, DOUBLE, P, P, I, INT32, I, INT32, I, DOUBLE, ct.POINTER(P), P, ct.c_size_t,
+    ]
+    lib.weft_create_projective_blowup_plan.restype = I
+
+    lib.weft_create_normal_crossing_plan.argtypes = [
+        I, I, DOUBLE, DOUBLE, P, P, I, DOUBLE, ct.POINTER(P), P, ct.c_size_t,
+    ]
+    lib.weft_create_normal_crossing_plan.restype = I
+
+    lib.weft_create_composed_plan.argtypes = [
+        P, I, I, DOUBLE, ct.POINTER(P), P, ct.c_size_t,
+    ]
+    lib.weft_create_composed_plan.restype = I
+
     return lib
 
 
@@ -501,6 +580,43 @@ class NativePlan:
             "transport_score_residual_ms": trans_res,
         }
 
+    @property
+    def atlas_size(self) -> int:
+        return int(self._lib.weft_plan_atlas_size(self.ptr))
+
+    def atlas_elbos(self) -> np.ndarray:
+        nc = self.atlas_size
+        out = np.zeros(max(nc, 1), dtype=np.float64)
+        if nc <= 0:
+            return out[:0]
+        err = ct.create_string_buffer(2048)
+        rc = self._lib.weft_plan_atlas_elbos(self.ptr, nc, out, err, len(err))
+        if rc != 0:
+            raise FloatingPointError(err.value.decode(errors="replace"))
+        return out
+
+    def atlas_forward(self, z: np.ndarray, chart_ids: np.ndarray) -> np.ndarray:
+        z_arr = np.ascontiguousarray(z, dtype=np.float64)
+        c_arr = np.ascontiguousarray(chart_ids, dtype=np.int32).ravel()
+        if z_arr.ndim != 2 or z_arr.shape[1] != self.dimension or len(c_arr) != z_arr.shape[0]:
+            raise ValueError("Invalid latent batch or chart_ids shape for atlas_forward")
+        out = np.empty_like(z_arr)
+        err = ct.create_string_buffer(2048)
+        rc = self._lib.weft_plan_atlas_forward(
+            self.ptr, z_arr.shape[0], self.dimension, z_arr, c_arr, out, err, len(err)
+        )
+        if rc != 0:
+            raise FloatingPointError(err.value.decode(errors="replace"))
+        return out
+
+    def clone(self) -> NativePlan:
+        out_ptr = ct.c_void_p()
+        err = ct.create_string_buffer(2048)
+        rc = self._lib.weft_clone_plan(self.ptr, ct.byref(out_ptr), err, len(err))
+        if rc != 0:
+            raise FloatingPointError(err.value.decode(errors="replace"))
+        return NativePlan(self._lib, int(out_ptr.value), self.dimension, dict(self.diagnostics))
+
     def close(self):
         if getattr(self, "_ptr", None) and self._ptr.value:
             self._lib.weft_free_plan(self._ptr)
@@ -531,18 +647,28 @@ class StanTarget:
         import bridgestan
         from .stan_io import find_companion_stan_file, prepare_stan_data, resolve_stan_library
 
-        lib_cand = Path(library)
-        if lib_cand.suffix == ".stan" or " " in lib_cand.name:
+        is_inline_code = isinstance(library, str) and ("{" in library or "\n" in library)
+        if is_inline_code:
             resolved_lib, stan_file = resolve_stan_library(
-                lib_cand,
+                library,
                 stan_threads=stan_threads,
                 user_header=user_header,
                 stanc_args=stanc_args,
                 make_args=make_args,
             )
         else:
-            resolved_lib = lib_cand
-            stan_file = find_companion_stan_file(lib_cand) if lib_cand.exists() else None
+            lib_cand = Path(library)
+            if lib_cand.suffix == ".stan" or " " in lib_cand.name:
+                resolved_lib, stan_file = resolve_stan_library(
+                    lib_cand,
+                    stan_threads=stan_threads,
+                    user_header=user_header,
+                    stanc_args=stanc_args,
+                    make_args=make_args,
+                )
+            else:
+                resolved_lib = lib_cand
+                stan_file = find_companion_stan_file(lib_cand) if lib_cand.exists() else None
 
         self.stan_path: Path | None = stan_file
         self.stan_source: str | None = stan_file.read_text() if stan_file and stan_file.is_file() else None
@@ -722,6 +848,32 @@ class StanTarget:
             len(error),
         )
         if failure:
+            if not inverse and outputs:
+                dest_no_gq = m.param_num(include_tp=True, include_gq=False)
+                if dest_no_gq < dest:
+                    res_no_gq = np.empty((*x.shape[:-1], dest_no_gq), dtype=float)
+                    err_no_gq = ct.create_string_buffer(2048)
+                    fail_no_gq = self.batch.batch_transform(
+                        m.model,
+                        m.stanlib.bs_param_constrain,
+                        m.stanlib.bs_param_unconstrain,
+                        m.stanlib.bs_free_error_msg,
+                        False,
+                        True,
+                        False,
+                        None,
+                        count,
+                        source,
+                        dest_no_gq,
+                        x,
+                        res_no_gq,
+                        err_no_gq,
+                        len(err_no_gq),
+                    )
+                    if not fail_no_gq:
+                        result.fill(np.nan)
+                        result[..., :dest_no_gq] = res_no_gq
+                        return result
             raise FloatingPointError(
                 f"Stan transform at row {failure - 1}: {error.value.decode(errors='replace')}"
             )
@@ -813,3 +965,23 @@ class PythonTargetAdapter:
             if err_ptr and err_len > 0:
                 ct.memmove(err_ptr, msg + b"\x00", len(msg) + 1)
             return 1
+
+
+def coerce_stan_target(
+    target,
+    data=None,
+    *,
+    seed: int = 12345,
+    user_header: str | Path | None = None,
+):
+    """Convert a .stan path, BridgeStan .so path, or inline Stan code string into a StanTarget."""
+    if isinstance(target, (str, Path)):
+        return StanTarget(
+            target,
+            data if data is not None else "{}",
+            seed=int(seed) & 0x7FFFFFFF,
+            user_header=user_header,
+        )
+    if data is not None and not isinstance(target, StanTarget):
+        raise ValueError("data=... can only be supplied when target is a Stan file, library path, or Stan code string")
+    return target

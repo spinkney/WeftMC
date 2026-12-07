@@ -648,6 +648,53 @@ class AdversarialSamplerTests(unittest.TestCase):
             self.assertLessEqual(float(stats.rhat(draws[:, :, j], method="rank")), 1.02)
             self.assertAlmostEqual(float(draws[:, :, j].mean()), float(mu[j]), delta=tol)
 
+    def test_ensemble_warmup_nuts_and_mtm_and_thread_determinism(self):
+        from weftmc import fit_vi
+
+        stan_target = StanTarget(compiled_fixture("simplex"), "{}")
+        vi_res = fit_vi(stan_target, draws=256, threads=4, refine="never", seed=911)
+
+        d_t1, info_t1 = sample(
+            stan_target,
+            vi_res,
+            chains=64,
+            draws=50,
+            warmup=20,
+            kernel="nuts",
+            ensemble_warmup=True,
+            threads=1,
+            seed=911,
+        )
+        d_t4, info_t4 = sample(
+            stan_target,
+            vi_res,
+            chains=64,
+            draws=50,
+            warmup=20,
+            kernel="nuts",
+            ensemble_warmup=True,
+            threads=4,
+            seed=911,
+        )
+        self.assertEqual(d_t1.shape, (64, 50, stan_target.dimension))
+        self.assertTrue(info_t1["ensemble_warmup"])
+        self.assertEqual(info_t1["warmup"], 20)
+        np.testing.assert_array_equal(d_t1, d_t4)
+        self.assertGreaterEqual(info_t4["ensemble_details"]["pooled_metric_updates"], 1)
+
+        d_mtm, info_mtm = sample(
+            stan_target,
+            vi_res,
+            chains=64,
+            draws=50,
+            ensemble_warmup="auto",
+            threads=4,
+            seed=911,
+        )
+        self.assertEqual(d_mtm.shape, (64, 50, stan_target.dimension))
+        self.assertTrue(info_mtm["ensemble_warmup"])
+        self.assertTrue(np.isfinite(d_mtm).all())
+
 
 if __name__ == "__main__":
     unittest.main()

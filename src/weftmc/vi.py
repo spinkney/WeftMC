@@ -5,9 +5,12 @@ from collections.abc import Mapping, Sequence
 import ctypes as ct
 from dataclasses import dataclass
 import json
+import math
+from pathlib import Path
 import time
 import numpy as np
-from scipy.special import logsumexp
+from scipy.special import gammaincinv, gammaln, logsumexp, ndtri
+from scipy.stats import qmc
 
 from .bridge import (
     NativePlan,
@@ -16,12 +19,22 @@ from .bridge import (
     WeftEvalCounts,
     WeftSteinViConfig,
     WeftViRefineConfig,
+    coerce_stan_target,
     load_kernel,
     resolve_threads,
 )
 from .insights import PosteriorInsights, build_posterior_insights, probe_stan_constraints
 from .psis import psis_diagnostics, psis_smooth_weights
-from .sampler import PSIS_DRAWS, _seed64, latent_mixture_draw, latent_mixture_logpdf
+from .sampler import (
+    MIX_NORMAL_WEIGHT,
+    MIX_T_DF,
+    MIX_T_SCALE,
+    MIX_T_WEIGHT,
+    PSIS_DRAWS,
+    _seed64,
+    latent_mixture_draw,
+    latent_mixture_logpdf,
+)
 
 
 @dataclass
@@ -45,6 +58,7 @@ class VariationalResult:
     diagnostics: dict
     _stan_target: StanTarget | None = None
     ensemble_draws_3d: np.ndarray | None = None
+    _native_plan: NativePlan | None = None
 
     def constrain(
         self,
@@ -77,6 +91,41 @@ class VariationalResult:
             dims=dims,
             one_based=one_based,
         )
+
+    def to_dict(
+        self,
+        *,
+        outputs: bool = True,
+        resampled: bool = True,
+        seed: int = 1,
+    ) -> dict[str, np.ndarray]:
+        """Return named posterior draws as structured NumPy arrays matching Stan variable shapes."""
+        cache = getattr(self, "_draws_dict_cache", None)
+        if cache is None:
+            cache = {}
+            object.__setattr__(self, "_draws_dict_cache", cache)
+        key = (bool(outputs), bool(resampled), int(seed))
+        if key in cache:
+            return dict(cache[key])
+
+        if self._stan_target is not None:
+            from .stan_io import extract_structured_draws
+
+            flat = self.constrain(outputs=outputs, resampled=resampled, seed=seed)
+            schema = self._stan_target.schema(include_tp=outputs, include_gq=outputs)
+            structured = extract_structured_draws(schema, flat)
+        else:
+            arr = self.draws if resampled else self.proposal_draws
+            structured = {
+                str(name): arr[:, j]
+                for j, name in enumerate(self.insights.parameter_names)
+            }
+        cache[key] = structured
+        return dict(structured)
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        """Look up a structured Stan variable's posterior draws by name (e.g. ``vi['theta']``)."""
+        return self.to_dict(outputs=True)[name]
 
     def posterior_summary(
         self,
@@ -214,8 +263,46 @@ class VariationalResult:
             candidates.append(np.ascontiguousarray(jitter, dtype=np.float64))
         return np.stack(candidates[:k])
 
-    def to_plan(self) -> NativePlan:
-        """Construct an affine NativePlan from the fitted Stein-IV Gaussian preconditioning basis."""
+    def sample_chart(self, draws: int = 4000, *, seed: int = 911) -> np.ndarray:
+        """Draw pure QMC N(0, I_d) samples pushed through the fitted chart/atlas with zero target calls."""
+        if isinstance(draws, bool) or not isinstance(draws, (int, np.integer)) or int(draws) < 1:
+            raise ValueError("draws must be a positive integer")
+        n = int(draws)
+        d = int(self.mean.shape[0])
+        s64 = _seed64(np.random.SeedSequence(seed, spawn_key=(0x43485254,)))
+        z = _qmc_antithetic_standard_normal(s64, n, d)
+        if (
+            self._native_plan is not None
+            and getattr(self._native_plan, "_ptr", None)
+            and self._native_plan._ptr.value
+        ):
+            nc = self._native_plan.atlas_size
+            if nc > 1:
+                raw_w = self.diagnostics.get("atlas_prior_weights")
+                if raw_w is not None and len(raw_w) == nc:
+                    w = np.asarray(raw_w, dtype=np.float64)
+                    w = np.where(np.isfinite(w) & (w > 0.0), w, 1.0 / nc)
+                    w /= float(np.sum(w))
+                else:
+                    w = _compute_atlas_prior_weights(self._native_plan.atlas_elbos())
+                chart_ids, _ = _allocate_chart_ids(s64 ^ 0x9E3779B97F4A7C15, n, w)
+                return self._native_plan.atlas_forward(z, chart_ids)
+            return self._native_plan.forward(z)
+        plan = self.to_plan(affine_only=True)
+        try:
+            return plan.forward(z)
+        finally:
+            plan.close()
+
+    def to_plan(self, *, affine_only: bool = False) -> NativePlan:
+        """Clone the fitted NativePlan (including nonlinear transport), or build the affine Stein-IV basis."""
+        if (
+            not affine_only
+            and self._native_plan is not None
+            and getattr(self._native_plan, "_ptr", None)
+            and self._native_plan._ptr.value
+        ):
+            return self._native_plan.clone()
         lib = load_kernel()
         d = int(self.mean.shape[0])
         mean_c = np.ascontiguousarray(self.mean, dtype=np.float64)
@@ -463,6 +550,945 @@ class VariationalResult:
         return header + "\n" + "-" * min(124, max(len(line) for line in header.splitlines())) + "\n" + self.insights.summary()
 
 
+def _qmc_antithetic_standard_normal(seed64: int, n: int, dim: int) -> np.ndarray:
+    """Thread-independent scrambled Sobol (dim <= 128) or radially stratified (dim > 128) antithetic N(0, I_d)."""
+    m = (n + 1) // 2
+    if m <= 0:
+        return np.empty((0, dim), dtype=np.float64)
+    rng = np.random.default_rng(int(seed64) & 0xFFFFFFFFFFFFFFFF)
+    if dim <= 128:
+        k_pow2 = max(1, int(math.ceil(math.log2(max(m, 2)))))
+        eng = qmc.Sobol(d=dim, scramble=True, rng=rng)
+        u = np.clip(eng.random_base2(k_pow2)[:m], 1e-12, 1.0 - 1e-12)
+        g = ndtri(u)
+    else:
+        raw = rng.normal(size=(m, dim))
+        norms = np.linalg.norm(raw, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-15, norms, 1.0)
+        u_rad = (np.arange(m, dtype=np.float64) + rng.random(m)) / float(m)
+        rng.shuffle(u_rad)
+        u_rad = np.clip(u_rad, 1e-12, 1.0 - 1e-12)
+        radii = np.sqrt(2.0 * gammaincinv(0.5 * float(dim), u_rad))
+        g = (raw / norms) * radii[:, None]
+    paired = np.empty((2 * m, dim), dtype=np.float64)
+    paired[0::2] = g
+    paired[1::2] = -g
+    return np.ascontiguousarray(paired[:n], dtype=np.float64)
+
+
+def _custom_mixture_draw(
+    seed64: int,
+    n: int,
+    dim: int,
+    t_weight: float = MIX_T_WEIGHT,
+    t_df: float = MIX_T_DF,
+    t_scale: float = MIX_T_SCALE,
+) -> np.ndarray:
+    """Scrambled Sobol (dim <= 128) or radially stratified (dim > 128) antithetic draws from
+    (1 - t_weight) * N(0, I_d) + t_weight * radial_t(df=t_df, scale=t_scale).
+    """
+    m = (n + 1) // 2
+    if m <= 0:
+        return np.empty((0, dim), dtype=np.float64)
+    norm_weight = 1.0 - float(t_weight)
+    rng = np.random.default_rng(int(seed64) & 0xFFFFFFFFFFFFFFFF)
+    if dim <= 128:
+        k_pow2 = max(1, int(math.ceil(math.log2(max(m, 2)))))
+        eng = qmc.Sobol(d=dim + 2, scramble=True, rng=rng)
+        u = np.clip(eng.random_base2(k_pow2)[:m], 1e-12, 1.0 - 1e-12)
+        g = ndtri(u[:, :dim])
+        is_t = u[:, dim] >= norm_weight
+        if np.any(is_t):
+            chi2 = 2.0 * gammaincinv(0.5 * float(t_df), u[is_t, dim + 1])
+            scale_t = float(t_scale) * np.sqrt(float(t_df) / np.maximum(chi2, 1e-12))
+            g[is_t] *= scale_t[:, None]
+    else:
+        raw = rng.normal(size=(m, dim))
+        norms = np.linalg.norm(raw, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-15, norms, 1.0)
+        u_rad = (np.arange(m, dtype=np.float64) + rng.random(m)) / float(m)
+        rng.shuffle(u_rad)
+        u_rad = np.clip(u_rad, 1e-12, 1.0 - 1e-12)
+        radii = np.sqrt(2.0 * gammaincinv(0.5 * float(dim), u_rad))
+        g = (raw / norms) * radii[:, None]
+        u_mix = (np.arange(m, dtype=np.float64) + rng.random(m)) / float(m)
+        rng.shuffle(u_mix)
+        is_t = u_mix >= norm_weight
+        m_t = int(np.count_nonzero(is_t))
+        if m_t > 0:
+            u_chi = (np.arange(m_t, dtype=np.float64) + rng.random(m_t)) / float(m_t)
+            rng.shuffle(u_chi)
+            u_chi = np.clip(u_chi, 1e-12, 1.0 - 1e-12)
+            chi2 = 2.0 * gammaincinv(0.5 * float(t_df), u_chi)
+            g[is_t] *= (float(t_scale) * np.sqrt(float(t_df) / np.maximum(chi2, 1e-12)))[:, None]
+    paired = np.empty((2 * m, dim), dtype=np.float64)
+    paired[0::2] = g
+    paired[1::2] = -g
+    return np.ascontiguousarray(paired[:n], dtype=np.float64)
+
+
+def _custom_mixture_logpdf(
+    z: np.ndarray,
+    t_weight: float = MIX_T_WEIGHT,
+    t_df: float = MIX_T_DF,
+    t_scale: float = MIX_T_SCALE,
+) -> np.ndarray:
+    """Exact log-density of (1 - t_weight) * N(0, I_d) + t_weight * radial_t(df=t_df, scale=t_scale)."""
+    if t_weight == MIX_T_WEIGHT and t_df == MIX_T_DF and t_scale == MIX_T_SCALE:
+        return latent_mixture_logpdf(z)
+    z_arr = np.asarray(z, dtype=np.float64)
+    d = z_arr.shape[1]
+    r2 = np.einsum("ij,ij->i", z_arr, z_arr)
+    log2pi = math.log(2.0 * math.pi)
+    log_norm = -0.5 * (d * log2pi + r2)
+    c_t = (
+        float(gammaln(0.5 * (t_df + d)))
+        - float(gammaln(0.5 * t_df))
+        - 0.5 * d * math.log(t_df * math.pi)
+        - d * math.log(t_scale)
+    )
+    log_t = c_t - 0.5 * (t_df + d) * np.log1p(r2 / (t_df * t_scale * t_scale))
+    return np.logaddexp(math.log(1.0 - t_weight) + log_norm, math.log(t_weight) + log_t)
+
+
+def _qmc_antithetic_mixture_draw(seed64: int, n: int, dim: int) -> np.ndarray:
+    return _custom_mixture_draw(seed64, n, dim, MIX_T_WEIGHT, MIX_T_DF, MIX_T_SCALE)
+
+
+def _compute_atlas_prior_weights(elbos: np.ndarray) -> np.ndarray:
+    """Compute tempered bridge-ELBO chart allocation weights with a minimum floor per chart."""
+    nc = int(len(elbos))
+    if nc <= 1:
+        return np.ones(max(nc, 1), dtype=np.float64)
+    fin = np.isfinite(elbos)
+    if not np.any(fin):
+        return np.full(nc, 1.0 / nc, dtype=np.float64)
+    e_max = float(np.max(elbos[fin]))
+    scaled = np.where(fin, (elbos - e_max) / 2.0, -30.0)
+    raw_w = np.exp(np.clip(scaled, -30.0, 0.0))
+    raw_w /= float(np.sum(raw_w))
+    min_floor = min(0.12, 0.35 / float(nc))
+    w = (1.0 - nc * min_floor) * raw_w + min_floor
+    w /= float(np.sum(w))
+    return np.ascontiguousarray(w, dtype=np.float64)
+
+
+def _allocate_chart_ids(seed64: int, n: int, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministically allocate integer draw counts (preserving antithetic pairs) across charts."""
+    nc = int(len(weights))
+    if nc <= 1:
+        return np.zeros(n, dtype=np.int32), np.array([float(n)], dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    w = w / float(np.sum(w))
+    m_pairs = n // 2
+    rem_single = n - 2 * m_pairs
+    pair_targets = w * float(m_pairs)
+    pair_counts = np.floor(pair_targets).astype(np.int64)
+    # Guarantee at least 1 antithetic pair per active chart when m_pairs >= nc.
+    if m_pairs >= nc:
+        for c in range(nc):
+            if w[c] > 0.0 and pair_counts[c] == 0:
+                donor = int(np.argmax(pair_counts))
+                if pair_counts[donor] > 1:
+                    pair_counts[donor] -= 1
+                    pair_counts[c] = 1
+    shortfall = int(m_pairs - int(np.sum(pair_counts)))
+    if shortfall > 0:
+        frac = pair_targets - pair_counts
+        for c in np.argsort(-frac)[:shortfall]:
+            pair_counts[int(c)] += 1
+    elif shortfall < 0:
+        for c in np.argsort(-pair_counts)[: (-shortfall)]:
+            if pair_counts[int(c)] > 0:
+                pair_counts[int(c)] -= 1
+
+    counts = 2 * pair_counts
+    if rem_single > 0:
+        counts[int(np.argmax(w))] += rem_single
+
+    # Interleave pairs across charts in deterministic stratified order so prefix slices [:draws] are balanced.
+    pair_chart = np.repeat(np.arange(nc, dtype=np.int32), pair_counts)
+    rng = np.random.default_rng(int(seed64) & 0xFFFFFFFFFFFFFFFF)
+    rng.shuffle(pair_chart)
+    chart_ids = np.empty(n, dtype=np.int32)
+    chart_ids[: 2 * m_pairs : 2] = pair_chart
+    chart_ids[1 : 2 * m_pairs : 2] = pair_chart
+    if rem_single > 0:
+        chart_ids[-1] = int(np.argmax(w))
+    actual_fracs = counts.astype(np.float64) / float(max(n, 1))
+    return np.ascontiguousarray(chart_ids, dtype=np.int32), actual_fracs
+
+
+def _evaluate_atlas_mt(
+    kernel_lib,
+    backend,
+    is_stan: bool,
+    plan: NativePlan,
+    z: np.ndarray,
+    chart_ids: np.ndarray,
+    threads: int | str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate multi-chart atlas forward map, physical logp, and per-chart log proposal densities."""
+    z_c = np.ascontiguousarray(z, dtype=np.float64)
+    cid_c = np.ascontiguousarray(chart_ids, dtype=np.int32).ravel()
+    n, d = z_c.shape
+    n_charts = plan.atlas_size
+    out_q = np.empty((n, d), dtype=np.float64)
+    out_phys_lp = np.empty(n, dtype=np.float64)
+    out_chart_log_q = np.empty((n, n_charts), dtype=np.float64)
+    counts = WeftEvalCounts()
+    err_buf = ct.create_string_buffer(4096)
+
+    if is_stan:
+        need_grad = bool(backend.sensitivity_density)
+        eff_threads, model_arr = backend.worker_models(threads, need_grad=need_grad)
+        m = backend.model
+        rc = kernel_lib.weft_eval_atlas_stan_mt(
+            plan.ptr,
+            eff_threads,
+            model_arr,
+            m.stanlib.bs_log_density,
+            m.stanlib.bs_log_density_gradient,
+            m.stanlib.bs_free_error_msg,
+            int(need_grad),
+            n,
+            d,
+            n_charts,
+            z_c,
+            cid_c,
+            out_q,
+            out_phys_lp,
+            out_chart_log_q,
+            ct.byref(counts),
+            err_buf,
+            len(err_buf),
+        )
+        backend.record_native_counts(counts)
+    else:
+        eff_threads = resolve_threads(threads)
+        rc = kernel_lib.weft_eval_atlas_callback(
+            plan.ptr,
+            backend.callback,
+            None,
+            eff_threads,
+            n,
+            d,
+            n_charts,
+            z_c,
+            cid_c,
+            out_q,
+            out_phys_lp,
+            out_chart_log_q,
+            ct.byref(counts),
+            err_buf,
+            len(err_buf),
+        )
+        backend.record_native_counts(counts)
+        if rc == 2:
+            backend.reraise_if_fatal()
+
+    if rc != 0:
+        raise FloatingPointError(err_buf.value.decode("utf-8", errors="replace"))
+    return out_q, out_phys_lp, out_chart_log_q
+
+
+def _sanitize_is_log_ratios(q: np.ndarray, raw_lw: np.ndarray) -> np.ndarray:
+    """Convert out-of-support target rejections (finite q, NaN log_density) to -inf zero-density weights."""
+    finite_q = np.all(np.isfinite(q), axis=1)
+    return np.where(finite_q & np.isnan(raw_lw), -np.inf, raw_lw)
+
+
+def _log_cosh_vec(x: np.ndarray) -> np.ndarray:
+    ax = np.abs(x)
+    return np.where(
+        ax < 20.0,
+        np.log(np.cosh(np.minimum(ax, 20.0))),
+        ax + np.log1p(np.exp(-2.0 * ax)) - math.log(2.0),
+    )
+
+
+def _split_sas_forward(xi: np.ndarray, sas_g: np.ndarray, sas_tau: np.ndarray) -> np.ndarray:
+    """Vectorized split-tail asymmetric-exponent Sinh-Arcsinh forward map psi(xi; g, tau)."""
+    exp_tau = np.exp(sas_tau)[None, :]
+    c0 = exp_tau * np.cosh(sas_g)[None, :]
+    c1 = exp_tau * np.sinh(sas_g)[None, :]
+    alpha = np.arcsinh(xi)
+    s_alpha = np.hypot(1.0, alpha)
+    s_alpha_m1 = (alpha * alpha) / (1.0 + s_alpha)
+    theta = c0 * alpha + c1 * s_alpha_m1
+    return np.sinh(theta) / c0
+
+
+def _split_sas_inverse_and_logjac(
+    w: np.ndarray,
+    sas_g: np.ndarray,
+    sas_tau: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed-form rationalized quadratic inverse + 1 Newton polish step and exact log |det J|."""
+    exp_tau = np.exp(sas_tau)[None, :]
+    c0 = exp_tau * np.cosh(sas_g)[None, :]
+    c1 = exp_tau * np.sinh(sas_g)[None, :]
+    d_sq = exp_tau * exp_tau
+    theta0 = np.arcsinh(c0 * w)
+    y = theta0 + c1
+    disc_root = np.hypot(y, exp_tau)
+    pos_branch = (c1 * y) > 0.0
+    denom_pos = np.where(pos_branch, c0 * y + c1 * disc_root, 1.0)
+    alpha = np.where(
+        pos_branch,
+        (theta0 * (theta0 + 2.0 * c1)) / denom_pos,
+        (c0 * y - c1 * disc_root) / d_sq,
+    )
+    xi = np.sinh(alpha)
+
+    # One vectorized Newton polish step for machine-precision round-trip accuracy.
+    alpha_p = np.arcsinh(xi)
+    s_alpha = np.hypot(1.0, alpha_p)
+    s_alpha_m1 = (alpha_p * alpha_p) / (1.0 + s_alpha)
+    theta = c0 * alpha_p + c1 * s_alpha_m1
+    u_alpha = np.arcsinh(alpha_p)
+    log_theta_alpha = sas_tau[None, :] + _log_cosh_vec(u_alpha + sas_g[None, :]) - np.log(s_alpha)
+    log_dpsi = _log_cosh_vec(theta) + log_theta_alpha - np.log(c0) - 0.5 * np.log1p(xi * xi)
+    psi_val = np.sinh(theta) / c0
+    dpsi = np.exp(np.clip(log_dpsi, -60.0, 60.0))
+    xi = xi - np.where(dpsi > 1e-25, (psi_val - w) / dpsi, 0.0)
+
+    alpha_p = np.arcsinh(xi)
+    s_alpha = np.hypot(1.0, alpha_p)
+    s_alpha_m1 = (alpha_p * alpha_p) / (1.0 + s_alpha)
+    theta = c0 * alpha_p + c1 * s_alpha_m1
+    u_alpha = np.arcsinh(alpha_p)
+    log_theta_alpha = sas_tau[None, :] + _log_cosh_vec(u_alpha + sas_g[None, :]) - np.log(s_alpha)
+    log_jac = np.sum(_log_cosh_vec(theta) + log_theta_alpha - np.log(c0) - 0.5 * np.log1p(xi * xi), axis=1)
+    return xi, log_jac
+
+
+@dataclass
+class _LatentNCProposal:
+    """Invertible O(d*r) latent Split-Tail Normal-Crossing + eigen/low-rank + diagonal AIS proposal g(z)."""
+
+    mean: np.ndarray               # (d,)
+    diag_scale: np.ndarray         # (d,) > 0
+    V: np.ndarray                  # (d, r) orthonormal columns (used when Q_full is None)
+    mults: np.ndarray              # (r,) > 0
+    Q_full: np.ndarray | None      # (d, d) orthogonal eigenbasis when d <= 64
+    eig_mults: np.ndarray | None   # (d,) > 0 eigen-multipliers when Q_full is not None
+    sas_g: np.ndarray              # (d,) 0.5 * log(tail_pos / tail_neg)
+    sas_tau: np.ndarray            # (d,) 0.5 * log(tail_pos * tail_neg)
+    sas_mean: np.ndarray           # (d,) E_{xi ~ q0}[psi(xi; sas_g, sas_tau)]
+    log_det_affine: float
+    t_weight: float = MIX_T_WEIGHT
+    t_df: float = MIX_T_DF
+    t_scale: float = MIX_T_SCALE
+
+    @classmethod
+    def identity(cls, dim: int) -> _LatentNCProposal:
+        return cls(
+            mean=np.zeros(dim, dtype=np.float64),
+            diag_scale=np.ones(dim, dtype=np.float64),
+            V=np.zeros((dim, 0), dtype=np.float64),
+            mults=np.zeros(0, dtype=np.float64),
+            Q_full=None,
+            eig_mults=None,
+            sas_g=np.zeros(dim, dtype=np.float64),
+            sas_tau=np.zeros(dim, dtype=np.float64),
+            sas_mean=np.zeros(dim, dtype=np.float64),
+            log_det_affine=0.0,
+            t_weight=MIX_T_WEIGHT,
+            t_df=MIX_T_DF,
+            t_scale=MIX_T_SCALE,
+        )
+
+    def sample(self, seed64: int, n: int) -> np.ndarray:
+        dim = len(self.mean)
+        xi = _custom_mixture_draw(seed64, n, dim, self.t_weight, self.t_df, self.t_scale)
+        eta = _split_sas_forward(xi, self.sas_g, self.sas_tau) - self.sas_mean[None, :]
+        if self.Q_full is not None and self.eig_mults is not None:
+            u = (eta * self.eig_mults[None, :]) @ self.Q_full.T
+        elif self.V.shape[1] > 0:
+            proj = eta @ self.V
+            u = eta + (proj * (self.mults - 1.0)[None, :]) @ self.V.T
+        else:
+            u = eta
+        return np.ascontiguousarray(self.mean[None, :] + u * self.diag_scale[None, :], dtype=np.float64)
+
+    def logpdf(self, z: np.ndarray) -> np.ndarray:
+        u = (z - self.mean[None, :]) / self.diag_scale[None, :]
+        if self.Q_full is not None and self.eig_mults is not None:
+            eta = (u @ self.Q_full) / self.eig_mults[None, :]
+        elif self.V.shape[1] > 0:
+            proj = u @ self.V
+            eta = u + (proj * (1.0 / self.mults - 1.0)[None, :]) @ self.V.T
+        else:
+            eta = u
+        w = eta + self.sas_mean[None, :]
+        xi, log_sas_jac = _split_sas_inverse_and_logjac(w, self.sas_g, self.sas_tau)
+        log_q0 = _custom_mixture_logpdf(xi, self.t_weight, self.t_df, self.t_scale)
+        return log_q0 - (self.log_det_affine + log_sas_jac)
+
+
+def _temper_weights_for_fit(lw: np.ndarray, min_neff: float) -> tuple[np.ndarray, float]:
+    """Return normalized weights (and effective sample size) tempered only if raw ESS < min_neff."""
+    fin = np.isfinite(lw)
+    n_fin = int(np.count_nonzero(fin))
+    if n_fin == 0:
+        w = np.full(len(lw), 1.0 / max(len(lw), 1), dtype=np.float64)
+        return w, float(len(lw))
+    lw_max = float(np.max(lw[fin]))
+    shifted = np.where(fin, lw - lw_max, -np.inf)
+
+    def _eval_tau(tau: float) -> tuple[np.ndarray, float]:
+        s = np.where(fin, tau * shifted, -np.inf)
+        lse = float(logsumexp(s))
+        w_t = np.exp(s - lse)
+        neff = 1.0 / max(float(np.sum(w_t * w_t)), 1e-30)
+        return w_t, neff
+
+    w1, neff1 = _eval_tau(1.0)
+    target_neff = min(float(min_neff), 0.5 * float(n_fin))
+    if neff1 >= target_neff or n_fin <= 8:
+        return w1, neff1
+
+    lo, hi = 1e-3, 1.0
+    best_w, best_neff = w1, neff1
+    for _ in range(18):
+        mid = 0.5 * (lo + hi)
+        wm, nm = _eval_tau(mid)
+        best_w, best_neff = wm, nm
+        if nm < target_neff:
+            hi = mid
+        else:
+            lo = mid
+    return best_w, best_neff
+
+
+def _estimate_sas_1d_mean(
+    sas_g: np.ndarray,
+    sas_tau: np.ndarray,
+    t_weight: float,
+    t_df: float,
+    t_scale: float,
+) -> np.ndarray:
+    """Exact 1D quadrature of E_{xi_1 ~ q0_1}[psi(xi_1; g, tau)] on a 256-point symmetric grid."""
+    if not (np.any(np.abs(sas_g) > 1e-12) or np.any(np.abs(sas_tau) > 1e-12)):
+        return np.zeros_like(sas_g)
+    m_half = 128
+    probs = (np.arange(m_half, dtype=np.float64) + 0.5) / float(2 * m_half)
+    # 0.5 + probs in (0.5, 1.0) -> positive half quantiles of N(0, 1) and Student-t_df
+    q_norm = ndtri(0.5 + probs)
+    # 1D marginal of radial_t(df, scale) is standard 1D Student-t(df, scale)!
+    # Use exact relationship: if U ~ Beta(0.5, df/2), |T| = sqrt(df * U / (1 - U)).
+    # Even simpler via Gauss-Hermite / Monte-Carlo free antithetic quantiles:
+    from scipy.special import stdtrit
+
+    q_t = float(t_scale) * stdtrit(float(t_df), 0.5 + probs)
+    xi_pos = np.concatenate([q_norm, q_t])[:, None]  # (256, 1)
+    xi_sym = np.vstack([xi_pos, -xi_pos])            # (512, 1)
+    w_norm = np.full(m_half, (1.0 - float(t_weight)) / float(2 * m_half), dtype=np.float64)
+    w_t = np.full(m_half, float(t_weight) / float(2 * m_half), dtype=np.float64)
+    w_sym = np.concatenate([w_norm, w_t, w_norm, w_t])
+    psi_grid = _split_sas_forward(np.broadcast_to(xi_sym, (len(xi_sym), len(sas_g))), sas_g, sas_tau)
+    return np.ascontiguousarray(w_sym @ psi_grid, dtype=np.float64)
+
+
+def _fit_latent_nc_proposal(z_pool: np.ndarray, lw_pool: np.ndarray, seed64: int) -> _LatentNCProposal:
+    """Fit an O(d*r) latent Split-Tail Normal-Crossing + eigen/low-rank + diagonal proposal."""
+    n, d = z_pool.shape
+    fin = np.isfinite(lw_pool) & np.all(np.isfinite(z_pool), axis=1)
+    if int(np.count_nonzero(fin)) < 24:
+        return _LatentNCProposal.identity(d)
+
+    z_f = z_pool[fin]
+    lw_f = lw_pool[fin]
+    raw_neff = _raw_ess_total(lw_f)
+    _, ps = psis_smooth_weights(lw_f)
+    w, neff = _temper_weights_for_fit(lw_f, min_neff=40.0)
+    k_est = float(ps.get("k_hat", 0.65))
+    if not math.isfinite(k_est):
+        k_est = 0.85
+
+    # Heavier defensive Student-t base tail only when raw_neff >= 80 and k_hat > 0.50 in low dimension.
+    if d <= 16 and raw_neff >= 80.0 and k_est > 0.50:
+        t_weight = 0.22
+        t_df = 3.5
+        t_scale = 1.25
+    else:
+        t_weight = MIX_T_WEIGHT
+        t_df = MIX_T_DF
+        t_scale = MIX_T_SCALE
+
+    var_q0 = (1.0 - t_weight) + t_weight * (t_scale**2) * (t_df / (t_df - 2.0))
+    sd_q0 = math.sqrt(var_q0)
+
+    # High-dimensional James-Stein / soft-thresholded guard (d >= 128 with small untempered ESS):
+    # prevents noisy 40-sample weighted averages from shifting hundreds of coordinates simultaneously.
+    high_dim_low_ess = (d >= 128) and (raw_neff < max(48.0, 0.25 * float(d)))
+    mu_emp = w @ z_f
+    if high_dim_low_ess:
+        thresh = 2.2 * sd_q0 / math.sqrt(max(neff, 8.0))
+        mu_st = np.sign(mu_emp) * np.maximum(0.0, np.abs(mu_emp) - thresh)
+        norm_sq = float(np.sum(mu_emp * mu_emp)) / max(var_q0, 1e-12)
+        js = max(0.0, 1.0 - float(d - 2) / max(neff * norm_sq, 1e-12))
+        gamma_mu = float(raw_neff / (raw_neff + 24.0))
+        mu = np.where(np.abs(mu_st) > 0.0, gamma_mu * mu_st, gamma_mu * js * mu_emp)
+        dz = z_f - mu[None, :]
+        var_emp = w @ (dz * dz)
+        gamma_var = float(raw_neff / (raw_neff + 36.0))
+        diag_scale = np.clip(1.03 * np.sqrt(gamma_var * (var_emp / var_q0) + (1.0 - gamma_var)), 0.35, 4.0)
+        gamma = gamma_var
+    else:
+        gamma = float(neff / (neff + 18.0))
+        mu = gamma * mu_emp
+        dz = z_f - mu[None, :]
+        var_emp = w @ (dz * dz)
+        overdisp = 1.085 + 0.16 * min(max(k_est - 0.35, 0.0), 0.90)
+        min_dscale = 0.985 if k_est > 0.38 else 0.18
+        diag_scale = np.clip(overdisp * np.sqrt(gamma * (var_emp / var_q0) + (1.0 - gamma)), min_dscale, 7.5)
+
+    u = dz / diag_scale[None, :]
+    V = np.zeros((d, 0), dtype=np.float64)
+    mults = np.zeros(0, dtype=np.float64)
+    Q_full: np.ndarray | None = None
+    eig_mults: np.ndarray | None = None
+
+    allow_rotation = (not high_dim_low_ess) or (raw_neff >= 64.0)
+    max_rank = min(d, 20 if d <= 64 else 32, max(0, int(neff // 8))) if allow_rotation else 0
+
+    if allow_rotation and max_rank > 0:
+        if len(u) > 2048:
+            top_idx = np.argpartition(-w, 2048)[:2048]
+            w_sub = w[top_idx]
+            w_sub = w_sub / float(np.sum(w_sub))
+            u_sub = u[top_idx]
+        else:
+            w_sub = w
+            u_sub = u
+        x_w = (np.sqrt(w_sub)[:, None] * u_sub) / sd_q0
+        if d <= 8 and raw_neff >= 120.0:
+            # Exact orthogonal eigenbasis when N_eff / d >= 15 (zero Marchenko-Pastur shrinkage bias):
+            # aligns split-tail SAS directly with curved 2D-8D saturation ridges (e.g. Michaelis-Menten K_m/V_m).
+            cov = x_w.T @ x_w
+            cov = 0.5 * (cov + cov.T)
+            evals, evecs = np.linalg.eigh(cov)
+            shrunk = gamma * np.maximum(evals, 1e-4) + (1.0 - gamma)
+            min_em = 0.96 if k_est > 0.40 else 0.25
+            eig_mults = np.ascontiguousarray(np.clip(1.02 * np.sqrt(shrunk), min_em, 5.5), dtype=np.float64)
+            Q_full = np.ascontiguousarray(evecs, dtype=np.float64)
+        elif d <= 64:
+            cov = x_w.T @ x_w
+            cov = 0.5 * (cov + cov.T)
+            evals, evecs = np.linalg.eigh(cov)
+            shrunk = gamma * np.maximum(evals, 1e-4) + (1.0 - gamma)
+            min_m = 0.985 if k_est > 0.38 else 0.25
+            m_all = np.clip(1.025 * np.sqrt(shrunk), min_m, 5.0)
+            order = np.argsort(-np.abs(np.log(m_all)))[:max_rank]
+            keep = [int(k) for k in order if abs(math.log(float(m_all[int(k)]))) > 0.05]
+            if keep:
+                V = np.ascontiguousarray(evecs[:, keep], dtype=np.float64)
+                mults = np.ascontiguousarray(m_all[keep], dtype=np.float64)
+        else:
+            # O(N * d * r) randomized subspace SVD without forming a d x d covariance matrix.
+            rng = np.random.default_rng(int(seed64) & 0xFFFFFFFFFFFFFFFF)
+            k_proj = min(d, max_rank + 8)
+            omega = rng.normal(size=(d, k_proj))
+            sketch = x_w.T @ (x_w @ omega)
+            q_orth, _ = np.linalg.qr(sketch, mode="reduced")
+            proj = x_w @ q_orth
+            small_cov = proj.T @ proj
+            small_cov = 0.5 * (small_cov + small_cov.T)
+            evals, small_vecs = np.linalg.eigh(small_cov)
+            shrunk = gamma * np.maximum(evals, 1e-4) + (1.0 - gamma)
+            m_all = np.clip(1.02 * np.sqrt(shrunk), 0.25, 5.0)
+            order = np.argsort(-np.abs(np.log(m_all)))[:max_rank]
+            keep = [int(k) for k in order if abs(math.log(float(m_all[int(k)]))) > 0.05]
+            if keep:
+                V = np.ascontiguousarray(q_orth @ small_vecs[:, keep], dtype=np.float64)
+                mults = np.ascontiguousarray(m_all[keep], dtype=np.float64)
+
+    # Split-tail asymmetric-exponent SAS calibration: strictly gated on untempered raw_neff >= 64
+    # so low-ESS high-d models (raw_neff < 64 tempered to 40) never fit noisy per-coordinate tail warps.
+    sas_g = np.zeros(d, dtype=np.float64)
+    sas_tau = np.zeros(d, dtype=np.float64)
+    sas_mean = np.zeros(d, dtype=np.float64)
+    allow_sas = (raw_neff >= 64.0) and (d <= 64 or raw_neff >= max(160.0, 2.0 * float(d)))
+    if allow_sas:
+        if Q_full is not None and eig_mults is not None:
+            w_white = (u @ Q_full) / eig_mults[None, :]
+        elif V.shape[1] > 0:
+            w_white = u + ((u @ V) * (1.0 / mults - 1.0)[None, :]) @ V.T
+        else:
+            w_white = u
+
+        std_w = np.clip(w_white / sd_q0, -20.0, 20.0)
+        m1 = w @ std_w
+        xc = std_w - m1[None, :]
+
+        pos_m = xc > 0.0
+        neg_m = xc < 0.0
+        rms_pos = np.sqrt(2.0 * np.sum(np.where(pos_m, w[:, None] * xc * xc, 0.0), axis=0))
+        rms_neg = np.sqrt(2.0 * np.sum(np.where(neg_m, w[:, None] * xc * xc, 0.0), axis=0))
+
+        # Direct exceedance log-ratio slope on genuine tail exceedances (|xc| > 1.5 and lw_f > lw_med + 0.5):
+        # avoids diluting +5 sigma saturation rays (e.g. Michaelis-Menten K_m/V_m) with bulk points at |xc| ~ 1.4.
+        lw_med = float(np.median(lw_f))
+        dlw = np.clip(lw_f - lw_med, 0.0, 25.0)[:, None]
+        hi_exc = (xc > 1.5) & (dlw > 0.5)
+        lo_exc = (xc < -1.5) & (dlw > 0.5)
+        cnt_hi = np.sum(hi_exc, axis=0)
+        cnt_lo = np.sum(lo_exc, axis=0)
+        slope_pos = np.where(
+            cnt_hi >= 4,
+            np.sum(np.where(hi_exc, dlw / np.maximum(xc, 1.5), 0.0), axis=0) / np.maximum(cnt_hi, 1),
+            0.0,
+        )
+        slope_neg = np.where(
+            cnt_lo >= 4,
+            np.sum(np.where(lo_exc, dlw / np.maximum(-xc, 1.5), 0.0), axis=0) / np.maximum(cnt_lo, 1),
+            0.0,
+        )
+
+        min_tail = 0.96 if k_est > 0.38 else 0.90
+        tail_pos = np.clip(1.0 + gamma * (0.28 * (rms_pos - 1.0) + 0.30 * slope_pos), min_tail, 1.62)
+        tail_neg = np.clip(1.0 + gamma * (0.28 * (rms_neg - 1.0) + 0.30 * slope_neg), min_tail, 1.62)
+        tail_pos = np.where(np.abs(tail_pos - 1.0) > 0.025, tail_pos, 1.0)
+        tail_neg = np.where(np.abs(tail_neg - 1.0) > 0.025, tail_neg, 1.0)
+
+        sas_g = np.ascontiguousarray(0.5 * np.log(tail_pos / tail_neg), dtype=np.float64)
+        sas_tau = np.ascontiguousarray(0.5 * np.log(tail_pos * tail_neg), dtype=np.float64)
+        sas_mean = _estimate_sas_1d_mean(sas_g, sas_tau, t_weight, t_df, t_scale)
+
+    if Q_full is not None and eig_mults is not None:
+        log_det = float(np.sum(np.log(diag_scale)) + np.sum(np.log(eig_mults)))
+    else:
+        log_det = float(np.sum(np.log(diag_scale)) + (np.sum(np.log(mults)) if len(mults) > 0 else 0.0))
+    return _LatentNCProposal(
+        mean=np.ascontiguousarray(mu, dtype=np.float64),
+        diag_scale=np.ascontiguousarray(diag_scale, dtype=np.float64),
+        V=V,
+        mults=mults,
+        Q_full=Q_full,
+        eig_mults=eig_mults,
+        sas_g=sas_g,
+        sas_tau=sas_tau,
+        sas_mean=sas_mean,
+        log_det_affine=log_det,
+        t_weight=t_weight,
+        t_df=t_df,
+        t_scale=t_scale,
+    )
+
+
+def _raw_ess_total(lw: np.ndarray) -> float:
+    fin = np.isfinite(lw)
+    if not np.any(fin):
+        return 0.0
+    sh = lw[fin] - float(np.max(lw[fin]))
+    return float(np.exp(2.0 * logsumexp(sh) - logsumexp(2.0 * sh)))
+
+
+def _psis_total_ess(psis_dict: dict, n_total: int, lw: np.ndarray) -> float:
+    if bool(psis_dict.get("valid", False)):
+        return float(psis_dict.get("ess_fraction", 0.0)) * float(n_total)
+    return _raw_ess_total(lw)
+
+
+def _run_zero_grad_ais_polish(
+    kernel_lib,
+    backend,
+    is_stan: bool,
+    best_plan: NativePlan,
+    *,
+    z_init: np.ndarray,
+    q_init: np.ndarray,
+    lp_init: np.ndarray,
+    lw_init: np.ndarray,
+    psis_init: dict,
+    chart_ids_init: np.ndarray | None,
+    phys_lp_init: np.ndarray | None,
+    chart_log_q_init: np.ndarray | None,
+    threads: int | str,
+    ais_seq: np.random.SeedSequence,
+    batch_draws: int,
+    max_rounds: int = 2,
+) -> tuple[np.ndarray, np.ndarray, dict, dict]:
+    """Run up to ``max_rounds`` batched score=False latent AIS rounds with DMIS balance pooling."""
+    n0, dim = z_init.shape
+    n_charts = best_plan.atlas_size
+    round_seeds = ais_seq.spawn(max_rounds * 2)
+    rounds_records: list[dict] = []
+
+    best_q_pool = q_init
+    best_lw_pool = lw_init
+    best_psis = dict(psis_init)
+    best_ess = _psis_total_ess(best_psis, len(best_lw_pool), best_lw_pool)
+
+    # Multi-chart mode: rebalance draw allocation toward empirical posterior mode masses using DMIS.
+    if n_charts > 1 and chart_ids_init is not None and phys_lp_init is not None and chart_log_q_init is not None:
+        all_q = [q_init]
+        all_phys_lp = [phys_lp_init]
+        all_chart_lq = [chart_log_q_init]
+        chart_counts = np.bincount(chart_ids_init, minlength=n_charts).astype(np.float64)
+
+        cur_lw = lw_init
+        cur_chart_lq = chart_log_q_init
+        for r_idx in range(max_rounds):
+            w_fit, _ = _temper_weights_for_fit(cur_lw, min_neff=32.0)
+            mix_fracs = chart_counts / float(np.sum(chart_counts))
+            log_mix_terms = cur_chart_lq + np.log(np.maximum(mix_fracs, 1e-12))[None, :]
+            log_denom = logsumexp(log_mix_terms, axis=1, keepdims=True)
+            resp = np.exp(np.where(np.isfinite(log_denom), log_mix_terms - log_denom, -np.log(n_charts)))
+            post_chart_w = w_fit @ resp
+            post_chart_w = np.clip(post_chart_w, 0.03, 1.0)
+            post_chart_w /= float(np.sum(post_chart_w))
+
+            # If one chart carries > 97% of posterior mass, switch remaining rounds to primary-chart latent AIS.
+            dom_c = int(np.argmax(post_chart_w))
+            if dom_c == 0 and float(post_chart_w[0]) > 0.97:
+                mask0 = chart_ids_init == 0
+                if int(np.count_nonzero(mask0)) >= 256:
+                    z0_only = z_init[mask0]
+                    q0_only = q_init[mask0]
+                    # lp_latent = phys_lp + logdet = phys_lp - chart_log_q[:, 0] + log_q0(z)
+                    lp0_only = phys_lp_init[mask0] - chart_log_q_init[mask0, 0] + latent_mixture_logpdf(z0_only)
+                    lw0_only = _sanitize_is_log_ratios(q0_only, lp0_only - latent_mixture_logpdf(z0_only))
+                    _, ps0_only = psis_smooth_weights(lw0_only)
+                    sub_q, sub_lw, sub_ps, sub_info = _run_zero_grad_ais_polish(
+                        kernel_lib,
+                        backend,
+                        is_stan,
+                        best_plan,
+                        z_init=z0_only,
+                        q_init=q0_only,
+                        lp_init=lp0_only,
+                        lw_init=lw0_only,
+                        psis_init=ps0_only,
+                        chart_ids_init=None,
+                        phys_lp_init=None,
+                        chart_log_q_init=None,
+                        threads=threads,
+                        ais_seq=ais_seq,
+                        batch_draws=batch_draws,
+                        max_rounds=max_rounds - r_idx,
+                    )
+                    if _psis_total_ess(sub_ps, len(sub_lw), sub_lw) > best_ess:
+                        return sub_q, sub_lw, sub_ps, sub_info
+                break
+
+            s_draw = _seed64(round_seeds[2 * r_idx])
+            s_cid = _seed64(round_seeds[2 * r_idx + 1])
+            z_r = _qmc_antithetic_mixture_draw(s_draw, batch_draws, dim)
+            cid_r, _ = _allocate_chart_ids(s_cid, batch_draws, post_chart_w)
+            q_r, phys_lp_r, chart_lq_r = _evaluate_atlas_mt(
+                kernel_lib, backend, is_stan, best_plan, z_r, cid_r, threads
+            )
+            all_q.append(q_r)
+            all_phys_lp.append(phys_lp_r)
+            all_chart_lq.append(chart_lq_r)
+            chart_counts += np.bincount(cid_r, minlength=n_charts).astype(np.float64)
+
+            q_pool = np.vstack(all_q)
+            phys_pool = np.concatenate(all_phys_lp)
+            clq_pool = np.vstack(all_chart_lq)
+            dmis_fracs = chart_counts / float(np.sum(chart_counts))
+            log_q_dmis = logsumexp(clq_pool + np.log(np.maximum(dmis_fracs, 1e-12))[None, :], axis=1)
+            lw_pool = _sanitize_is_log_ratios(q_pool, phys_pool - log_q_dmis)
+            _, ps_pool = psis_smooth_weights(lw_pool)
+            ess_pool = _psis_total_ess(ps_pool, len(lw_pool), lw_pool)
+
+            accepted = bool(ess_pool > best_ess or float(ps_pool.get("k_hat", float("inf"))) < float(best_psis.get("k_hat", float("inf"))))
+            rounds_records.append(
+                {
+                    "round": r_idx + 1,
+                    "mode": "atlas_dmis",
+                    "draws": batch_draws,
+                    "k_hat": float(ps_pool.get("k_hat", float("inf"))),
+                    "ess_fraction": float(ps_pool.get("ess_fraction", 0.0)),
+                    "total_ess": ess_pool,
+                    "accepted": accepted,
+                }
+            )
+            cur_lw = lw_pool
+            cur_chart_lq = clq_pool
+            if accepted:
+                best_q_pool = q_pool
+                best_lw_pool = lw_pool
+                best_psis = ps_pool
+                best_ess = ess_pool
+            if bool(best_psis.get("valid", False)) and float(best_psis["k_hat"]) <= 0.35 and float(best_psis["ess_fraction"]) >= 0.40:
+                break
+
+        sm_best, best_psis = psis_smooth_weights(best_lw_pool)
+        best_psis = dict(best_psis)
+        best_psis["ess"] = float(best_ess)
+        return best_q_pool, sm_best, best_psis, {"enabled": True, "rounds": len(rounds_records), "history": rounds_records}
+
+    # Single-chart latent Split-Tail Normal-Crossing + eigen/low-rank + diagonal AIS with DMIS balance pooling.
+    max_cap_rounds = max(max_rounds, 3 if dim <= 48 else max_rounds)
+    extra_seeds = ais_seq.spawn(max_cap_rounds * 2 + 2)
+    proposals: list[_LatentNCProposal] = [_LatentNCProposal.identity(dim)]
+    counts_per_prop: list[int] = [n0]
+    z_chunks: list[np.ndarray] = [z_init]
+    q_chunks: list[np.ndarray] = [q_init]
+    lp_chunks: list[np.ndarray] = [lp_init]
+    # log_g_rows[s] holds [log g_s(z^(0)), ..., log g_s(z^(t))] concatenated.
+    log_g_rows: list[np.ndarray] = [latent_mixture_logpdf(z_init)]
+
+    cur_z_pool = z_init
+    cur_lw_pool = lw_init
+    last_eval_dt = 0.0
+
+    for r_idx in range(max_cap_rounds):
+        if r_idx >= max_rounds:
+            # Allow a 3rd cheap round only on fast low-d targets (d <= 48, <16ms/batch) with residual tail mismatch.
+            cur_k = float(best_psis.get("k_hat", float("inf")))
+            if not (dim <= 48 and last_eval_dt < 0.016 and 0.35 < cur_k < 1.15):
+                break
+
+        s_fit = _seed64(extra_seeds[2 * r_idx])
+        s_draw = _seed64(extra_seeds[2 * r_idx + 1])
+        prop_r = _fit_latent_nc_proposal(cur_z_pool, cur_lw_pool, s_fit)
+        z_r = prop_r.sample(s_draw, batch_draws)
+        t_ev0 = time.perf_counter()
+        q_r, lp_r = _evaluate_latent_mt(kernel_lib, backend, is_stan, best_plan, z_r, threads)
+        last_eval_dt = time.perf_counter() - t_ev0
+
+        for s_prev in range(len(proposals)):
+            log_g_rows[s_prev] = np.concatenate([log_g_rows[s_prev], proposals[s_prev].logpdf(z_r)])
+
+        proposals.append(prop_r)
+        counts_per_prop.append(batch_draws)
+        z_chunks.append(z_r)
+        q_chunks.append(q_r)
+        lp_chunks.append(lp_r)
+
+        z_pool = np.vstack(z_chunks)
+        q_pool = np.vstack(q_chunks)
+        lp_pool = np.concatenate(lp_chunks)
+        log_g_rows.append(prop_r.logpdf(z_pool))
+
+        n_pool = len(z_pool)
+        log_alphas = np.log(np.asarray(counts_per_prop, dtype=np.float64) / float(n_pool))
+        stacked_log_g = np.vstack([log_alphas[s] + log_g_rows[s] for s in range(len(proposals))])
+        log_g_dmis = logsumexp(stacked_log_g, axis=0)
+
+        lw_pool = _sanitize_is_log_ratios(q_pool, lp_pool - log_g_dmis)
+        _, ps_pool = psis_smooth_weights(lw_pool)
+        ess_pool = _psis_total_ess(ps_pool, n_pool, lw_pool)
+
+        prev_k = float(best_psis.get("k_hat", float("inf")))
+        new_k = float(ps_pool.get("k_hat", float("inf")))
+        degraded_tail = bool(np.isfinite(prev_k) and prev_k <= 0.55 and (not np.isfinite(new_k) or new_k > max(0.72, prev_k + 0.22)))
+        if degraded_tail:
+            accepted = False
+        elif dim >= 128:
+            # High-d guard: require genuine >=24-particle AND >=15% ESS gain (or k_hat drop with ESS >= 64)
+            # so degenerate 1-particle -> 1.2-particle noise never overwrites the chart proposal.
+            accepted = bool(
+                ess_pool > max(best_ess + 24.0, 1.15 * best_ess)
+                or (ess_pool >= 64.0 and np.isfinite(new_k) and new_k < prev_k - 0.05)
+            )
+        else:
+            accepted = bool(ess_pool > best_ess or (np.isfinite(new_k) and new_k < prev_k))
+
+        rounds_records.append(
+            {
+                "round": r_idx + 1,
+                "mode": "latent_nc_dmis",
+                "draws": batch_draws,
+                "rank": d_rot if (d_rot := (dim if prop_r.Q_full is not None else int(prop_r.V.shape[1]))) else 0,
+                "k_hat": new_k,
+                "ess_fraction": float(ps_pool.get("ess_fraction", 0.0)),
+                "total_ess": ess_pool,
+                "accepted": accepted,
+            }
+        )
+        cur_z_pool = z_pool
+        cur_lw_pool = lw_pool
+        if accepted:
+            best_q_pool = q_pool
+            best_lw_pool = lw_pool
+            best_psis = ps_pool
+            best_ess = ess_pool
+
+        if bool(best_psis.get("valid", False)) and (
+            (float(best_psis["k_hat"]) <= 0.35 and float(best_psis["ess_fraction"]) >= 0.40)
+            or (float(best_psis["k_hat"]) <= 0.45 and float(best_psis["ess_fraction"]) >= 0.80)
+        ):
+            break
+
+    # Zero-cost undiluted adapted-only DMIS check (dim <= 48, >= 2 adapted rounds => >= 4,096 adapted draws):
+    # Only drop Round 0 when adapted rounds genuinely achieve high ESS (>= 250) and well-controlled tails (k <= 0.45).
+    if dim <= 48 and len(proposals) >= 3:
+        q_adapt = np.vstack(q_chunks[1:])
+        lp_adapt = np.concatenate(lp_chunks[1:])
+        n_adapt = len(q_adapt)
+        adapt_counts = np.asarray(counts_per_prop[1:], dtype=np.float64)
+        log_a_adapt = np.log(adapt_counts / float(n_adapt))
+        stacked_adapt = np.vstack([log_a_adapt[s - 1] + log_g_rows[s][n0:] for s in range(1, len(proposals))])
+        log_g_adapt = logsumexp(stacked_adapt, axis=0)
+        lw_adapt = _sanitize_is_log_ratios(q_adapt, lp_adapt - log_g_adapt)
+        _, ps_adapt = psis_smooth_weights(lw_adapt)
+        ess_adapt = _psis_total_ess(ps_adapt, n_adapt, lw_adapt)
+        k_adapt = float(ps_adapt.get("k_hat", float("inf")))
+        k_cur = float(best_psis.get("k_hat", float("inf")))
+        ef_adapt = float(ps_adapt.get("ess_fraction", 0.0))
+        ef_cur = float(best_psis.get("ess_fraction", 0.0))
+        if np.isfinite(k_adapt) and ess_adapt >= 250.0 and (
+            (k_adapt <= 0.48 and (ess_adapt > best_ess or (k_adapt < k_cur - 0.04 and ess_adapt >= 0.88 * min(best_ess, float(n_adapt)))))
+            or (k_adapt <= 0.55 and k_adapt < k_cur - 0.03 and ef_adapt > ef_cur + 0.08)
+        ):
+            best_q_pool = q_adapt
+            best_lw_pool = lw_adapt
+            best_psis = ps_adapt
+            best_ess = ess_adapt
+
+    # Also check undiluted final adapted proposal alone on fast low-d targets if k_hat remains > 0.42:
+    if dim <= 48 and len(proposals) >= 2 and last_eval_dt < 0.016:
+        k_cur = float(best_psis.get("k_hat", float("inf")))
+        if k_cur > 0.42:
+            prop_last = proposals[-1]
+            z_last = z_chunks[-1]
+            q_last = q_chunks[-1]
+            lp_last = lp_chunks[-1]
+            lw_last1 = _sanitize_is_log_ratios(q_last, lp_last - prop_last.logpdf(z_last))
+            _, ps_last1 = psis_smooth_weights(lw_last1)
+            k_last1 = float(ps_last1.get("k_hat", float("inf")))
+            ef_last1 = float(ps_last1.get("ess_fraction", 0.0))
+            if np.isfinite(k_last1) and k_last1 < k_cur - 0.06 and ef_last1 > 0.30:
+                # Top up prop_last with one fresh QMC batch so the undiluted pool has >= 2 * batch_draws (~4,096) draws.
+                s_top = _seed64(extra_seeds[-1])
+                z_top = prop_last.sample(s_top, max(batch_draws, n0 - len(q_last)))
+                q_top, lp_top = _evaluate_latent_mt(kernel_lib, backend, is_stan, best_plan, z_top, threads)
+                q_undil = np.vstack([q_last, q_top])
+                lp_undil = np.concatenate([lp_last, lp_top])
+                z_undil = np.vstack([z_last, z_top])
+                lw_undil = _sanitize_is_log_ratios(q_undil, lp_undil - prop_last.logpdf(z_undil))
+                _, ps_undil = psis_smooth_weights(lw_undil)
+                ess_undil = _psis_total_ess(ps_undil, len(lw_undil), lw_undil)
+                k_undil = float(ps_undil.get("k_hat", float("inf")))
+                if np.isfinite(k_undil) and (ess_undil > best_ess or (k_undil < k_cur - 0.05 and ess_undil >= 0.80 * best_ess)):
+                    best_q_pool = q_undil
+                    best_lw_pool = lw_undil
+                    best_psis = ps_undil
+                    best_ess = ess_undil
+                    rounds_records.append(
+                        {
+                            "round": len(rounds_records) + 1,
+                            "mode": "latent_nc_undiluted",
+                            "draws": len(z_top),
+                            "k_hat": k_undil,
+                            "ess_fraction": float(ps_undil.get("ess_fraction", 0.0)),
+                            "total_ess": ess_undil,
+                            "accepted": True,
+                        }
+                    )
+
+    sm_best, best_psis = psis_smooth_weights(best_lw_pool)
+    best_psis = dict(best_psis)
+    best_psis["ess"] = float(best_ess)
+    return best_q_pool, sm_best, best_psis, {"enabled": True, "rounds": len(rounds_records), "history": rounds_records}
+
+
 def _systematic_sir(rng: np.random.Generator, proposal_draws: np.ndarray, log_weights: np.ndarray, n_out: int) -> np.ndarray:
     """Low-variance systematic importance resampling with random output permutation."""
     m = len(proposal_draws)
@@ -525,7 +1551,16 @@ def _fit_stein_plan(
     holdout_pairs: int = 32,
 ) -> tuple[NativePlan, int]:
     dim = backend.dimension
-    eff_lbfgs = int(lbfgs_iterations) if lbfgs_iterations is not None else (200 if dim < 64 else 300)
+    eff_lbfgs = (
+        int(lbfgs_iterations)
+        if lbfgs_iterations is not None
+        else (150 if dim <= 12 else (220 if dim < 64 else 300))
+    )
+    eff_fit_budget = (
+        max(12000, min(36000, 450 * dim))
+        if dim < 30
+        else max(15000, min(48000, 360 * dim))
+    )
     cfg = WeftSteinViConfig(
         seed=seed64,
         rank=rank,
@@ -534,7 +1569,7 @@ def _fit_stein_plan(
         stein_passes=stein_passes,
         holdout_pairs=int(holdout_pairs),
         direction_pairs=min(32, max(8, int(holdout_pairs))),
-        fit_budget=max(8000, min(32000, 300 * dim)),
+        fit_budget=eff_fit_budget,
         preserve_basin=1 if preserve_basin else 0,
         transport_mode=transport_mode,
         transport_rank=8,
@@ -789,6 +1824,8 @@ def fit_vi(
     target,
     start: np.ndarray | Sequence[float] | None = None,
     *,
+    data: str | Path | Mapping | None = None,
+    user_header: str | Path | None = None,
     draws: int = 2000,
     rank: int | None = None,
     threads: int | str = "auto",
@@ -831,6 +1868,10 @@ def fit_vi(
             groups=groups,
         )
 
+    t_compile0 = time.perf_counter()
+    was_coerced = isinstance(target, (str, Path))
+    target = coerce_stan_target(target, data=data, seed=seed, user_header=user_header)
+    compile_elapsed = (time.perf_counter() - t_compile0) if was_coerced else 0.0
     t0 = time.perf_counter()
     if isinstance(draws, bool) or not isinstance(draws, (int, np.integer)) or int(draws) < 1:
         raise ValueError("draws must be a positive integer")
@@ -879,7 +1920,7 @@ def fit_vi(
     if is_stan and target.dimension != dim:
         raise ValueError("start dimension does not match StanTarget.dimension")
 
-    init_seq, fit_seq, psis_seq, sir_seq, ref_seq = np.random.SeedSequence(seed).spawn(5)
+    init_seq, fit_seq, psis_seq, sir_seq, ref_seq, ais_seq = np.random.SeedSequence(seed).spawn(6)
 
     if is_stan:
         backend = target
@@ -940,14 +1981,60 @@ def fit_vi(
         assert best_plan is not None
         stein_arrays = best_plan.stein_summary()
 
-        # Draw max(draws, PSIS_DRAWS) latent points by default, or max(draws, psis_draws) when psis_draws > 0.
+        # Draw max(draws, PSIS_DRAWS) latent QMC points by default, or max(draws, psis_draws) when psis_draws > 0.
         n_eval = max(draws, int(psis_draws)) if int(psis_draws) > 0 else max(draws, PSIS_DRAWS)
-        psis_rng = np.random.default_rng(_seed64(psis_seq))
-        z_all = latent_mixture_draw(psis_rng, n_eval, dim)
-        q_all, lp_all = _evaluate_latent_mt(kernel_lib, backend, is_stan, best_plan, z_all, threads)
-        lw_all = lp_all - latent_mixture_logpdf(z_all)
+        psis_s64 = _seed64(psis_seq)
+        z_all = _qmc_antithetic_mixture_draw(psis_s64, n_eval, dim)
+        n_charts = best_plan.atlas_size
+        atlas_prior_weights: list[float] = [1.0]
+        chart_ids_all: np.ndarray | None = None
+        phys_lp_all: np.ndarray | None = None
+        chart_log_q_all: np.ndarray | None = None
+        lp_all_latent: np.ndarray
+
+        if n_charts > 1:
+            prior_w_arr = _compute_atlas_prior_weights(best_plan.atlas_elbos())
+            atlas_prior_weights = [float(v) for v in prior_w_arr]
+            chart_ids_all, actual_fracs = _allocate_chart_ids(
+                psis_s64 ^ 0xD1B54A32D192ED03, n_eval, prior_w_arr
+            )
+            q_all, phys_lp_all, chart_log_q_all = _evaluate_atlas_mt(
+                kernel_lib, backend, is_stan, best_plan, z_all, chart_ids_all, threads
+            )
+            log_q_mix = logsumexp(
+                chart_log_q_all + np.log(np.maximum(actual_fracs, 1e-12))[None, :], axis=1
+            )
+            strict_lw_all = phys_lp_all - log_q_mix
+            mask0 = chart_ids_all == 0
+            # A single primary chart cannot serve as a global independence-MTM proposal when
+            # genuine secondary modes exist across a saddle barrier.
+            primary_chart_psis = {
+                "valid": False,
+                "k_hat": float("inf"),
+                "ess_fraction": 0.0,
+                "raw_ess_fraction": 0.0,
+                "psis_ess_fraction": 0.0,
+                "tail_samples": 0,
+                "invalid_draws": 0,
+                "zero_density_draws": 0,
+                "multimodal_atlas": True,
+            }
+            lp_all_latent = strict_lw_all + latent_mixture_logpdf(z_all)
+        else:
+            q_all, lp_all_latent = _evaluate_latent_mt(
+                kernel_lib, backend, is_stan, best_plan, z_all, threads
+            )
+            strict_lw_all = lp_all_latent - latent_mixture_logpdf(z_all)
+            primary_chart_psis = psis_diagnostics(strict_lw_all)
+
+        # In strictly MCMC-free mode (refine="never"), out-of-support target rejections (finite q, NaN lp)
+        # carry zero posterior density (lw = -inf); for MTM / auto-NUTS gating, primary_chart_psis stays strict.
+        lw_all = _sanitize_is_log_ratios(q_all, strict_lw_all) if refine_mode == "never" else strict_lw_all
 
         smoothed_lw_all, psis_info = psis_smooth_weights(lw_all)
+        psis_info = dict(psis_info)
+        psis_info["ess"] = float(_psis_total_ess(psis_info, len(lw_all), lw_all))
+
         z_prop = np.ascontiguousarray(z_all[:draws], dtype=np.float64)
         q_prop = np.ascontiguousarray(q_all[:draws], dtype=np.float64)
         raw_lw = np.ascontiguousarray(lw_all[:draws], dtype=np.float64)
@@ -963,9 +2050,41 @@ def fit_vi(
             else:
                 prop_log_weights = np.full(draws, -np.log(max(draws, 1)), dtype=np.float64)
 
-        sir_rng = np.random.default_rng(_seed64(sir_seq))
-        sir_draws = _systematic_sir(sir_rng, q_all, smoothed_lw_all, draws)
         stein_grads = int(backend.score_calls - grad0)
+
+        # Triggered zero-gradient (score=False) latent Normal-Crossing + low-rank + diagonal AIS polish
+        # when refine="never" and initial chart/atlas PSIS does not already satisfy k_hat <= 0.35 & ESS >= 0.40.
+        q_sir_pool = q_all
+        lw_sir_pool = smoothed_lw_all
+        ais_info: dict = {"enabled": False, "rounds": 0}
+        skip_ais = (
+            bool(psis_info.get("valid", False))
+            and float(psis_info.get("k_hat", float("inf"))) <= 0.35
+            and float(psis_info.get("ess_fraction", 0.0)) >= 0.40
+        )
+        if refine_mode == "never" and transport not in ("none", "affine") and not skip_ais:
+            ais_batch = min(2048, max(512, draws))
+            q_sir_pool, lw_sir_pool, psis_info, ais_info = _run_zero_grad_ais_polish(
+                kernel_lib,
+                backend,
+                is_stan,
+                best_plan,
+                z_init=z_all,
+                q_init=q_all,
+                lp_init=lp_all_latent,
+                lw_init=lw_all,
+                psis_init=psis_info,
+                chart_ids_init=chart_ids_all,
+                phys_lp_init=phys_lp_all,
+                chart_log_q_init=chart_log_q_all,
+                threads=threads,
+                ais_seq=ais_seq,
+                batch_draws=ais_batch,
+                max_rounds=2,
+            )
+
+        sir_rng = np.random.default_rng(_seed64(sir_seq))
+        sir_draws = _systematic_sir(sir_rng, q_sir_pool, lw_sir_pool, draws)
 
         k_val = float(psis_info.get("k_hat", float("inf")))
         need_refine = refine_mode == "always" or (
@@ -1046,9 +2165,12 @@ def fit_vi(
             threads=eff_threads,
             requested_threads=threads,
             draws=draws,
-            psis_eval_draws=n_eval,
+            psis_eval_draws=len(q_sir_pool),
             density_check=density_check,
             psis=psis_info,
+            primary_chart_psis=primary_chart_psis,
+            atlas_prior_weights=atlas_prior_weights,
+            ais_polish=ais_info,
             ensemble_refinement=ref_info,
             constraint_specs=resolved_constraints,
             transport_score_residual_ms=stein_arrays["transport_score_residual_ms"],
@@ -1057,8 +2179,10 @@ def fit_vi(
             log_density_calls=int(backend.lp_calls - lp0),
             invalid_evaluations=int(backend.invalid_pilot - inv0),
             wall_seconds=elapsed,
+            compile_seconds=compile_elapsed,
         )
 
+        saved_plan = best_plan.clone()
         return VariationalResult(
             draws=final_draws,
             proposal_draws=q_prop,
@@ -1077,16 +2201,46 @@ def fit_vi(
             diagnostics=diagnostics,
             _stan_target=backend if is_stan else None,
             ensemble_draws_3d=ens_draws_3d,
+            _native_plan=saved_plan,
         )
     finally:
         for p in plans:
             p.close()
 
 
+def fit_sr_vi(
+    target,
+    data: str | Path | Mapping | None = None,
+    *,
+    draws: int = 4000,
+    threads: int | str = "auto",
+    seed: int = 911,
+    user_header: str | Path | None = None,
+    **kwargs,
+) -> VariationalResult:
+    """Fit Singularity-Resolved WeftVI (SR-WeftVI) with strictly zero MCMC transitions (refine='never').
+
+    Accepts a ``StanTarget``, a ``.stan`` file path, a compiled BridgeStan ``_model.so`` path,
+    an inline Stan program string, or a custom Python target.
+    """
+    return fit_vi(
+        target,
+        data=data,
+        user_header=user_header,
+        draws=draws,
+        threads=threads,
+        refine="never",
+        seed=seed,
+        **kwargs,
+    )
+
+
 def diagnose(
     target_or_result,
     start: np.ndarray | Sequence[float] | None = None,
     *,
+    data: str | Path | Mapping | None = None,
+    user_header: str | Path | None = None,
     draws: int = 1024,
     rank: int | None = None,
     threads: int | str = "auto",
@@ -1123,6 +2277,8 @@ def diagnose(
     vi_res = fit_vi(
         target_or_result,
         start=start,
+        data=data,
+        user_header=user_header,
         draws=draws,
         rank=rank,
         threads=threads,

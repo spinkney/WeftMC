@@ -89,6 +89,63 @@ struct InverseSecants {
     for(std::size_t j=0;j<d;++j)D[j]*=units[j];
     return std::make_shared<LowRankBasis>(std::move(D),std::move(directions),std::move(factors));
   }
+  std::shared_ptr<const LowRankBasis> factor_desingularized(const Vec& units,double rel_floor=1e-8)const {
+    const auto d=diagonal.size();Vec D(d);
+    for(std::size_t j=0;j<d;++j){
+      const double dj=(std::isfinite(diagonal[j])&&diagonal[j]>0.)?std::clamp(diagonal[j],1e-16,1e16):1.;
+      D[j]=std::sqrt(dj);
+    }
+    std::vector<Vec> Q;
+    for(std::size_t k=0;k<steps.size();++k)for(bool score:{false,true}){
+      Vec v(d);for(std::size_t j=0;j<d;++j)v[j]=score?D[j]*differences[k][j]:steps[k][j]/D[j];
+      const double before=std::sqrt(inner(v,v));
+      if(!(before>0.)||!std::isfinite(before))continue;
+      for(int pass=0;pass<2;++pass)for(const auto& u:Q){
+        const double a=inner(u,v);for(std::size_t j=0;j<d;++j)v[j]-=a*u[j];
+      }
+      const double norm=std::sqrt(inner(v,v));
+      if(!(norm>1e-10*before)||!std::isfinite(norm))continue;
+      for(double& x:v)x/=norm;
+      bool ortho_ok=true;
+      for(const auto& u:Q)if(std::abs(dot(u,v))>=1e-9){ortho_ok=false;break;}
+      if(ortho_ok)Q.push_back(std::move(v));
+    }
+    const auto n=Q.size();
+    if(n==0){
+      for(std::size_t j=0;j<d;++j)D[j]=std::clamp(D[j]*units[j],1e-12,1e12);
+      return std::make_shared<LowRankBasis>(std::move(D),std::vector<Vec>{},Vec{});
+    }
+    Vec A(n*n,0);
+    for(std::size_t k=0;k<n;++k){
+      Vec v=Q[k];for(std::size_t j=0;j<d;++j)v[j]/=D[j];
+      v=apply(std::move(v));for(std::size_t j=0;j<d;++j)v[j]/=D[j];
+      for(std::size_t i=0;i<n;++i)A[i*n+k]=inner(Q[i],v);
+    }
+    for(std::size_t i=0;i<n;++i)for(std::size_t j=0;j<i;++j)A[i*n+j]=A[j*n+i]=.5*(A[i*n+j]+A[j*n+i]);
+    Vec values,V;pilot_detail::symmetric_eigen(std::move(A),n,values,V);
+    double max_ev=1.;
+    for(double ev:values)if(std::isfinite(ev)&&ev>max_ev)max_ev=ev;
+    const double floor_ev=std::max(1e-14,rel_floor*max_ev);
+    const double ceil_ev=std::min(1e14,(1./rel_floor)*max_ev);
+    std::vector<Vec> directions;Vec factors;
+    for(std::size_t k=0;k<n;++k){
+      const double clean_ev=std::isfinite(values[k])?std::clamp(values[k],floor_ev,ceil_ev):1.;
+      Vec v(d,0);for(std::size_t i=0;i<n;++i)for(std::size_t j=0;j<d;++j)v[j]+=Q[i][j]*V[i*n+k];
+      const double before=std::sqrt(dot(v,v));
+      if(!(before>0.5)||!std::isfinite(before))continue;
+      for(int pass=0;pass<2;++pass)for(const auto& u:directions){
+        const double proj=dot(u,v);for(std::size_t j=0;j<d;++j)v[j]-=proj*u[j];
+      }
+      const double nrm=std::sqrt(dot(v,v));
+      if(!(nrm>0.5*before)||!std::isfinite(nrm))continue;
+      for(double& x:v)x/=nrm;
+      bool ortho_ok=true;
+      for(const auto& u:directions)if(std::abs(dot(u,v))>=1e-9){ortho_ok=false;break;}
+      if(ortho_ok){directions.push_back(std::move(v));factors.push_back(std::sqrt(clean_ev));}
+    }
+    for(std::size_t j=0;j<d;++j)D[j]=std::clamp(D[j]*units[j],1e-12,1e12);
+    return std::make_shared<LowRankBasis>(std::move(D),std::move(directions),std::move(factors));
+  }
 };
 
 struct Evidence {

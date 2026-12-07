@@ -4,6 +4,7 @@
 #include "weftmc/transport.hpp"
 #include "weftmc/woodbury_chart.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -190,6 +191,21 @@ struct WeftViRefineConfig {
   int max_depth;             // default 8 (d < 8) or 10 (d >= 8)
   double target_fidelity;    // default 0.95
   int recovery_windows;      // default 1
+};
+
+struct WeftEnsembleNutsConfig {
+  std::uint64_t seed;
+  int chains;                // e.g. 64 or 80
+  int warmup;                // default 20 transitions/chain
+  int draws_per_chain;       // e.g. 50 for 80x50 = 4000
+  int max_depth;             // default 8 (d < 8) or 10 (d >= 8)
+  int min_size;              // default 8
+  double step_size;          // default 0.25
+  double gamma;              // default 0.0 (d <= 4096) or 0.5
+  double step_jitter;        // default 0.2
+  double target_fidelity;    // default 0.90
+  int start_policy;          // 0 = original, 1 = draw
+  int step_guard;            // default 1 (single shared Lanczos guard)
 };
 
 } // extern "C"
@@ -637,6 +653,8 @@ struct WeftPlan {
   int transport_mode = 2;
   bool diagonal_fallback = false;
   std::shared_ptr<const weftmc::TransportMap> map;
+  std::vector<std::shared_ptr<const weftmc::TransportMap>> atlas_maps;
+  std::vector<double> atlas_elbos;
   std::shared_ptr<const weftmc::LowRankBasis> gaussian_basis;
   weftmc::Vec gaussian_mean;
   weftmc::Vec marginal_scales;
@@ -650,6 +668,25 @@ struct WeftPlan {
   WeftEvalCounts counts{0, 0, 0};
   std::string diagnostics_json;
 };
+
+inline double latent_mixture_logpdf_vec(const weftmc::Vec& z) {
+  constexpr double kLog2Pi = 1.83787706640934548356;
+  constexpr double kMixNormalW = 0.93;
+  constexpr double kMixTW = 0.07;
+  constexpr double kDf = 6.0;
+  constexpr double kScale = 1.25;
+  const double d = static_cast<double>(z.size());
+  const double r2 = weftmc::dot(z, z);
+  const double log_norm = -0.5 * (d * kLog2Pi + r2);
+  const double c_t = std::lgamma(0.5 * (kDf + d)) - std::lgamma(0.5 * kDf) -
+                     0.5 * d * std::log(kDf * 3.14159265358979323846) -
+                     d * std::log(kScale);
+  const double log_t = c_t - 0.5 * (kDf + d) * std::log1p(r2 / (kDf * kScale * kScale));
+  const double a = std::log(kMixNormalW) + log_norm;
+  const double b = std::log(kMixTW) + log_t;
+  const double m = std::max(a, b);
+  return m + std::log(std::exp(a - m) + std::exp(b - m));
+}
 
 std::unique_ptr<WeftPlan> fit_stein_vi_plan_impl(const weftmc::BatchTarget& target,
                                                  WeftEvalCounts& target_counts,
@@ -689,11 +726,18 @@ std::unique_ptr<WeftPlan> fit_stein_vi_plan_impl(const weftmc::BatchTarget& targ
   weftmc::RNG rng(cfg.seed ^ 0x517cc1b727220a95ULL);
   auto sv = weftmc::fit_stein_vi(target, init_vec, units_vec, rng, opts);
 
-  if (cfg.transport_mode == 3 && d >= 2 && sv.basis) {
-    // Fit explicit WoodburyConditionalTransport, lifting HierarchicalTransport if already fitted.
+  const bool force_wb = (cfg.transport_mode == 3);
+  const bool try_auto_wb = (cfg.transport_mode == 2) && (d >= 4) && (d <= 128) && bool(sv.basis) &&
+                           !sv.detected_parents.empty() &&
+                           (!std::isfinite(sv.selected_audit.score_residual_rms) ||
+                            sv.selected_audit.score_residual_rms > 0.15) &&
+                           (sv.fit_evaluations + 160 <= opts.fit_budget);
+  if ((force_wb || try_auto_wb) && d >= 2 && sv.basis) {
+    // Fit explicit WoodburyConditionalTransport, lifting HierarchicalTransport if already fitted,
+    // or competing head-to-head against ProjectiveBlowupTransport / affine on paired holdout probes.
     const auto* hier_ptr =
-        sv.map ? dynamic_cast<const weftmc::HierarchicalTransport*>(sv.map.get()) : nullptr;
-    const std::size_t n_pairs = 24;
+        (force_wb && sv.map) ? dynamic_cast<const weftmc::HierarchicalTransport*>(sv.map.get()) : nullptr;
+    const std::size_t n_pairs = 32;
     const std::size_t m_tot = 2 * n_pairs;
     std::vector<double> q_batch(m_tot * d, 0.0);
     std::vector<weftmc::Vec> u_probes(m_tot, weftmc::Vec(d, 0.0));
@@ -719,6 +763,7 @@ std::unique_ptr<WeftPlan> fit_stein_vi_plan_impl(const weftmc::BatchTarget& targ
     std::vector<double> u_pot(m_tot, NAN), g_phys(m_tot * d, NAN);
     std::vector<std::uint8_t> valid(m_tot, 0);
     target.evaluate_batch(m_tot, q_batch.data(), true, u_pot.data(), g_phys.data(), valid.data());
+    sv.fit_evaluations += m_tot;
     std::vector<weftmc::Vec> u_ok, gamma_ok;
     for (std::size_t row = 0; row < m_tot; ++row) {
       if (!valid[row]) continue;
@@ -727,21 +772,48 @@ std::unique_ptr<WeftPlan> fit_stein_vi_plan_impl(const weftmc::BatchTarget& targ
       gamma_ok.push_back(sv.basis->apply(gp, true, false));
     }
     std::shared_ptr<const weftmc::WoodburyConditionalTransport> wb_map;
-    if (hier_ptr) {
+    if (hier_ptr && force_wb) {
       wb_map = weftmc::woodbury_detail::lift_hierarchical_to_woodbury(*hier_ptr, u_ok, gamma_ok);
     } else {
       auto wb_parents = weftmc::woodbury_detail::detect_trajectory_parents(
           u_ok, gamma_ok, sv.detected_parents);
-      if (wb_parents.empty()) wb_parents.push_back(0);
-      wb_map = weftmc::woodbury_detail::fit_woodbury_on_whitened_samples(
-          sv.mean, sv.basis, wb_parents, u_ok, gamma_ok);
-      sv.detected_parents = wb_parents;
+      if (wb_parents.empty() && !sv.detected_parents.empty()) wb_parents = sv.detected_parents;
+      if (wb_parents.empty() && force_wb) wb_parents.push_back(0);
+      if (!wb_parents.empty()) {
+        wb_map = weftmc::woodbury_detail::fit_woodbury_on_whitened_samples(
+            sv.mean, sv.basis, wb_parents, u_ok, gamma_ok);
+        if (force_wb) sv.detected_parents = wb_parents;
+      }
     }
     if (wb_map) {
-      sv.map = wb_map;
-      sv.selected_kind = "woodbury";
-      sv.transport_accepted = true;
-      sv.q_start = sv.map->forward(sv.z_start);
+      bool accept_wb = force_wb;
+      if (!force_wb && sv.map) {
+        const std::uint64_t wb_seed = weftmc::stein_detail::splitmix64_seed(cfg.seed, 0x5742ULL);
+        const std::size_t hold_p = std::clamp<std::size_t>(opts.holdout_pairs, 16, 32);
+        weftmc::stein_detail::BudgetBatchTarget wb_work(target, 4 * hold_p + 16);
+        const auto cur_ev = weftmc::stein_detail::batch_transport_evidence(wb_work, *sv.map, hold_p, wb_seed);
+        const auto wb_ev = weftmc::stein_detail::batch_transport_evidence(wb_work, *wb_map, hold_p, wb_seed);
+        sv.fit_evaluations += wb_work.used;
+        const double max_sd = std::max(2.40, 1.55 * std::max(1.0, cur_ev.log_ratio_sd));
+        if (wb_ev.invalid == 0 && std::isfinite(wb_ev.mean) &&
+            (cur_ev.invalid != 0 ||
+             (std::isfinite(cur_ev.mean) && wb_ev.mean > cur_ev.mean + 0.10 &&
+              (!std::isfinite(cur_ev.log_ratio_sd) || wb_ev.log_ratio_sd <= max_sd)))) {
+          accept_wb = true;
+          sv.selected_audit = wb_ev;
+        }
+      }
+      if (accept_wb) {
+        sv.map = wb_map;
+        sv.selected_kind = "woodbury";
+        sv.transport_accepted = true;
+        sv.q_start = sv.map->forward(sv.z_start);
+        if (!sv.atlas_charts.empty()) {
+          sv.atlas_charts[0].map = wb_map;
+          sv.atlas_charts[0].audit = sv.selected_audit;
+          sv.atlas_charts[0].kind = "woodbury";
+        }
+      }
     }
   }
 
@@ -750,6 +822,19 @@ std::unique_ptr<WeftPlan> fit_stein_vi_plan_impl(const weftmc::BatchTarget& targ
   plan->transport_mode = cfg.transport_mode;
   plan->diagonal_fallback = sv.diagonal_fallback;
   plan->map = sv.map;
+  if (!sv.atlas_charts.empty()) {
+    plan->atlas_maps.push_back(plan->map);
+    plan->atlas_elbos.push_back(sv.atlas_charts[0].audit.mean);
+    for (std::size_t c = 1; c < sv.atlas_charts.size(); ++c) {
+      if (sv.atlas_charts[c].map) {
+        plan->atlas_maps.push_back(sv.atlas_charts[c].map);
+        plan->atlas_elbos.push_back(sv.atlas_charts[c].audit.mean);
+      }
+    }
+  } else if (plan->map) {
+    plan->atlas_maps.push_back(plan->map);
+    plan->atlas_elbos.push_back(sv.selected_audit.mean);
+  }
   plan->gaussian_basis = sv.basis;
   plan->gaussian_mean = sv.mean;
   plan->marginal_scales = std::move(sv.marginal_scales);
@@ -840,7 +925,13 @@ std::unique_ptr<WeftPlan> fit_stein_vi_plan_impl(const weftmc::BatchTarget& targ
   write_json_num(js, sv.holdout_comparison.mean);
   js << ",\"paired_holdout_mcse\":";
   write_json_num(js, sv.holdout_comparison.mcse);
-  js << "}";
+  js << ",\"atlas_size\":" << plan->atlas_maps.size()
+     << ",\"atlas_elbos\":[";
+  for (std::size_t c = 0; c < plan->atlas_elbos.size(); ++c) {
+    if (c) js << ",";
+    write_json_num(js, plan->atlas_elbos[c]);
+  }
+  js << "]}";
   plan->diagnostics_json = js.str();
   return plan;
 }
@@ -2873,6 +2964,1202 @@ int weft_refine_vi_callback(const void* raw_plan,
     return 1;
   } catch (...) {
     write_err(err, err_len, "unhandled C++ exception in weft_refine_vi_callback");
+    return 1;
+  }
+}
+
+int weft_clone_plan(const void* raw_plan, void** out_plan, char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && out_plan != nullptr, "null pointer in weft_clone_plan");
+    auto copy = std::make_unique<WeftPlan>(*plan);
+    *out_plan = copy.release();
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_plan_atlas_size(const void* raw_plan) {
+  const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+  if (!plan || !plan->map) return 0;
+  return static_cast<int>(plan->atlas_maps.empty() ? 1 : plan->atlas_maps.size());
+}
+
+int weft_plan_atlas_elbos(const void* raw_plan, int n_charts, double* out_elbos,
+                          char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && plan->map && out_elbos != nullptr,
+                   "invalid arguments in weft_plan_atlas_elbos");
+    const std::size_t nc = plan->atlas_maps.empty() ? 1 : plan->atlas_maps.size();
+    weftmc::require(static_cast<std::size_t>(n_charts) == nc,
+                   "n_charts mismatch in weft_plan_atlas_elbos");
+    for (std::size_t c = 0; c < nc; ++c) {
+      out_elbos[c] = (c < plan->atlas_elbos.size()) ? plan->atlas_elbos[c] : 0.0;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_plan_atlas_forward(const void* raw_plan, int n, int dim,
+                            const double* z, const int* chart_ids,
+                            double* out_q, char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && plan->map && n >= 0 &&
+                       static_cast<std::size_t>(dim) == plan->dimension &&
+                       (n == 0 || (z != nullptr && chart_ids != nullptr && out_q != nullptr)),
+                   "invalid arguments to weft_plan_atlas_forward");
+    const std::size_t d = plan->dimension;
+    std::vector<const weftmc::TransportMap*> charts;
+    if (plan->atlas_maps.empty()) {
+      charts.push_back(plan->map.get());
+    } else {
+      for (const auto& mp : plan->atlas_maps) charts.push_back(mp.get());
+    }
+    const int nc = static_cast<int>(charts.size());
+    weftmc::Vec zi(d);
+    for (int i = 0; i < n; ++i) {
+      const int cid = chart_ids[i];
+      weftmc::require(cid >= 0 && cid < nc && charts[static_cast<std::size_t>(cid)] != nullptr,
+                     "chart_id out of range in weft_plan_atlas_forward");
+      std::memcpy(zi.data(), z + static_cast<std::size_t>(i) * d, d * sizeof(double));
+      const weftmc::Vec qi = charts[static_cast<std::size_t>(cid)]->forward(zi);
+      std::memcpy(out_q + static_cast<std::size_t>(i) * d, qi.data(), d * sizeof(double));
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_eval_atlas_stan_mt(const void* raw_plan,
+                            int n_threads, const void* const* models,
+                            void* density, void* score, void* release,
+                            int sensitivity_density, int n, int dim, int n_charts,
+                            const double* z, const int* chart_ids,
+                            double* out_q, double* out_phys_lp, double* out_chart_log_q,
+                            WeftEvalCounts* out_counts,
+                            char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && plan->map && n >= 0 && n_threads >= 1 &&
+                       models != nullptr && static_cast<std::size_t>(dim) == plan->dimension,
+                   "invalid arguments to weft_eval_atlas_stan_mt");
+    std::vector<const weftmc::TransportMap*> charts;
+    if (plan->atlas_maps.empty()) {
+      charts.push_back(plan->map.get());
+    } else {
+      for (const auto& mp : plan->atlas_maps) charts.push_back(mp.get());
+    }
+    weftmc::require(n_charts == static_cast<int>(charts.size()),
+                   "n_charts mismatch in weft_eval_atlas_stan_mt");
+    if (n == 0) {
+      if (out_counts) *out_counts = WeftEvalCounts{0, 0, 0};
+      return 0;
+    }
+    const std::size_t d = plan->dimension;
+    const std::size_t nc = charts.size();
+    const std::size_t nt = static_cast<std::size_t>(n_threads);
+    const auto density_fn = reinterpret_cast<bs_density_fn>(density);
+    const auto score_fn = reinterpret_cast<bs_score_fn>(score);
+    const auto release_fn = reinterpret_cast<bs_free_fn>(release);
+    const bool use_score = sensitivity_density != 0;
+
+    for (std::size_t t = 0; t < nt; ++t) {
+      weftmc::require(models[t] != nullptr, "null worker model pointer in weft_eval_atlas_stan_mt");
+    }
+
+    weftmc::WorkerPool pool(nt);
+    std::vector<WeftEvalCounts> worker_counts(nt, WeftEvalCounts{0, 0, 0});
+
+    pool.parallel_rows(static_cast<std::size_t>(n),
+                       [&](std::size_t tid, std::size_t begin, std::size_t end) {
+      const void* mod = models[tid];
+      auto& wc = worker_counts[tid];
+      weftmc::Vec zi(d);
+      std::vector<double> score_buf(use_score ? d : 0, NAN);
+
+      for (std::size_t i = begin; i < end; ++i) {
+        std::memcpy(zi.data(), z + i * d, d * sizeof(double));
+        double* q_row = out_q + i * d;
+        double* logq_row = out_chart_log_q + i * nc;
+        for (std::size_t c = 0; c < nc; ++c) logq_row[c] = -INFINITY;
+        const int cid = chart_ids[i];
+        if (cid < 0 || static_cast<std::size_t>(cid) >= nc || !charts[static_cast<std::size_t>(cid)]) {
+          for (std::size_t j = 0; j < d; ++j) q_row[j] = NAN;
+          out_phys_lp[i] = NAN;
+          ++wc.invalid_calls;
+          continue;
+        }
+        const std::size_t alpha = static_cast<std::size_t>(cid);
+        try {
+          weftmc::Vec qi = charts[alpha]->forward(zi);
+          const double logdet_alpha = charts[alpha]->log_abs_det_jacobian(zi);
+          std::memcpy(q_row, qi.data(), d * sizeof(double));
+          bool finite_q = std::isfinite(logdet_alpha);
+          for (std::size_t j = 0; j < d && finite_q; ++j) {
+            if (!std::isfinite(q_row[j])) finite_q = false;
+          }
+          if (!finite_q) {
+            ++wc.invalid_calls;
+            out_phys_lp[i] = NAN;
+            continue;
+          }
+          logq_row[alpha] = latent_mixture_logpdf_vec(zi) - logdet_alpha;
+          for (std::size_t beta = 0; beta < nc; ++beta) {
+            if (beta == alpha || !charts[beta]) continue;
+            try {
+              const weftmc::Vec z_beta = charts[beta]->inverse(qi);
+              const double ld_beta = charts[beta]->log_abs_det_jacobian(z_beta);
+              const double lq_b = latent_mixture_logpdf_vec(z_beta) - ld_beta;
+              if (std::isfinite(lq_b)) logq_row[beta] = lq_b;
+            } catch (const weftmc::NumericalError&) {
+              logq_row[beta] = -INFINITY;
+            }
+          }
+
+          char* bs_err = nullptr;
+          double phys_lp = NAN;
+          int rc = 0;
+          bool ok = false;
+          if (use_score) {
+            ++wc.grad_calls;
+            rc = score_fn(mod, false, true, q_row, &phys_lp, score_buf.data(), &bs_err);
+            ok = (rc == 0) && std::isfinite(phys_lp);
+            if (ok) {
+              for (std::size_t j = 0; j < d; ++j) {
+                if (!std::isfinite(score_buf[j])) { ok = false; break; }
+              }
+            }
+          } else {
+            ++wc.lp_calls;
+            rc = density_fn(mod, false, true, q_row, &phys_lp, &bs_err);
+            ok = (rc == 0) && std::isfinite(phys_lp);
+          }
+          if (bs_err && release_fn) release_fn(bs_err);
+          if (!ok) {
+            ++wc.invalid_calls;
+            out_phys_lp[i] = NAN;
+          } else {
+            out_phys_lp[i] = phys_lp;
+          }
+        } catch (const weftmc::NumericalError&) {
+          for (std::size_t j = 0; j < d; ++j) q_row[j] = NAN;
+          out_phys_lp[i] = NAN;
+          ++wc.invalid_calls;
+        }
+      }
+    });
+
+    WeftEvalCounts total_counts{0, 0, 0};
+    for (const auto& wc : worker_counts) {
+      total_counts.grad_calls += wc.grad_calls;
+      total_counts.lp_calls += wc.lp_calls;
+      total_counts.invalid_calls += wc.invalid_calls;
+    }
+    if (out_counts) *out_counts = total_counts;
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_eval_atlas_callback(const void* raw_plan,
+                             weft_eval_cb cb, void* ctx, int n_threads,
+                             int n, int dim, int n_charts,
+                             const double* z, const int* chart_ids,
+                             double* out_q, double* out_phys_lp, double* out_chart_log_q,
+                             WeftEvalCounts* out_counts,
+                             char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && plan->map && n >= 0 &&
+                       static_cast<std::size_t>(dim) == plan->dimension,
+                   "invalid arguments to weft_eval_atlas_callback");
+    std::vector<const weftmc::TransportMap*> charts;
+    if (plan->atlas_maps.empty()) {
+      charts.push_back(plan->map.get());
+    } else {
+      for (const auto& mp : plan->atlas_maps) charts.push_back(mp.get());
+    }
+    weftmc::require(n_charts == static_cast<int>(charts.size()),
+                   "n_charts mismatch in weft_eval_atlas_callback");
+    if (n == 0) {
+      if (out_counts) *out_counts = WeftEvalCounts{0, 0, 0};
+      return 0;
+    }
+    const std::size_t d = plan->dimension;
+    const std::size_t nc = charts.size();
+    const std::size_t nt = static_cast<std::size_t>(std::max(1, n_threads));
+    CallbackCAbiTarget target(cb, ctx, dim);
+
+    std::vector<std::uint8_t> row_ok(static_cast<std::size_t>(n), 0);
+    std::vector<std::size_t> row_inv(nt, 0);
+    weftmc::WorkerPool pool(nt);
+    pool.parallel_rows(static_cast<std::size_t>(n),
+                       [&](std::size_t tid, std::size_t begin, std::size_t end) {
+      weftmc::Vec zi(d);
+      for (std::size_t i = begin; i < end; ++i) {
+        std::memcpy(zi.data(), z + i * d, d * sizeof(double));
+        double* q_row = out_q + i * d;
+        double* logq_row = out_chart_log_q + i * nc;
+        for (std::size_t c = 0; c < nc; ++c) logq_row[c] = -INFINITY;
+        const int cid = chart_ids[i];
+        if (cid < 0 || static_cast<std::size_t>(cid) >= nc || !charts[static_cast<std::size_t>(cid)]) {
+          for (std::size_t j = 0; j < d; ++j) q_row[j] = NAN;
+          out_phys_lp[i] = NAN;
+          ++row_inv[tid];
+          continue;
+        }
+        const std::size_t alpha = static_cast<std::size_t>(cid);
+        try {
+          weftmc::Vec qi = charts[alpha]->forward(zi);
+          const double ld_alpha = charts[alpha]->log_abs_det_jacobian(zi);
+          std::memcpy(q_row, qi.data(), d * sizeof(double));
+          bool finite_q = std::isfinite(ld_alpha);
+          for (std::size_t j = 0; j < d && finite_q; ++j) {
+            if (!std::isfinite(q_row[j])) finite_q = false;
+          }
+          if (!finite_q) {
+            out_phys_lp[i] = NAN;
+            ++row_inv[tid];
+            continue;
+          }
+          logq_row[alpha] = latent_mixture_logpdf_vec(zi) - ld_alpha;
+          for (std::size_t beta = 0; beta < nc; ++beta) {
+            if (beta == alpha || !charts[beta]) continue;
+            try {
+              const weftmc::Vec z_beta = charts[beta]->inverse(qi);
+              const double ld_beta = charts[beta]->log_abs_det_jacobian(z_beta);
+              const double lq_b = latent_mixture_logpdf_vec(z_beta) - ld_beta;
+              if (std::isfinite(lq_b)) logq_row[beta] = lq_b;
+            } catch (const weftmc::NumericalError&) {
+              logq_row[beta] = -INFINITY;
+            }
+          }
+          row_ok[i] = 1;
+        } catch (const weftmc::NumericalError&) {
+          for (std::size_t j = 0; j < d; ++j) q_row[j] = NAN;
+          out_phys_lp[i] = NAN;
+          ++row_inv[tid];
+        }
+      }
+    });
+    for (std::size_t inv_c : row_inv) target.counts.invalid_calls += inv_c;
+
+    std::vector<int> valid_indices;
+    valid_indices.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      if (row_ok[static_cast<std::size_t>(i)]) valid_indices.push_back(i);
+    }
+    if (static_cast<int>(valid_indices.size()) == n) {
+      target.evaluate_logp_batch(n, out_q, out_phys_lp);
+      for (int i = 0; i < n; ++i) {
+        if (!std::isfinite(out_phys_lp[i])) out_phys_lp[i] = NAN;
+      }
+    } else if (!valid_indices.empty()) {
+      const int vn = static_cast<int>(valid_indices.size());
+      std::vector<double> packed_q(static_cast<std::size_t>(vn) * d);
+      std::vector<double> packed_lp(static_cast<std::size_t>(vn), NAN);
+      for (int k = 0; k < vn; ++k) {
+        const int idx = valid_indices[static_cast<std::size_t>(k)];
+        std::memcpy(packed_q.data() + static_cast<std::size_t>(k) * d,
+                    out_q + static_cast<std::size_t>(idx) * d, d * sizeof(double));
+      }
+      target.evaluate_logp_batch(vn, packed_q.data(), packed_lp.data());
+      for (int k = 0; k < vn; ++k) {
+        const int idx = valid_indices[static_cast<std::size_t>(k)];
+        out_phys_lp[idx] = std::isfinite(packed_lp[static_cast<std::size_t>(k)])
+            ? packed_lp[static_cast<std::size_t>(k)]
+            : NAN;
+      }
+    }
+    if (out_counts) *out_counts = target.counts;
+    return 0;
+  } catch (const CallbackFatalError& e) {
+    write_err(err, err_len, e.what());
+    return 2;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_create_projective_blowup_plan(int dim, int r_basis,
+                                       const double* mean, const double* basis_diag,
+                                       const double* basis_dirs, const double* basis_mults,
+                                       int r_parents, const int* parents,
+                                       int m_fibers, const int* fibers,
+                                       int n_params, const double* packed_params,
+                                       void** out_plan, char* err, std::size_t err_len) {
+  try {
+    weftmc::require(dim > 1 && r_basis >= 0 && r_parents > 0 && m_fibers > 0 && out_plan != nullptr,
+                   "invalid projective blow-up plan dimensions");
+    const std::size_t d = static_cast<std::size_t>(dim);
+    auto basis = unpack_basis(dim, r_basis, basis_diag, basis_dirs, basis_mults);
+    weftmc::Vec mean_vec(mean, mean + d);
+    std::vector<std::size_t> par_idx(static_cast<std::size_t>(r_parents));
+    for (int k = 0; k < r_parents; ++k) par_idx[static_cast<std::size_t>(k)] = static_cast<std::size_t>(parents[k]);
+    std::vector<std::size_t> fib_idx(static_cast<std::size_t>(m_fibers));
+    for (int i = 0; i < m_fibers; ++i) fib_idx[static_cast<std::size_t>(i)] = static_cast<std::size_t>(fibers[i]);
+    weftmc::Vec params_vec(packed_params, packed_params + n_params);
+    auto plan = std::make_unique<WeftPlan>();
+    plan->dimension = d;
+    plan->transport_mode = 2;
+    plan->map = std::make_shared<weftmc::ProjectiveBlowupTransport>(
+        std::move(mean_vec), std::move(basis), std::move(par_idx), std::move(fib_idx), params_vec);
+    plan->atlas_maps.push_back(plan->map);
+    plan->atlas_elbos.push_back(0.0);
+    plan->z_start.assign(d, 0.0);
+    plan->q_start = plan->map->forward(plan->z_start);
+    plan->user_initial = plan->q_start;
+    *out_plan = plan.release();
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_create_normal_crossing_plan(int dim, int r_basis,
+                                     const double* mean, const double* basis_diag,
+                                     const double* basis_dirs, const double* basis_mults,
+                                     int n_params, const double* packed_params,
+                                     void** out_plan, char* err, std::size_t err_len) {
+  try {
+    weftmc::require(dim > 0 && r_basis >= 0 && out_plan != nullptr,
+                   "invalid normal crossing plan dimensions");
+    const std::size_t d = static_cast<std::size_t>(dim);
+    auto basis = unpack_basis(dim, r_basis, basis_diag, basis_dirs, basis_mults);
+    weftmc::Vec mean_vec(mean, mean + d);
+    weftmc::Vec params_vec(packed_params, packed_params + n_params);
+    auto plan = std::make_unique<WeftPlan>();
+    plan->dimension = d;
+    plan->transport_mode = 2;
+    plan->map = std::make_shared<weftmc::NormalCrossingWarp>(
+        std::move(mean_vec), std::move(basis), params_vec);
+    plan->atlas_maps.push_back(plan->map);
+    plan->atlas_elbos.push_back(0.0);
+    plan->z_start.assign(d, 0.0);
+    plan->q_start = plan->map->forward(plan->z_start);
+    plan->user_initial = plan->q_start;
+    *out_plan = plan.release();
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_create_composed_plan(const void* outer_raw_plan,
+                              int dim, int n_nc_params, const double* nc_packed_params,
+                              void** out_plan, char* err, std::size_t err_len) {
+  try {
+    const auto* outer_plan = static_cast<const WeftPlan*>(outer_raw_plan);
+    weftmc::require(outer_plan != nullptr && outer_plan->map && out_plan != nullptr &&
+                       static_cast<std::size_t>(dim) == outer_plan->dimension,
+                   "invalid composed plan arguments");
+    const std::size_t d = outer_plan->dimension;
+    auto id_basis = std::make_shared<weftmc::LowRankBasis>(
+        weftmc::Vec(d, 1.0), std::vector<weftmc::Vec>{}, weftmc::Vec{});
+    weftmc::Vec params_vec(nc_packed_params, nc_packed_params + n_nc_params);
+    auto inner_nc = std::make_shared<weftmc::NormalCrossingWarp>(
+        weftmc::Vec(d, 0.0), std::move(id_basis), params_vec);
+    auto plan = std::make_unique<WeftPlan>();
+    plan->dimension = d;
+    plan->transport_mode = 2;
+    plan->map = std::make_shared<weftmc::ComposedTransport>(outer_plan->map, std::move(inner_nc));
+    plan->atlas_maps.push_back(plan->map);
+    plan->atlas_elbos.push_back(0.0);
+    plan->z_start.assign(d, 0.0);
+    plan->q_start = plan->map->forward(plan->z_start);
+    plan->user_initial = plan->q_start;
+    *out_plan = plan.release();
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+} // extern "C"
+
+namespace {
+
+bool finite_nonneg_moments(const weftmc::DiagonalMoments& m, std::size_t d) {
+  if (m.mean.size() != d || m.variance.size() != d) return false;
+  for (std::size_t j = 0; j < d; ++j) {
+    if (!std::isfinite(m.mean[j]) || !std::isfinite(m.variance[j]) || !(m.variance[j] >= 0.0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename TargetGetter>
+void run_ensemble_nuts_core(const WeftPlan* plan,
+                            std::size_t n_threads,
+                            TargetGetter&& get_phys_target,
+                            const double* initial_states,
+                            const WeftEnsembleNutsConfig& cfg,
+                            double* out_draws_3d,
+                            double* out_lp_2d,
+                            WeftEvalCounts* out_counts,
+                            std::string& out_json) {
+  weftmc::require(plan != nullptr && initial_states != nullptr &&
+                      out_draws_3d != nullptr && out_lp_2d != nullptr &&
+                      cfg.chains >= 1 && cfg.draws_per_chain >= 1 && cfg.warmup >= 0,
+                  "invalid arguments in run_ensemble_nuts_core");
+  const std::size_t d = plan->dimension;
+  const std::size_t n_c = static_cast<std::size_t>(cfg.chains);
+  const std::size_t n_s = static_cast<std::size_t>(cfg.draws_per_chain);
+  const std::size_t w_total = static_cast<std::size_t>(cfg.warmup);
+  const std::size_t nt = std::min<std::size_t>(std::max<std::size_t>(1, n_threads), n_c);
+
+  const bool use_transport = (plan->transport_mode != 0) && bool(plan->map);
+  WeftPlan affine_holder;
+  const WeftPlan* exec_plan = plan;
+  if (use_transport && plan->gaussian_basis && plan->gaussian_mean.size() == d) {
+    const std::string kind = plan->map->kind();
+    if (kind != "affine" && kind != "hierarchical" && kind != "projective_blowup") {
+      affine_holder = *plan;
+      affine_holder.map = std::make_shared<weftmc::LowRankTransport>(
+          plan->gaussian_mean, plan->gaussian_basis,
+          std::vector<weftmc::Vec>{}, weftmc::transport_detail::identity_parameters(0));
+      affine_holder.z_start.assign(d, 0.0);
+      affine_holder.q_start = plan->gaussian_mean;
+      affine_holder.user_initial = plan->gaussian_mean;
+      exec_plan = &affine_holder;
+    }
+  }
+
+  std::vector<std::unique_ptr<weftmc::Target>> phys_targets(nt);
+  std::vector<WeftEvalCounts*> phys_counts(nt, nullptr);
+  std::vector<std::unique_ptr<weftmc::TransportedTarget>> trans_targets(nt);
+  std::vector<const weftmc::Target*> samp_targets(nt, nullptr);
+  for (std::size_t t = 0; t < nt; ++t) {
+    auto pr = get_phys_target(t);
+    phys_targets[t] = std::move(pr.first);
+    phys_counts[t] = pr.second;
+    if (use_transport) {
+      trans_targets[t] = std::make_unique<weftmc::TransportedTarget>(*phys_targets[t], exec_plan->map);
+      samp_targets[t] = trans_targets[t].get();
+    } else {
+      samp_targets[t] = phys_targets[t].get();
+    }
+  }
+
+  auto sum_grad_evals = [&]() -> std::uint64_t {
+    std::uint64_t g = 0;
+    for (std::size_t t = 0; t < nt; ++t) {
+      if (phys_counts[t]) g += phys_counts[t]->grad_calls;
+    }
+    return g;
+  };
+
+  weftmc::WorkerPool pool(nt);
+
+  std::vector<weftmc::Vec> chain_q(n_c, weftmc::Vec(d, 0.0));
+  std::vector<weftmc::State> chain_root(n_c);
+  std::vector<bool> has_root(n_c, false);
+  std::vector<bool> start_fallback(n_c, false);
+  std::vector<weftmc::RNG> chain_rng;
+  std::vector<weftmc::RNG> jitter_rng;
+  chain_rng.reserve(n_c);
+  jitter_rng.reserve(n_c);
+  for (std::size_t c = 0; c < n_c; ++c) {
+    chain_rng.emplace_back(weftmc::stein_detail::splitmix64_seed(cfg.seed, c));
+    jitter_rng.emplace_back(
+        weftmc::stein_detail::splitmix64_seed(cfg.seed ^ 0x6a09e667f3bcc909ULL, c));
+  }
+
+  double u_zstart = NAN;
+  if (use_transport) {
+    weftmc::Vec g_zstart;
+    try {
+      samp_targets[0]->evaluate(exec_plan->z_start, u_zstart, g_zstart);
+      if (!std::isfinite(u_zstart)) u_zstart = NAN;
+    } catch (...) {
+      u_zstart = NAN;
+    }
+  }
+
+  // Stage 0a: Map all C starting points into the sampling frame and cache root (U, grad).
+  const double max_radius = 6.0 * std::sqrt(static_cast<double>(std::max<std::size_t>(d, 4)));
+  pool.parallel_dynamic(n_c, [&](std::size_t tid, std::size_t c) {
+    const weftmc::Target* st = samp_targets[tid];
+    weftmc::Vec init_phys(initial_states + c * d, initial_states + (c + 1) * d);
+    weftmc::Vec q;
+    if (use_transport) {
+      if (cfg.start_policy == 1) {
+        q = exec_plan->z_start;
+      } else {
+        try {
+          q = exec_plan->map->inverse(init_phys);
+          if (std::sqrt(weftmc::dot(q, q)) > max_radius) {
+            q = exec_plan->z_start;
+            start_fallback[c] = true;
+          }
+        } catch (const weftmc::NumericalError&) {
+          q = exec_plan->z_start;
+          start_fallback[c] = true;
+        }
+      }
+    } else {
+      q = (cfg.start_policy == 1) ? exec_plan->q_start : init_phys;
+    }
+
+    double u = NAN;
+    weftmc::Vec g;
+    bool ok = false;
+    try {
+      st->evaluate(q, u, g);
+      ok = std::isfinite(u) && g.size() == d;
+      if (ok) {
+        for (double v : g) {
+          if (!std::isfinite(v)) { ok = false; break; }
+        }
+      }
+      if (ok && use_transport && std::isfinite(u_zstart) &&
+          u > u_zstart + 35.0 + 2.5 * static_cast<double>(d)) {
+        ok = false;
+      }
+    } catch (...) {
+      ok = false;
+    }
+    if (!ok && use_transport) {
+      q = exec_plan->z_start;
+      start_fallback[c] = true;
+      st->evaluate(q, u, g);
+      weftmc::finite(u, "ensemble fallback potential");
+      weftmc::finite(g, "ensemble fallback gradient");
+    } else if (!ok) {
+      weftmc::finite(u, "ensemble initial potential");
+      weftmc::finite(g, "ensemble initial gradient");
+    }
+    chain_q[c] = q;
+    chain_root[c].q = q;
+    chain_root[c].U = u;
+    chain_root[c].grad = std::move(g);
+    has_root[c] = true;
+  });
+
+  // Initial diagonal scales: 1.0 in pre-whitened Stein-IV frame; pooled position/score scales when raw.
+  weftmc::Vec reference_B(d, 1.0);
+  weftmc::Vec scales(d, 1.0);
+  if ((!use_transport || exec_plan->diagonal_fallback) && n_c >= 4) {
+    for (std::size_t j = 0; j < d; ++j) {
+      long double mq = 0.0L, vq = 0.0L, g2 = 0.0L;
+      for (std::size_t c = 0; c < n_c; ++c) mq += chain_q[c][j];
+      mq /= static_cast<long double>(n_c);
+      for (std::size_t c = 0; c < n_c; ++c) {
+        const long double dq = static_cast<long double>(chain_q[c][j]) - mq;
+        vq += dq * dq;
+        const long double gj = static_cast<long double>(chain_root[c].grad[j]);
+        g2 += gj * gj;
+      }
+      vq /= static_cast<long double>(n_c);
+      g2 /= static_cast<long double>(n_c);
+      if (vq > 1e-12L && g2 > 1e-12L) {
+        const double sj = static_cast<double>(std::pow(vq / g2, 0.25L));
+        if (std::isfinite(sj) && sj > 0.0) {
+          scales[j] = std::clamp(sj, 1e-3, 1e3);
+          reference_B[j] = scales[j];
+        }
+      }
+    }
+  }
+
+  const int eff_depth = cfg.max_depth > 0 ? cfg.max_depth : (d < 8 ? 8 : 10);
+  const std::size_t min_sz = static_cast<std::size_t>(std::max(2, cfg.min_size > 0 ? cfg.min_size : 8));
+  const double target_fid =
+      (cfg.target_fidelity > 0.0 && cfg.target_fidelity < 1.0) ? cfg.target_fidelity : 0.90;
+  const double min_step = 1e-12;
+  const double max_step_cfg = 100.0;
+
+  weftmc::Options base_opts;
+  base_opts.method = weftmc::Method::endpoint;
+  base_opts.max_depth = static_cast<std::size_t>(eff_depth);
+  base_opts.min_size = min_sz;
+  base_opts.step_size = cfg.step_size > 0.0 ? cfg.step_size : 0.25;
+  if (d <= 4096) {
+    base_opts.selection = weftmc::Selection::progressive;
+    base_opts.tree_storage = weftmc::TreeStorage::explicit_tree;
+    base_opts.rates = weftmc::diagonal_rates({cfg.gamma >= 0.0 ? cfg.gamma : 0.0}, false);
+  } else {
+    base_opts.selection = weftmc::Selection::categorical;
+    base_opts.tree_storage = weftmc::TreeStorage::streaming;
+    base_opts.rates = weftmc::diagonal_rates({cfg.gamma > 0.0 ? cfg.gamma : 0.5}, false);
+  }
+  base_opts.step_jitter = std::clamp(cfg.step_jitter, 0.0, 0.99);
+  base_opts.allow_memory_depth_reduction = true;
+  base_opts.B = scales;
+
+  weftmc::Features features = weftmc::mean_square_features(d, 128);
+  if (use_transport) {
+    features = weftmc::transport_affine_features(std::move(features), exec_plan->map);
+  }
+
+  // Stage 0b: Single shared Lanczos step guard (computed ONCE across the entire ensemble).
+  const std::uint64_t grads_before_probe = sum_grad_evals();
+  double guard_bound = std::numeric_limits<double>::infinity();
+  auto compute_shared_guard = [&](const weftmc::Vec& center) {
+    if (cfg.step_guard == 0) return;
+    try {
+      weftmc::Preconditioner B_prec(d, scales, base_opts.basis);
+      const auto spec = weftmc::whitened_lambda_max(*samp_targets[0], center, B_prec, 16);
+      if (spec.valid && spec.lambda_max > 0.0) {
+        const double omega = std::sqrt(spec.lambda_max);
+        guard_bound = std::max(min_step, weftmc::step_guard_bound(omega, 0.9, min_sz));
+      }
+    } catch (...) {
+    }
+  };
+
+  weftmc::Vec init_center(d, 0.0);
+  if (!use_transport) {
+    for (std::size_t c = 0; c < n_c; ++c) {
+      for (std::size_t j = 0; j < d; ++j) init_center[j] += chain_q[c][j] / static_cast<double>(n_c);
+    }
+  }
+  if (w_total > 0) {
+    compute_shared_guard(init_center);
+  }
+  double max_step_eff = std::min(max_step_cfg, guard_bound);
+  double h_curr = std::clamp(
+      std::isfinite(guard_bound) ? guard_bound : base_opts.step_size,
+      min_step, max_step_eff);
+
+  weftmc::AdaptationOptions adapt_cfg;
+  adapt_cfg.method = weftmc::Adaptation::diagonal_fisher;
+  adapt_cfg.target = target_fid;
+  adapt_cfg.min_step = min_step;
+  adapt_cfg.max_step = max_step_cfg;
+  adapt_cfg.t0 = 5.0;
+  adapt_cfg.dual_gamma = 0.05;
+  adapt_cfg.kappa = 0.75;
+  adapt_cfg.regularization = (!use_transport || exec_plan->diagonal_fallback) ? 2.0 : 5.0;
+  adapt_cfg.metric_blend = 0.85;
+  adapt_cfg.allow_transient_metric = true;
+
+  // Stage 0c: Fast parallel ensemble step-size bracket across M_probe chains (max_depth = 4).
+  if (w_total > 0) {
+    const std::size_t m_probe = std::min<std::size_t>(n_c, std::max<std::size_t>(8, nt));
+    double high_fidelity_h = 0.0;
+    int direction = 0;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+      std::vector<double> scores(m_probe, 0.0);
+      std::vector<int> failed_p(m_probe, 0);
+      weftmc::Options p_opts = base_opts;
+      p_opts.B = scales;
+      p_opts.step_size = h_curr;
+      p_opts.step_jitter = 0.0;
+      p_opts.max_depth = std::min<std::size_t>(base_opts.max_depth, 4);
+
+      pool.parallel_dynamic(m_probe, [&](std::size_t tid, std::size_t m_idx) {
+        const std::size_t c = (m_idx * n_c) / m_probe;
+        weftmc::Sampler probe(*samp_targets[tid], p_opts, features);
+        if (has_root[c]) probe.seed_cache(chain_root[c]);
+        weftmc::RNG prng(weftmc::stein_detail::splitmix64_seed(
+            cfg.seed ^ 0x517cc1b727220a95ULL, m_idx));
+        try {
+          auto r = probe.draw(chain_q[c], prng, false);
+          scores[m_idx] = weftmc::fidelity_observation(r.diagnostics);
+          if (r.diagnostics.numerical_failures > 0 && scores[m_idx] < target_fid) {
+            failed_p[m_idx] = 1;
+          }
+        } catch (...) {
+          scores[m_idx] = 0.0;
+          failed_p[m_idx] = 1;
+        }
+      });
+
+      std::vector<double> sorted_s = scores;
+      std::sort(sorted_s.begin(), sorted_s.end());
+      const std::size_t trim_lo = m_probe >= 10 ? (m_probe / 10) : 0;
+      double sum_s = 0.0;
+      for (std::size_t k = trim_lo; k < m_probe; ++k) sum_s += sorted_s[k];
+      const double mean_s = sum_s / static_cast<double>(m_probe - trim_lo);
+      std::size_t n_fail = 0;
+      for (int fp : failed_p) n_fail += static_cast<std::size_t>(fp);
+      const bool good = (n_fail <= trim_lo) && (mean_s >= target_fid);
+      if (good) high_fidelity_h = h_curr;
+      if (direction == 0) {
+        direction = good ? 1 : -1;
+      } else if ((direction > 0 && !good) || (direction < 0 && good)) {
+        break;
+      }
+      const double next_h = std::clamp(h_curr * (direction > 0 ? 2.0 : 0.5), min_step, max_step_eff);
+      if (next_h == h_curr) break;
+      h_curr = next_h;
+    }
+    if (high_fidelity_h > 0.0) {
+      h_curr = high_fidelity_h;
+    } else {
+      h_curr = std::clamp(h_curr, min_step, max_step_eff);
+    }
+  }
+
+  const std::uint64_t probe_grad_total = sum_grad_evals() - grads_before_probe;
+
+  weftmc::FidelityDualAveraging dual(adapt_cfg);
+  if (w_total > 0) {
+    dual.reset(h_curr, max_step_eff);
+  }
+
+  std::vector<std::uint64_t> warmup_grads(n_c, 0);
+  std::vector<std::uint64_t> warmup_fails(n_c, 0);
+  std::vector<std::uint64_t> warmup_rejs(n_c, 0);
+  std::size_t pooled_metric_updates = 0;
+  std::size_t pooled_trees_used = 0;
+
+  // Stage 1-3: Synchronized cross-chain pooled ensemble warmup (w_total transitions/chain).
+  if (w_total > 0) {
+    const bool do_metric = (w_total >= 6);
+    const std::size_t w1 = do_metric ? std::max<std::size_t>(2, w_total / 5) : w_total;
+    const std::size_t w2 = do_metric ? std::max<std::size_t>(2, (3 * w_total) / 5) : 0;
+    const std::size_t w3 = do_metric ? (w_total - w1 - w2) : 0;
+
+    std::vector<weftmc::GroupedDiagonalMoments> chain_q_mom(n_c);
+    std::vector<weftmc::GroupedDiagonalMoments> chain_g_mom(n_c);
+    std::vector<double> step_fidelities(n_c, 0.0);
+
+    auto run_ensemble_warmup_step = [&](bool collect_moments, std::size_t depth_cap) {
+      weftmc::Options w_opts = base_opts;
+      w_opts.B = scales;
+      w_opts.step_size = h_curr;
+      w_opts.step_jitter = 0.0;
+      w_opts.max_depth = std::min<std::size_t>(base_opts.max_depth, depth_cap);
+
+      pool.parallel_dynamic(n_c, [&](std::size_t tid, std::size_t c) {
+        weftmc::Sampler w_samp(*samp_targets[tid], w_opts, features);
+        if (has_root[c]) w_samp.seed_cache(chain_root[c]);
+        try {
+          auto r = w_samp.draw(chain_q[c], chain_rng[c], collect_moments);
+          chain_q[c] = r.selected.q;
+          chain_root[c] = r.selected;
+          has_root[c] = true;
+          warmup_grads[c] += r.diagnostics.gradient_evaluations;
+          warmup_fails[c] += r.diagnostics.numerical_failures;
+          step_fidelities[c] = weftmc::fidelity_observation(r.diagnostics);
+          if (collect_moments &&
+              finite_nonneg_moments(r.moments.position, d) &&
+              finite_nonneg_moments(r.moments.gradient, d)) {
+            chain_q_mom[c].add(r.moments.position);
+            chain_g_mom[c].add(r.moments.gradient);
+          }
+        } catch (const std::runtime_error&) {
+          ++warmup_rejs[c];
+          step_fidelities[c] = 0.0;
+        }
+      });
+
+      double f_bar = 0.0;
+      if (n_c >= 20) {
+        std::vector<double> sf = step_fidelities;
+        std::sort(sf.begin(), sf.end());
+        const std::size_t trim = n_c / 20;
+        double s = 0.0;
+        for (std::size_t k = trim; k < n_c; ++k) s += sf[k];
+        f_bar = s / static_cast<double>(n_c - trim);
+      } else {
+        double s = 0.0;
+        for (std::size_t c = 0; c < n_c; ++c) s += step_fidelities[c];
+        f_bar = s / static_cast<double>(n_c);
+      }
+      f_bar = std::clamp(std::isfinite(f_bar) ? f_bar : 0.0, 0.0, 1.0);
+      h_curr = dual.update(f_bar);
+    };
+
+    const std::size_t depth_p1 = std::min<std::size_t>(base_opts.max_depth, 7);
+    const std::size_t depth_p23 = std::min<std::size_t>(base_opts.max_depth, 8);
+
+    for (std::size_t s = 0; s < w1; ++s) {
+      run_ensemble_warmup_step(false, depth_p1);
+    }
+
+    // Rescue catastrophically trapped warmup outlier chains (U_c > median(U) + max(25, 2*d))
+    // at the end of Phase 1 burn-in (strictly inside discarded warmup, before metric collection
+    // and frozen-kernel sampling; multimodal basins with comparable U are untouched).
+    if (n_c >= 8 && w2 + w3 >= 4) {
+      std::vector<double> u_vals;
+      std::vector<std::size_t> good_pool;
+      u_vals.reserve(n_c);
+      for (std::size_t c = 0; c < n_c; ++c) {
+        if (has_root[c] && std::isfinite(chain_root[c].U)) {
+          u_vals.push_back(chain_root[c].U);
+        }
+      }
+      if (u_vals.size() >= 4) {
+        std::sort(u_vals.begin(), u_vals.end());
+        const double u_med = u_vals[u_vals.size() / 2];
+        const double u_iqr = std::max(
+            1.0, u_vals[(3 * u_vals.size()) / 4] - u_vals[u_vals.size() / 4]);
+        const double u_cap = u_med + std::max(25.0, std::max(2.0 * static_cast<double>(d), 6.0 * u_iqr));
+        for (std::size_t c = 0; c < n_c; ++c) {
+          if (has_root[c] && std::isfinite(chain_root[c].U) && chain_root[c].U <= u_med + 2.0 * u_iqr) {
+            good_pool.push_back(c);
+          }
+        }
+        if (!good_pool.empty()) {
+          for (std::size_t c = 0; c < n_c; ++c) {
+            if (!has_root[c] || !std::isfinite(chain_root[c].U) || chain_root[c].U > u_cap) {
+              const std::size_t donor = good_pool[c % good_pool.size()];
+              chain_q[c] = chain_q[donor];
+              chain_root[c] = chain_root[donor];
+              has_root[c] = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (do_metric && w2 > 0) {
+      for (std::size_t s = 0; s < w2; ++s) {
+        run_ensemble_warmup_step(true, depth_p23);
+      }
+
+      std::vector<std::size_t> valid_chains;
+      std::vector<double> grad_scores;
+      valid_chains.reserve(n_c);
+      grad_scores.reserve(n_c);
+      for (std::size_t c = 0; c < n_c; ++c) {
+        if (chain_q_mom[c].count() == 0 || chain_g_mom[c].count() != chain_q_mom[c].count()) {
+          continue;
+        }
+        const weftmc::Vec gv = chain_g_mom[c].variance();
+        double gs = 0.0;
+        bool ok = true;
+        for (std::size_t j = 0; j < d; ++j) {
+          if (!std::isfinite(gv[j]) || gv[j] < 0.0) { ok = false; break; }
+          gs += std::log1p(gv[j]);
+        }
+        if (ok) {
+          valid_chains.push_back(c);
+          grad_scores.push_back(gs / static_cast<double>(d));
+        }
+      }
+
+      std::vector<bool> keep_chain(n_c, false);
+      if (valid_chains.size() >= 8) {
+        std::vector<double> sorted_gs = grad_scores;
+        std::sort(sorted_gs.begin(), sorted_gs.end());
+        const double med = sorted_gs[sorted_gs.size() / 2];
+        std::vector<double> abs_dev(sorted_gs.size());
+        for (std::size_t i = 0; i < sorted_gs.size(); ++i) {
+          abs_dev[i] = std::abs(sorted_gs[i] - med);
+        }
+        std::sort(abs_dev.begin(), abs_dev.end());
+        const double mad = std::max(1e-6, 1.4826 * abs_dev[abs_dev.size() / 2]);
+        const double cutoff = med + 6.0 * mad;
+        const std::size_t max_trim = std::max<std::size_t>(1, valid_chains.size() / 20);
+        std::vector<std::pair<double, std::size_t>> cand;
+        cand.reserve(valid_chains.size());
+        for (std::size_t i = 0; i < valid_chains.size(); ++i) {
+          cand.emplace_back(grad_scores[i], valid_chains[i]);
+        }
+        std::sort(cand.begin(), cand.end());
+        std::size_t trimmed = 0;
+        for (std::size_t idx = cand.size(); idx-- > 0;) {
+          if (trimmed < max_trim && cand[idx].first > cutoff) {
+            ++trimmed;
+          } else {
+            keep_chain[cand[idx].second] = true;
+          }
+        }
+      } else {
+        for (std::size_t c : valid_chains) keep_chain[c] = true;
+      }
+
+      weftmc::GroupedDiagonalMoments pooled_q, pooled_g;
+      for (std::size_t c = 0; c < n_c; ++c) {
+        if (!keep_chain[c]) continue;
+        const std::size_t cnt_c = chain_q_mom[c].count();
+        pooled_q.add({chain_q_mom[c].mean(), chain_q_mom[c].variance()});
+        pooled_g.add({chain_g_mom[c].mean(), chain_g_mom[c].variance()});
+        pooled_trees_used += cnt_c;
+      }
+
+      if (pooled_q.count() >= 2 && pooled_g.count() == pooled_q.count()) {
+        try {
+          weftmc::Vec next_scales = weftmc::adapted_diagonal(
+              pooled_q, pooled_g, reference_B, scales, adapt_cfg);
+          double expansion = 1.0;
+          for (std::size_t j = 0; j < d; ++j) {
+            expansion = std::max(expansion, next_scales[j] / scales[j]);
+          }
+          scales = std::move(next_scales);
+          ++pooled_metric_updates;
+          compute_shared_guard(pooled_q.mean());
+          max_step_eff = std::min(max_step_cfg, guard_bound);
+          const double h_rescaled = std::clamp(
+              dual.smoothed() / std::clamp(expansion, 0.5, 4.0),
+              min_step, max_step_eff);
+          h_curr = h_rescaled;
+          dual.reset(h_curr, max_step_eff);
+        } catch (...) {
+        }
+      }
+
+      for (std::size_t s = 0; s < w3; ++s) {
+        run_ensemble_warmup_step(false, depth_p23);
+      }
+    }
+
+    h_curr = std::clamp(dual.smoothed(), min_step, max_step_eff);
+  }
+
+  // Stage 4: Dynamic work-stealing retained sampling (zero barriers across chains).
+  weftmc::Options prod_opts = base_opts;
+  prod_opts.B = scales;
+  prod_opts.step_size = h_curr;
+  prod_opts.allow_memory_depth_reduction = false;
+
+  std::vector<std::string> chain_jsons(n_c);
+  std::vector<std::vector<double>> all_hamiltonians(n_c, std::vector<double>(n_s, NAN));
+  const std::uint64_t probe_share = probe_grad_total / n_c;
+
+  pool.parallel_dynamic(n_c, [&](std::size_t tid, std::size_t c) {
+    weftmc::Sampler prod_samp(*samp_targets[tid], prod_opts, features);
+    if (has_root[c]) prod_samp.seed_cache(chain_root[c]);
+
+    std::uint64_t ret_grads = 0, ret_fails = 0, cap_hits = 0;
+    double sum_depth = 0.0, sum_states = 0.0, sum_fid = 0.0;
+    double max_ebits = 0.0, sum_ekl = 0.0;
+
+    for (std::size_t s = 0; s < n_s; ++s) {
+      if (prod_opts.step_jitter > 0.0) {
+        const double hj = prod_opts.step_size * (1.0 - prod_opts.step_jitter * jitter_rng[c].uniform());
+        prod_samp.set_step_size(hj);
+      }
+      auto r = prod_samp.draw(chain_q[c], chain_rng[c], false);
+      chain_q[c] = r.selected.q;
+      const auto& dg = r.diagnostics;
+      ret_grads += dg.gradient_evaluations;
+      ret_fails += dg.numerical_failures;
+      if (dg.hit_max_depth) ++cap_hits;
+      sum_depth += static_cast<double>(dg.depth);
+      sum_states += static_cast<double>(dg.built_states);
+      sum_fid += weftmc::fidelity_observation(dg);
+      max_ebits = std::max(max_ebits, dg.energy_bits);
+      sum_ekl += dg.energy_kl_bits;
+      all_hamiltonians[c][s] = r.selected.U + 0.5 * weftmc::dot(r.selected.p, r.selected.p);
+
+      const weftmc::Vec phys_q = use_transport ? exec_plan->map->forward(chain_q[c]) : chain_q[c];
+      const double phys_u =
+          use_transport ? (r.selected.U + exec_plan->map->log_abs_det_jacobian(chain_q[c]))
+                        : r.selected.U;
+      std::memcpy(out_draws_3d + (c * n_s + s) * d, phys_q.data(), d * sizeof(double));
+      out_lp_2d[c * n_s + s] = -phys_u;
+    }
+
+    const double bfmi_c = compute_bfmi(all_hamiltonians[c]);
+    const double denom = static_cast<double>(n_s);
+    const std::uint64_t probe_c = probe_share + (c == 0 ? (probe_grad_total % n_c) : 0);
+
+    std::ostringstream cjs;
+    cjs << "{"
+        << "\"kernel\":\"ensemble_nuts\""
+        << ",\"transport_used\":" << (use_transport ? "true" : "false")
+        << ",\"transport_kind\":" << json_escape(use_transport ? exec_plan->map->kind() : "none")
+        << ",\"start_fallback\":" << (start_fallback[c] ? "true" : "false")
+        << ",\"final_step_size\":";
+    write_json_num(cjs, h_curr);
+    cjs << ",\"step_guard\":";
+    write_json_num(cjs, guard_bound);
+    cjs << ",\"effective_warmup\":" << w_total
+        << ",\"recovery_attempts\":0"
+        << ",\"warmup_rejections\":" << warmup_rejs[c]
+        << ",\"flagged\":false"
+        << ",\"flag_detail\":\"\""
+        << ",\"warmup_grad_evals\":" << (warmup_grads[c] + probe_c)
+        << ",\"retained_grad_evals\":" << ret_grads
+        << ",\"probe_grad_evals\":" << probe_c
+        << ",\"total_grad_calls\":" << (warmup_grads[c] + probe_c + ret_grads)
+        << ",\"total_lp_calls\":0"
+        << ",\"invalid_calls\":0"
+        << ",\"warmup_numerical_failures\":" << warmup_fails[c]
+        << ",\"retained_numerical_failures\":" << ret_fails
+        << ",\"depth_cap_hits\":" << cap_hits
+        << ",\"depth_cap_fraction\":";
+    write_json_num(cjs, static_cast<double>(cap_hits) / denom);
+    cjs << ",\"mean_tree_depth\":";
+    write_json_num(cjs, sum_depth / denom);
+    cjs << ",\"mean_built_states\":";
+    write_json_num(cjs, sum_states / denom);
+    cjs << ",\"mean_energy_fidelity\":";
+    write_json_num(cjs, sum_fid / denom);
+    cjs << ",\"max_energy_bits\":";
+    write_json_num(cjs, max_ebits);
+    cjs << ",\"mean_energy_kl_bits\":";
+    write_json_num(cjs, sum_ekl / denom);
+    cjs << ",\"bfmi\":";
+    write_json_num(cjs, bfmi_c);
+    cjs << "}";
+    chain_jsons[c] = cjs.str();
+  });
+
+  double ensemble_bfmi = NAN;
+  if (n_s >= 2) {
+    long double h_sum = 0.0L;
+    std::size_t h_cnt = 0;
+    for (std::size_t c = 0; c < n_c; ++c) {
+      for (std::size_t s = 0; s < n_s; ++s) {
+        if (std::isfinite(all_hamiltonians[c][s])) {
+          h_sum += static_cast<long double>(all_hamiltonians[c][s]);
+          ++h_cnt;
+        }
+      }
+    }
+    if (h_cnt >= 4) {
+      const long double h_mean = h_sum / static_cast<long double>(h_cnt);
+      long double h_var = 0.0L, dh_sq = 0.0L;
+      std::size_t dh_cnt = 0;
+      for (std::size_t c = 0; c < n_c; ++c) {
+        for (std::size_t s = 0; s < n_s; ++s) {
+          const double hs = all_hamiltonians[c][s];
+          if (std::isfinite(hs)) {
+            const long double d0 = static_cast<long double>(hs) - h_mean;
+            h_var += d0 * d0;
+          }
+          if (s > 0 && std::isfinite(hs) && std::isfinite(all_hamiltonians[c][s - 1])) {
+            const long double d1 =
+                static_cast<long double>(hs) - static_cast<long double>(all_hamiltonians[c][s - 1]);
+            dh_sq += d1 * d1;
+            ++dh_cnt;
+          }
+        }
+      }
+      if (h_var > 0.0L && dh_cnt > 0) {
+        ensemble_bfmi = static_cast<double>(
+            (dh_sq / static_cast<long double>(dh_cnt)) /
+            (h_var / static_cast<long double>(h_cnt)));
+      }
+    }
+  }
+
+  WeftEvalCounts total{0, 0, 0};
+  for (std::size_t t = 0; t < nt; ++t) {
+    if (phys_counts[t]) {
+      total.grad_calls += phys_counts[t]->grad_calls;
+      total.lp_calls += phys_counts[t]->lp_calls;
+      total.invalid_calls += phys_counts[t]->invalid_calls;
+    }
+  }
+  if (out_counts) *out_counts = total;
+
+  std::ostringstream js;
+  js << "{\"ensemble_warmup\":true"
+     << ",\"chains\":" << n_c
+     << ",\"warmup_steps\":" << w_total
+     << ",\"draws_per_chain\":" << n_s
+     << ",\"threads\":" << nt
+     << ",\"pooled_metric_updates\":" << pooled_metric_updates
+     << ",\"pooled_warmup_trees\":" << pooled_trees_used
+     << ",\"final_step_size\":";
+  write_json_num(js, h_curr);
+  js << ",\"step_guard\":";
+  write_json_num(js, guard_bound);
+  js << ",\"ensemble_bfmi\":";
+  write_json_num(js, ensemble_bfmi);
+  js << ",\"gradient_calls\":" << total.grad_calls
+     << ",\"lp_calls\":" << total.lp_calls
+     << ",\"invalid_evaluations\":" << total.invalid_calls
+     << ",\"nuts_chains\":[";
+  for (std::size_t c = 0; c < n_c; ++c) {
+    if (c > 0) js << ",";
+    js << chain_jsons[c];
+  }
+  js << "]}";
+  out_json = js.str();
+}
+
+} // namespace
+
+extern "C" {
+
+int weft_sample_ensemble_nuts_stan(const void* raw_plan,
+                                   int n_threads, const void* const* models,
+                                   void* density, void* score, void* release,
+                                   int sensitivity_density,
+                                   const double* initial_states,
+                                   const WeftEnsembleNutsConfig* cfg,
+                                   double* out_draws_3d,
+                                   double* out_lp_2d,
+                                   WeftEvalCounts* out_counts,
+                                   char* diag_json, std::size_t diag_cap,
+                                   char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && models != nullptr && cfg != nullptr,
+                    "null arguments in weft_sample_ensemble_nuts_stan");
+    const std::size_t d = plan->dimension;
+    const std::size_t nt = std::min<std::size_t>(
+        static_cast<std::size_t>(std::max(1, n_threads)),
+        static_cast<std::size_t>(std::max(1, cfg->chains)));
+    for (std::size_t t = 0; t < nt; ++t) {
+      weftmc::require(models[t] != nullptr, "null worker model in weft_sample_ensemble_nuts_stan");
+    }
+    auto getter = [&](std::size_t t) -> std::pair<std::unique_ptr<weftmc::Target>, WeftEvalCounts*> {
+      auto ptr = std::make_unique<BridgeStanCAbiTarget>(
+          models[t], density, score, release, static_cast<int>(d), sensitivity_density != 0);
+      WeftEvalCounts* cnt_ptr = &ptr->counts;
+      return {std::move(ptr), cnt_ptr};
+    };
+    std::string json_str;
+    run_ensemble_nuts_core(plan, nt, getter, initial_states, *cfg,
+                           out_draws_3d, out_lp_2d, out_counts, json_str);
+    copy_json_out(json_str, diag_json, diag_cap);
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  } catch (...) {
+    write_err(err, err_len, "unhandled C++ exception in weft_sample_ensemble_nuts_stan");
+    return 1;
+  }
+}
+
+int weft_sample_ensemble_nuts_callback(const void* raw_plan,
+                                       weft_eval_cb cb, void* ctx,
+                                       const double* initial_states,
+                                       const WeftEnsembleNutsConfig* cfg,
+                                       double* out_draws_3d,
+                                       double* out_lp_2d,
+                                       WeftEvalCounts* out_counts,
+                                       char* diag_json, std::size_t diag_cap,
+                                       char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && cfg != nullptr,
+                    "null arguments in weft_sample_ensemble_nuts_callback");
+    const std::size_t d = plan->dimension;
+    auto getter = [&](std::size_t) -> std::pair<std::unique_ptr<weftmc::Target>, WeftEvalCounts*> {
+      auto ptr = std::make_unique<CallbackCAbiTarget>(cb, ctx, static_cast<int>(d));
+      WeftEvalCounts* cnt_ptr = &ptr->counts;
+      return {std::move(ptr), cnt_ptr};
+    };
+    std::string json_str;
+    run_ensemble_nuts_core(plan, 1, getter, initial_states, *cfg,
+                           out_draws_3d, out_lp_2d, out_counts, json_str);
+    copy_json_out(json_str, diag_json, diag_cap);
+    return 0;
+  } catch (const CallbackFatalError& e) {
+    write_err(err, err_len, e.what());
+    return 2;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  } catch (...) {
+    write_err(err, err_len, "unhandled C++ exception in weft_sample_ensemble_nuts_callback");
     return 1;
   }
 }

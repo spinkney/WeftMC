@@ -611,6 +611,753 @@ public:
   }
 };
 
+constexpr double kSasSkewBound = 0.75;
+constexpr double kSasTailBound = 0.45;
+constexpr double kLikScaleBound = 8.0;
+
+struct NormalCrossingParameters {
+  Vec shift;      // [d]
+  Vec log_scale;  // [d]
+  Vec sas_skew;   // [d]
+  Vec sas_tail;   // [d]
+};
+
+struct ProjectiveBlowupParameters {
+  Vec parent_shift;       // [r]
+  Vec parent_log_scale;   // [r]
+  Vec parent_linear;      // [r*(r-1)/2]
+  Vec parent_shear;       // [r*(r-1)/2]
+  Vec parent_cond_scale;  // [r*(r-1)/2]
+  Vec parent_sas_skew;    // [r]
+  Vec parent_sas_tail;    // [r]
+  Vec fiber_shift;        // [m]
+  Vec fiber_log_scale;    // [m]
+  Vec fiber_linear;       // [m * r], row-major (i * r + k)
+  Vec fiber_cond_scale;   // [m * r], row-major (i * r + k)
+  Vec fiber_lik_log_scale;// [m]
+  Vec fiber_lik_anchor;   // [m]
+};
+
+namespace transport_detail {
+
+inline void bounded_sas_skew(double raw, double& g, double& deriv) {
+  const double t = std::tanh(raw / kSasSkewBound);
+  g = kSasSkewBound * t;
+  deriv = 1.0 - t * t;
+}
+
+inline void bounded_sas_tail(double raw, double& tau, double& deriv) {
+  const double t = std::tanh(raw / kSasTailBound);
+  tau = kSasTailBound * t;
+  deriv = 1.0 - t * t;
+}
+
+inline void bounded_lik_scale(double raw, double& ell_lik, double& deriv) {
+  const double t = std::tanh(raw / kLikScaleBound);
+  ell_lik = kLikScaleBound * t;
+  deriv = 1.0 - t * t;
+}
+
+inline double log_cosh_safe(double x) {
+  const double ax = std::abs(x);
+  if (ax < 20.0) return std::log(std::cosh(ax));
+  return ax + std::log1p(std::exp(-2.0 * ax)) - std::log(2.0);
+}
+
+struct Sas1D {
+  double psi = 0.0;
+  double dpsi_dz = 1.0;
+  double log_dpsi_dz = 0.0;
+  double d_log_dpsi_dz = 0.0;
+  double dpsi_dg = 0.0;
+  double dpsi_dtau = 0.0;
+  double d_log_dpsi_dg = 0.0;
+  double d_log_dpsi_dtau = 0.0;
+};
+
+inline Sas1D sas_eval_1d(double z, double g_tilde, double tau_tilde) {
+  // Split-tail asymmetric-exponent Sinh-Arcsinh diffeomorphism:
+  //   delta_+ = exp(tau + g), delta_- = exp(tau - g),
+  //   c0 = exp(tau) * cosh(g), c1 = exp(tau) * sinh(g),
+  //   theta(alpha) = c0 * alpha + c1 * (sqrt(1 + alpha^2) - 1),
+  //   psi(z) = sinh(theta(asinh(z))) / c0.
+  // Satisfies psi(0) = 0, psi'(0) = 1, psi(z) ~ +z^{delta_+} as z -> +inf,
+  // and psi(z) ~ -|z|^{delta_-} as z -> -inf, with closed-form quadratic inverse.
+  Sas1D out;
+  const double exp_tau = std::exp(tau_tilde);
+  const double cosh_g = std::cosh(g_tilde);
+  const double sinh_g = std::sinh(g_tilde);
+  const double tanh_g = std::tanh(g_tilde);
+  const double c0 = exp_tau * cosh_g;
+  const double c1 = exp_tau * sinh_g;
+
+  const double alpha = std::asinh(z);
+  const double r_z = std::hypot(1.0, z);
+  const double s_alpha = std::hypot(1.0, alpha);
+  const double s_alpha_m1 = (alpha * alpha) / (1.0 + s_alpha);
+  const double u_alpha = std::asinh(alpha);
+
+  const double theta = c0 * alpha + c1 * s_alpha_m1;
+  // c0 + c1 * (alpha / s_alpha) == exp(tau) * cosh(asinh(alpha) + g) / s_alpha > 0 (cancellation-free).
+  const double cosh_ug = std::cosh(u_alpha + g_tilde);
+  const double tanh_ug = std::tanh(u_alpha + g_tilde);
+  const double theta_alpha = exp_tau * cosh_ug / s_alpha;
+  const double theta_aa = c1 / (s_alpha * s_alpha * s_alpha);
+  const double theta_g = c1 * alpha + c0 * s_alpha_m1;
+
+  out.psi = std::sinh(theta) / c0;
+  out.log_dpsi_dz = log_cosh_safe(theta) + std::log(theta_alpha) - std::log(c0) - std::log(r_z);
+  out.dpsi_dz = std::exp(out.log_dpsi_dz);
+
+  const double tanh_th = std::tanh(theta);
+  const double cosh_th = std::cosh(theta);
+  out.d_log_dpsi_dz = (tanh_th * theta_alpha + theta_aa / theta_alpha) / r_z - z / (r_z * r_z);
+  out.dpsi_dg = (cosh_th * theta_g) / c0 - out.psi * tanh_g;
+  out.dpsi_dtau = (cosh_th * theta) / c0 - out.psi;
+  out.d_log_dpsi_dg = tanh_th * theta_g + tanh_ug - tanh_g;
+  out.d_log_dpsi_dtau = tanh_th * theta;
+  return out;
+}
+
+inline double sas_inv_1d(double w, double g_tilde, double tau_tilde) {
+  const double exp_tau = std::exp(tau_tilde);
+  const double c0 = exp_tau * std::cosh(g_tilde);
+  const double c1 = exp_tau * std::sinh(g_tilde);
+  const double D = exp_tau * exp_tau;
+  const double theta = std::asinh(c0 * w);
+  const double y = theta + c1;
+  const double disc_root = std::hypot(y, exp_tau);
+  double alpha = 0.0;
+  if (c1 * y > 0.0) {
+    alpha = (theta * (theta + 2.0 * c1)) / (c0 * y + c1 * disc_root);
+  } else {
+    alpha = (c0 * y - c1 * disc_root) / D;
+  }
+  double z = std::sinh(alpha);
+  const Sas1D s = sas_eval_1d(z, g_tilde, tau_tilde);
+  if (s.dpsi_dz > 1e-30 && std::isfinite(s.psi)) {
+    z -= (s.psi - w) / s.dpsi_dz;
+  }
+  return z;
+}
+
+inline std::size_t normal_crossing_parameter_count(std::size_t d) {
+  require(d > 0, "normal-crossing warp requires d > 0");
+  return 4 * d;
+}
+
+inline NormalCrossingParameters identity_normal_crossing_parameters(std::size_t d) {
+  return {Vec(d, 0.0), Vec(d, 0.0), Vec(d, 0.0), Vec(d, 0.0)};
+}
+
+inline NormalCrossingParameters unpack_normal_crossing(const Vec& values, std::size_t d) {
+  require(values.size() == normal_crossing_parameter_count(d),
+          "normal-crossing parameter dimension mismatch");
+  NormalCrossingParameters out;
+  out.shift.assign(values.begin(), values.begin() + d);
+  out.log_scale.assign(values.begin() + d, values.begin() + 2 * d);
+  out.sas_skew.assign(values.begin() + 2 * d, values.begin() + 3 * d);
+  out.sas_tail.assign(values.begin() + 3 * d, values.end());
+  return out;
+}
+
+inline Vec pack_normal_crossing(const NormalCrossingParameters& p) {
+  const std::size_t d = p.shift.size();
+  require(p.log_scale.size() == d && p.sas_skew.size() == d && p.sas_tail.size() == d,
+          "invalid normal-crossing parameter shapes");
+  Vec out;
+  out.reserve(4 * d);
+  for (const Vec* part : {&p.shift, &p.log_scale, &p.sas_skew, &p.sas_tail}) {
+    out.insert(out.end(), part->begin(), part->end());
+  }
+  finite(out, "normal-crossing parameters");
+  return out;
+}
+
+inline std::size_t projective_blowup_parameter_count_mr(std::size_t m, std::size_t r) {
+  require(r > 0 && m > 0, "projective blow-up transport requires r > 0 and m > 0");
+  const std::size_t low = lower_size(r);
+  return 4 * r + 3 * low + 4 * m + 2 * m * r;
+}
+
+inline ProjectiveBlowupParameters identity_projective_blowup_parameters_mr(std::size_t m, std::size_t r) {
+  require(r > 0 && m > 0, "projective blow-up transport requires r > 0 and m > 0");
+  const std::size_t low = lower_size(r);
+  const double raw_lik0 = 6.0;
+  double ell_lik0 = 0.0, dlik0 = 0.0;
+  bounded_lik_scale(raw_lik0, ell_lik0, dlik0);
+  const double ell0 = -0.5 * std::log1p(-std::exp(-2.0 * ell_lik0));
+  return {
+      Vec(r, 0.0), Vec(r, 0.0), Vec(low, 0.0), Vec(low, 0.0), Vec(low, 0.0),
+      Vec(r, 0.0), Vec(r, 0.0),
+      Vec(m, 0.0), Vec(m, ell0), Vec(m * r, 0.0), Vec(m * r, 0.0),
+      Vec(m, raw_lik0), Vec(m, 0.0),
+  };
+}
+
+inline ProjectiveBlowupParameters unpack_projective_blowup_mr(
+    const Vec& values, std::size_t m, std::size_t r) {
+  require(values.size() == projective_blowup_parameter_count_mr(m, r),
+          "projective blow-up parameter dimension mismatch");
+  const std::size_t low = lower_size(r);
+  ProjectiveBlowupParameters out;
+  std::size_t pos = 0;
+  auto slice = [&](std::size_t len) {
+    Vec v(values.begin() + pos, values.begin() + pos + len);
+    pos += len;
+    return v;
+  };
+  out.parent_shift = slice(r);
+  out.parent_log_scale = slice(r);
+  out.parent_linear = slice(low);
+  out.parent_shear = slice(low);
+  out.parent_cond_scale = slice(low);
+  out.parent_sas_skew = slice(r);
+  out.parent_sas_tail = slice(r);
+  out.fiber_shift = slice(m);
+  out.fiber_log_scale = slice(m);
+  out.fiber_linear = slice(m * r);
+  out.fiber_cond_scale = slice(m * r);
+  out.fiber_lik_log_scale = slice(m);
+  out.fiber_lik_anchor = slice(m);
+  return out;
+}
+
+inline Vec pack_projective_blowup(const ProjectiveBlowupParameters& p) {
+  Vec out;
+  for (const Vec* part : {
+           &p.parent_shift, &p.parent_log_scale, &p.parent_linear, &p.parent_shear,
+           &p.parent_cond_scale, &p.parent_sas_skew, &p.parent_sas_tail,
+           &p.fiber_shift, &p.fiber_log_scale, &p.fiber_linear, &p.fiber_cond_scale,
+           &p.fiber_lik_log_scale, &p.fiber_lik_anchor}) {
+    out.insert(out.end(), part->begin(), part->end());
+  }
+  finite(out, "projective blow-up parameters");
+  return out;
+}
+
+struct ProjectiveBlowupFrame {
+  Vec u;
+  std::vector<Sas1D> par_sas;
+  Vec par_g_deriv, par_t_deriv;
+  Vec tilde_a;
+  Vec par_ell, par_deriv;
+  Vec mu_pool, ell_lik, lik_deriv, w_lik;
+  Vec fib_ell, b_deriv;
+};
+
+inline ProjectiveBlowupFrame projective_blowup_inner(
+    const Vec& z, const std::vector<std::size_t>& parents,
+    const std::vector<std::size_t>& fibers,
+    const ProjectiveBlowupParameters& p) {
+  const std::size_t r = parents.size(), m = fibers.size();
+  ProjectiveBlowupFrame f;
+  f.u = z;
+  f.par_sas.resize(r);
+  f.par_g_deriv.resize(r);
+  f.par_t_deriv.resize(r);
+  f.tilde_a.resize(r);
+  f.par_ell.resize(r);
+  f.par_deriv.resize(r);
+  f.mu_pool.resize(m);
+  f.ell_lik.resize(m);
+  f.lik_deriv.resize(m);
+  f.w_lik.resize(m);
+  f.fib_ell.resize(m);
+  f.b_deriv.resize(m);
+
+  for (std::size_t k = 0; k < r; ++k) {
+    double gk = 0.0, tk = 0.0;
+    bounded_sas_skew(p.parent_sas_skew[k], gk, f.par_g_deriv[k]);
+    bounded_sas_tail(p.parent_sas_tail[k], tk, f.par_t_deriv[k]);
+    f.par_sas[k] = sas_eval_1d(z[parents[k]], gk, tk);
+    f.tilde_a[k] = f.par_sas[k].psi;
+  }
+
+  for (std::size_t k = 0; k < r; ++k) {
+    const double ak = f.tilde_a[k];
+    double raw = p.parent_log_scale[k], loc = p.parent_shift[k];
+    for (std::size_t j = 0; j < k; ++j) {
+      const double aj = f.tilde_a[j];
+      const auto idx = lower_index(k, j);
+      raw += p.parent_cond_scale[idx] * aj;
+      loc += p.parent_linear[idx] * aj + p.parent_shear[idx] * (aj * aj - 1.0);
+    }
+    bounded_log_scale(raw, f.par_ell[k], f.par_deriv[k]);
+    f.u[parents[k]] = loc + std::exp(f.par_ell[k]) * ak;
+  }
+
+  Vec tanh_half(r);
+  for (std::size_t k = 0; k < r; ++k) tanh_half[k] = 2.0 * std::tanh(0.5 * f.tilde_a[k]);
+
+  for (std::size_t i = 0; i < m; ++i) {
+    double ell_prior = p.fiber_log_scale[i];
+    double loc_pool = p.fiber_shift[i];
+    const std::size_t row = i * r;
+    for (std::size_t k = 0; k < r; ++k) {
+      ell_prior += p.fiber_cond_scale[row + k] * f.tilde_a[k];
+      loc_pool += p.fiber_linear[row + k] * tanh_half[k];
+    }
+    f.mu_pool[i] = loc_pool;
+    bounded_lik_scale(p.fiber_lik_log_scale[i], f.ell_lik[i], f.lik_deriv[i]);
+    const double two_delta = 2.0 * (ell_prior - f.ell_lik[i]);
+    const double w = (two_delta >= 0.0)
+        ? (1.0 / (1.0 + std::exp(-two_delta)))
+        : (std::exp(two_delta) / (1.0 + std::exp(two_delta)));
+    const double sp_neg = (two_delta >= 0.0)
+        ? std::log1p(std::exp(-two_delta))
+        : (-two_delta + std::log1p(std::exp(two_delta)));
+    f.w_lik[i] = w;
+    const double raw_cond = f.ell_lik[i] - 0.5 * sp_neg;
+    bounded_log_scale(raw_cond, f.fib_ell[i], f.b_deriv[i]);
+    const double mu_cond = (1.0 - w) * loc_pool + w * p.fiber_lik_anchor[i];
+    f.u[fibers[i]] = mu_cond + std::exp(f.fib_ell[i]) * z[fibers[i]];
+  }
+  finite(f.u, "projective blow-up affine coordinates");
+  return f;
+}
+
+}  // namespace transport_detail
+
+// O(d) Normal-Crossing Sinh-Arcsinh (SAS) marginal diffeomorphism capturing
+// asymmetric RLCT Log-Generalized-Gamma tails after coordinate whitening.
+class NormalCrossingWarp final : public TransportMap {
+  Vec mean_;
+  std::shared_ptr<const LowRankBasis> basis_;
+  NormalCrossingParameters parameters_;
+  double basis_log_determinant_ = 0.0;
+
+  void validate() {
+    const std::size_t d = mean_.size();
+    require(bool(basis_) && d > 0 && basis_->diagonal.size() == d,
+            "invalid normal-crossing affine base");
+    require(parameters_.shift.size() == d && parameters_.log_scale.size() == d &&
+                parameters_.sas_skew.size() == d && parameters_.sas_tail.size() == d,
+            "invalid normal-crossing parameter sizes");
+    finite(mean_, "normal-crossing mean");
+    finite(transport_detail::pack_normal_crossing(parameters_), "normal-crossing parameters");
+    basis_log_determinant_ = 0.0;
+    for (double val : basis_->diagonal) basis_log_determinant_ += std::log(val);
+    for (double val : basis_->multipliers) basis_log_determinant_ += std::log(val);
+    finite(basis_log_determinant_, "normal-crossing affine log determinant");
+  }
+
+public:
+  NormalCrossingWarp(Vec mean, std::shared_ptr<const LowRankBasis> basis,
+                     NormalCrossingParameters parameters)
+      : mean_(std::move(mean)), basis_(std::move(basis)),
+        parameters_(std::move(parameters)) {
+    validate();
+  }
+
+  NormalCrossingWarp(Vec mean, std::shared_ptr<const LowRankBasis> basis,
+                     const Vec& packed)
+      : mean_(std::move(mean)), basis_(std::move(basis)),
+        parameters_(transport_detail::unpack_normal_crossing(packed, mean_.size())) {
+    validate();
+  }
+
+  std::size_t dimension() const override { return mean_.size(); }
+  std::size_t rank() const override { return mean_.size(); }
+  const char* kind() const override { return "normal_crossing"; }
+  const Vec& mean() const override { return mean_; }
+  const LowRankBasis& basis() const override { return *basis_; }
+  const std::shared_ptr<const LowRankBasis>& basis_pointer() const { return basis_; }
+  const NormalCrossingParameters& parameters() const { return parameters_; }
+  double affine_log_abs_det_jacobian() const override { return basis_log_determinant_; }
+
+  Vec affine_coordinates(const Vec& z) const override {
+    const std::size_t d = dimension();
+    require(z.size() == d, "normal-crossing input dimension mismatch");
+    finite(z, "normal-crossing input");
+    Vec u(d);
+    for (std::size_t j = 0; j < d; ++j) {
+      double ell = 0.0, de = 0.0, g = 0.0, dg = 0.0, t = 0.0, dt = 0.0;
+      transport_detail::bounded_reduced_scale(parameters_.log_scale[j], ell, de);
+      transport_detail::bounded_sas_skew(parameters_.sas_skew[j], g, dg);
+      transport_detail::bounded_sas_tail(parameters_.sas_tail[j], t, dt);
+      const auto s = transport_detail::sas_eval_1d(z[j], g, t);
+      u[j] = parameters_.shift[j] + std::exp(ell) * s.psi;
+    }
+    finite(u, "normal-crossing affine coordinates");
+    return u;
+  }
+
+  Vec forward(const Vec& z) const override {
+    Vec u = affine_coordinates(z);
+    Vec q = basis_->apply(std::move(u));
+    for (std::size_t j = 0; j < q.size(); ++j) q[j] += mean_[j];
+    finite(q, "normal-crossing output");
+    return q;
+  }
+
+  Vec inverse(const Vec& q) const override {
+    const std::size_t d = dimension();
+    require(q.size() == d, "normal-crossing inverse dimension mismatch");
+    finite(q, "normal-crossing inverse input");
+    Vec u = q;
+    for (std::size_t j = 0; j < d; ++j) u[j] -= mean_[j];
+    u = basis_->apply(std::move(u), false, true);
+    Vec z(d);
+    for (std::size_t j = 0; j < d; ++j) {
+      double ell = 0.0, de = 0.0, g = 0.0, dg = 0.0, t = 0.0, dt = 0.0;
+      transport_detail::bounded_reduced_scale(parameters_.log_scale[j], ell, de);
+      transport_detail::bounded_sas_skew(parameters_.sas_skew[j], g, dg);
+      transport_detail::bounded_sas_tail(parameters_.sas_tail[j], t, dt);
+      const double w = (u[j] - parameters_.shift[j]) * std::exp(-ell);
+      z[j] = transport_detail::sas_inv_1d(w, g, t);
+    }
+    finite(z, "normal-crossing inverse");
+    return z;
+  }
+
+  double log_abs_det_jacobian(const Vec& z) const override {
+    const std::size_t d = dimension();
+    require(z.size() == d, "normal-crossing logdet dimension mismatch");
+    finite(z, "normal-crossing logdet input");
+    long double acc = basis_log_determinant_;
+    for (std::size_t j = 0; j < d; ++j) {
+      double ell = 0.0, de = 0.0, g = 0.0, dg = 0.0, t = 0.0, dt = 0.0;
+      transport_detail::bounded_reduced_scale(parameters_.log_scale[j], ell, de);
+      transport_detail::bounded_sas_skew(parameters_.sas_skew[j], g, dg);
+      transport_detail::bounded_sas_tail(parameters_.sas_tail[j], t, dt);
+      const auto s = transport_detail::sas_eval_1d(z[j], g, t);
+      acc += ell + s.log_dpsi_dz;
+    }
+    const double out = static_cast<double>(acc);
+    finite(out, "normal-crossing log determinant");
+    return out;
+  }
+
+  Vec pullback(const Vec& z, const Vec& physical_gradient) const override {
+    const std::size_t d = dimension();
+    require(z.size() == d && physical_gradient.size() == d,
+            "normal-crossing pullback dimension mismatch");
+    finite(z, "normal-crossing pullback z");
+    finite(physical_gradient, "normal-crossing pullback gradient");
+    Vec gamma = basis_->apply(physical_gradient, true);
+    for (std::size_t j = 0; j < d; ++j) {
+      double ell = 0.0, de = 0.0, g = 0.0, dg = 0.0, t = 0.0, dt = 0.0;
+      transport_detail::bounded_reduced_scale(parameters_.log_scale[j], ell, de);
+      transport_detail::bounded_sas_skew(parameters_.sas_skew[j], g, dg);
+      transport_detail::bounded_sas_tail(parameters_.sas_tail[j], t, dt);
+      const auto s = transport_detail::sas_eval_1d(z[j], g, t);
+      gamma[j] *= std::exp(ell) * s.dpsi_dz;
+    }
+    finite(gamma, "normal-crossing pullback");
+    return gamma;
+  }
+
+  Vec log_abs_det_gradient(const Vec& z) const override {
+    const std::size_t d = dimension();
+    require(z.size() == d, "normal-crossing logdet gradient dimension mismatch");
+    finite(z, "normal-crossing logdet gradient input");
+    Vec out(d);
+    for (std::size_t j = 0; j < d; ++j) {
+      double g = 0.0, dg = 0.0, t = 0.0, dt = 0.0;
+      transport_detail::bounded_sas_skew(parameters_.sas_skew[j], g, dg);
+      transport_detail::bounded_sas_tail(parameters_.sas_tail[j], t, dt);
+      out[j] = transport_detail::sas_eval_1d(z[j], g, t).d_log_dpsi_dz;
+    }
+    finite(out, "normal-crossing log determinant gradient");
+    return out;
+  }
+};
+
+// Two-chart projective blow-up hierarchical transport resolving both the tau -> 0
+// cone vertex pole and the tau -> inf likelihood-saturated fiber regime, with
+// Normal-Crossing SAS warps on parent coordinates.
+class ProjectiveBlowupTransport final : public TransportMap {
+  Vec mean_;
+  std::shared_ptr<const LowRankBasis> basis_;
+  std::vector<std::size_t> parents_, fibers_;
+  ProjectiveBlowupParameters parameters_;
+  double basis_log_determinant_ = 0.0;
+
+  void validate() {
+    const std::size_t d = mean_.size(), r = parents_.size(), m = fibers_.size();
+    require(bool(basis_) && d > 1 && basis_->diagonal.size() == d,
+            "invalid projective blow-up affine base");
+    require(r > 0 && r <= 16 && m > 0 && r + m <= d,
+            "invalid projective blow-up index partition");
+    std::vector<bool> seen(d, false);
+    for (auto idx : parents_) {
+      require(idx < d && !seen[idx], "duplicate/out-of-range projective parent");
+      seen[idx] = true;
+    }
+    for (auto idx : fibers_) {
+      require(idx < d && !seen[idx], "duplicate/out-of-range projective fiber");
+      seen[idx] = true;
+    }
+    const std::size_t low = transport_detail::lower_size(r);
+    require(parameters_.parent_shift.size() == r &&
+                parameters_.parent_log_scale.size() == r &&
+                parameters_.parent_linear.size() == low &&
+                parameters_.parent_shear.size() == low &&
+                parameters_.parent_cond_scale.size() == low &&
+                parameters_.parent_sas_skew.size() == r &&
+                parameters_.parent_sas_tail.size() == r &&
+                parameters_.fiber_shift.size() == m &&
+                parameters_.fiber_log_scale.size() == m &&
+                parameters_.fiber_linear.size() == m * r &&
+                parameters_.fiber_cond_scale.size() == m * r &&
+                parameters_.fiber_lik_log_scale.size() == m &&
+                parameters_.fiber_lik_anchor.size() == m,
+            "invalid projective blow-up parameter sizes");
+    finite(mean_, "projective blow-up mean");
+    finite(transport_detail::pack_projective_blowup(parameters_),
+           "projective blow-up parameters");
+    basis_log_determinant_ = 0.0;
+    for (double val : basis_->diagonal) basis_log_determinant_ += std::log(val);
+    for (double val : basis_->multipliers) basis_log_determinant_ += std::log(val);
+    finite(basis_log_determinant_, "projective blow-up affine log determinant");
+  }
+
+public:
+  ProjectiveBlowupTransport(Vec mean, std::shared_ptr<const LowRankBasis> basis,
+                            std::vector<std::size_t> parents, std::vector<std::size_t> fibers,
+                            ProjectiveBlowupParameters parameters)
+      : mean_(std::move(mean)), basis_(std::move(basis)),
+        parents_(std::move(parents)), fibers_(std::move(fibers)),
+        parameters_(std::move(parameters)) {
+    validate();
+  }
+
+  ProjectiveBlowupTransport(Vec mean, std::shared_ptr<const LowRankBasis> basis,
+                            std::vector<std::size_t> parents, std::vector<std::size_t> fibers,
+                            const Vec& packed)
+      : mean_(std::move(mean)), basis_(std::move(basis)),
+        parents_(std::move(parents)), fibers_(std::move(fibers)),
+        parameters_(transport_detail::unpack_projective_blowup_mr(
+            packed, fibers_.size(), parents_.size())) {
+    validate();
+  }
+
+  std::size_t dimension() const override { return mean_.size(); }
+  std::size_t rank() const override { return parents_.size(); }
+  const char* kind() const override { return "projective_blowup"; }
+  const Vec& mean() const override { return mean_; }
+  const LowRankBasis& basis() const override { return *basis_; }
+  const std::shared_ptr<const LowRankBasis>& basis_pointer() const { return basis_; }
+  const std::vector<std::size_t>& parents() const { return parents_; }
+  const std::vector<std::size_t>& fibers() const { return fibers_; }
+  const ProjectiveBlowupParameters& parameters() const { return parameters_; }
+  double affine_log_abs_det_jacobian() const override { return basis_log_determinant_; }
+
+  Vec affine_coordinates(const Vec& z) const override {
+    require(z.size() == dimension(), "projective blow-up input dimension mismatch");
+    finite(z, "projective blow-up input");
+    return transport_detail::projective_blowup_inner(z, parents_, fibers_, parameters_).u;
+  }
+
+  Vec forward(const Vec& z) const override {
+    Vec u = affine_coordinates(z);
+    Vec q = basis_->apply(std::move(u));
+    for (std::size_t j = 0; j < q.size(); ++j) q[j] += mean_[j];
+    finite(q, "projective blow-up output");
+    return q;
+  }
+
+  Vec inverse(const Vec& q) const override {
+    require(q.size() == dimension(), "projective blow-up inverse dimension mismatch");
+    finite(q, "projective blow-up inverse input");
+    Vec u = q;
+    for (std::size_t j = 0; j < u.size(); ++j) u[j] -= mean_[j];
+    u = basis_->apply(std::move(u), false, true);
+
+    const std::size_t r = parents_.size(), m = fibers_.size();
+    Vec z = u;
+    Vec tilde_a(r, 0.0);
+    for (std::size_t k = 0; k < r; ++k) {
+      double raw = parameters_.parent_log_scale[k];
+      double loc = parameters_.parent_shift[k];
+      for (std::size_t j = 0; j < k; ++j) {
+        const double aj = tilde_a[j];
+        const auto idx = transport_detail::lower_index(k, j);
+        raw += parameters_.parent_cond_scale[idx] * aj;
+        loc += parameters_.parent_linear[idx] * aj +
+               parameters_.parent_shear[idx] * (aj * aj - 1.0);
+      }
+      double ell = 0.0, deriv = 0.0;
+      transport_detail::bounded_log_scale(raw, ell, deriv);
+      tilde_a[k] = (u[parents_[k]] - loc) / std::exp(ell);
+      double gk = 0.0, dgk = 0.0, tk = 0.0, dtk = 0.0;
+      transport_detail::bounded_sas_skew(parameters_.parent_sas_skew[k], gk, dgk);
+      transport_detail::bounded_sas_tail(parameters_.parent_sas_tail[k], tk, dtk);
+      z[parents_[k]] = transport_detail::sas_inv_1d(tilde_a[k], gk, tk);
+      finite(z[parents_[k]], "projective blow-up inverse parent");
+    }
+
+    Vec tanh_half(r);
+    for (std::size_t k = 0; k < r; ++k) tanh_half[k] = 2.0 * std::tanh(0.5 * tilde_a[k]);
+
+    for (std::size_t i = 0; i < m; ++i) {
+      double ell_prior = parameters_.fiber_log_scale[i];
+      double loc_pool = parameters_.fiber_shift[i];
+      const std::size_t row = i * r;
+      for (std::size_t k = 0; k < r; ++k) {
+        ell_prior += parameters_.fiber_cond_scale[row + k] * tilde_a[k];
+        loc_pool += parameters_.fiber_linear[row + k] * tanh_half[k];
+      }
+      double ell_lik = 0.0, lik_deriv = 0.0;
+      transport_detail::bounded_lik_scale(parameters_.fiber_lik_log_scale[i], ell_lik, lik_deriv);
+      const double two_delta = 2.0 * (ell_prior - ell_lik);
+      const double w = (two_delta >= 0.0)
+          ? (1.0 / (1.0 + std::exp(-two_delta)))
+          : (std::exp(two_delta) / (1.0 + std::exp(two_delta)));
+      const double sp_neg = (two_delta >= 0.0)
+          ? std::log1p(std::exp(-two_delta))
+          : (-two_delta + std::log1p(std::exp(two_delta)));
+      double fib_ell = 0.0, b_deriv = 0.0;
+      transport_detail::bounded_log_scale(ell_lik - 0.5 * sp_neg, fib_ell, b_deriv);
+      const double mu_cond = (1.0 - w) * loc_pool + w * parameters_.fiber_lik_anchor[i];
+      z[fibers_[i]] = (u[fibers_[i]] - mu_cond) / std::exp(fib_ell);
+      finite(z[fibers_[i]], "projective blow-up inverse fiber");
+    }
+    finite(z, "projective blow-up inverse");
+    return z;
+  }
+
+  double log_abs_det_jacobian(const Vec& z) const override {
+    require(z.size() == dimension(), "projective blow-up logdet dimension mismatch");
+    finite(z, "projective blow-up logdet input");
+    const auto f = transport_detail::projective_blowup_inner(z, parents_, fibers_, parameters_);
+    double sas_sum = 0.0;
+    for (const auto& s : f.par_sas) sas_sum += s.log_dpsi_dz;
+    const double out = basis_log_determinant_ + sas_sum +
+                       transport_detail::sum(f.par_ell) + transport_detail::sum(f.fib_ell);
+    finite(out, "projective blow-up log determinant");
+    return out;
+  }
+
+  Vec pullback(const Vec& z, const Vec& physical_gradient) const override {
+    require(z.size() == dimension() && physical_gradient.size() == dimension(),
+            "projective blow-up pullback dimension mismatch");
+    finite(z, "projective blow-up pullback z");
+    finite(physical_gradient, "projective blow-up pullback gradient");
+    const auto f = transport_detail::projective_blowup_inner(z, parents_, fibers_, parameters_);
+    const Vec gamma = basis_->apply(physical_gradient, true);
+    const std::size_t r = parents_.size(), m = fibers_.size();
+    Vec out = gamma;
+
+    for (std::size_t i = 0; i < m; ++i) {
+      const std::size_t fi = fibers_[i];
+      out[fi] = std::exp(f.fib_ell[i]) * gamma[fi];
+    }
+
+    for (std::size_t j = 0; j < r; ++j) {
+      const std::size_t pj = parents_[j];
+      const double aj = f.tilde_a[j];
+      double sum_val = std::exp(f.par_ell[j]) * gamma[pj];
+      for (std::size_t k = j + 1; k < r; ++k) {
+        const std::size_t pk = parents_[k];
+        const auto idx = transport_detail::lower_index(k, j);
+        const double d_uk_d_aj =
+            parameters_.parent_linear[idx] +
+            2.0 * parameters_.parent_shear[idx] * aj +
+            std::exp(f.par_ell[k]) * f.tilde_a[k] * f.par_deriv[k] *
+                parameters_.parent_cond_scale[idx];
+        sum_val += gamma[pk] * d_uk_d_aj;
+      }
+      const double t_aj = std::tanh(0.5 * aj);
+      const double dt_aj = 1.0 - t_aj * t_aj;
+      for (std::size_t i = 0; i < m; ++i) {
+        const std::size_t fi = fibers_[i];
+        const std::size_t col = i * r + j;
+        const double w = f.w_lik[i];
+        const double one_m_w = 1.0 - w;
+        const double cij = parameters_.fiber_cond_scale[col];
+        const double d_ufi_d_aj =
+            one_m_w * parameters_.fiber_linear[col] * dt_aj +
+            (parameters_.fiber_lik_anchor[i] - f.mu_pool[i]) * (2.0 * w * one_m_w * cij) +
+            std::exp(f.fib_ell[i]) * z[fi] * f.b_deriv[i] * one_m_w * cij;
+        sum_val += gamma[fi] * d_ufi_d_aj;
+      }
+      out[pj] = f.par_sas[j].dpsi_dz * sum_val;
+    }
+    finite(out, "projective blow-up pullback");
+    return out;
+  }
+
+  Vec log_abs_det_gradient(const Vec& z) const override {
+    require(z.size() == dimension(), "projective blow-up logdet gradient dimension mismatch");
+    finite(z, "projective blow-up logdet gradient input");
+    const auto f = transport_detail::projective_blowup_inner(z, parents_, fibers_, parameters_);
+    const std::size_t r = parents_.size(), m = fibers_.size();
+    Vec out(dimension(), 0.0);
+    for (std::size_t j = 0; j < r; ++j) {
+      double g_aj = 0.0;
+      for (std::size_t k = j + 1; k < r; ++k) {
+        g_aj += f.par_deriv[k] * parameters_.parent_cond_scale[transport_detail::lower_index(k, j)];
+      }
+      for (std::size_t i = 0; i < m; ++i) {
+        g_aj += f.b_deriv[i] * (1.0 - f.w_lik[i]) * parameters_.fiber_cond_scale[i * r + j];
+      }
+      out[parents_[j]] = f.par_sas[j].dpsi_dz * g_aj + f.par_sas[j].d_log_dpsi_dz;
+    }
+    finite(out, "projective blow-up log determinant gradient");
+    return out;
+  }
+};
+
+// Exact composition T(z) = outer(inner(z)) of any two O(d*r) TransportMaps.
+class ComposedTransport final : public TransportMap {
+  std::shared_ptr<const TransportMap> outer_;
+  std::shared_ptr<const TransportMap> inner_;
+  std::string kind_;
+
+public:
+  ComposedTransport(std::shared_ptr<const TransportMap> outer,
+                    std::shared_ptr<const TransportMap> inner)
+      : outer_(std::move(outer)), inner_(std::move(inner)) {
+    require(bool(outer_) && bool(inner_) && outer_->dimension() == inner_->dimension(),
+            "invalid composed transport dimensions");
+    kind_ = std::string(outer_->kind()) + "+" + std::string(inner_->kind());
+  }
+
+  std::size_t dimension() const override { return outer_->dimension(); }
+  std::size_t rank() const override { return std::max(outer_->rank(), inner_->rank()); }
+  const char* kind() const override { return kind_.c_str(); }
+  const Vec& mean() const override { return outer_->mean(); }
+  const LowRankBasis& basis() const override { return outer_->basis(); }
+  double affine_log_abs_det_jacobian() const override { return outer_->affine_log_abs_det_jacobian(); }
+
+  Vec affine_coordinates(const Vec& z) const override {
+    return outer_->affine_coordinates(inner_->forward(z));
+  }
+
+  Vec forward(const Vec& z) const override {
+    return outer_->forward(inner_->forward(z));
+  }
+
+  Vec inverse(const Vec& q) const override {
+    return inner_->inverse(outer_->inverse(q));
+  }
+
+  double log_abs_det_jacobian(const Vec& z) const override {
+    const Vec w = inner_->forward(z);
+    const double out = outer_->log_abs_det_jacobian(w) + inner_->log_abs_det_jacobian(z);
+    finite(out, "composed transport log determinant");
+    return out;
+  }
+
+  Vec pullback(const Vec& z, const Vec& physical_gradient) const override {
+    const Vec w = inner_->forward(z);
+    const Vec g_w = outer_->pullback(w, physical_gradient);
+    return inner_->pullback(z, g_w);
+  }
+
+  Vec log_abs_det_gradient(const Vec& z) const override {
+    const Vec w = inner_->forward(z);
+    const Vec g_outer_w = outer_->log_abs_det_gradient(w);
+    Vec out = inner_->pullback(z, g_outer_w);
+    const Vec g_inner_z = inner_->log_abs_det_gradient(z);
+    for (std::size_t j = 0; j < out.size(); ++j) out[j] += g_inner_z[j];
+    finite(out, "composed transport log determinant gradient");
+    return out;
+  }
+};
+
 // Exact target in frozen transport coordinates.
 class TransportedTarget final : public Target {
   const Target& target_;

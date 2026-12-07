@@ -352,24 +352,41 @@ struct LowRankBasis {
     }
   }
   Vec marginal_scales()const {
-    Vec variance(diagonal.size(),1);
-    for(std::size_t k=0;k<directions.size();++k)for(std::size_t j=0;j<variance.size();++j)
-      variance[j]+=(multipliers[k]*multipliers[k]-1)*directions[k][j]*directions[k][j];
-    for(std::size_t j=0;j<variance.size();++j){require(variance[j]>0,"nonpositive basis variance");variance[j]=diagonal[j]*std::sqrt(variance[j]);}
+    const std::size_t d=diagonal.size();
+    Vec row_norm_sq(d,0.0),scaled_sq(d,0.0);
+    for(std::size_t k=0;k<directions.size();++k){
+      const double mk=multipliers[k];
+      for(std::size_t j=0;j<d;++j){
+        const double v=directions[k][j];
+        row_norm_sq[j]+=v*v;
+        scaled_sq[j]+=(mk*v)*(mk*v);
+      }
+    }
+    Vec variance(d,0.0);
+    for(std::size_t j=0;j<d;++j){
+      const double vf=std::max(0.0,1.0-row_norm_sq[j])+scaled_sq[j];
+      require(vf>0,"nonpositive basis variance");
+      variance[j]=diagonal[j]*std::sqrt(vf);
+    }
     return variance;
   }
   // Exact O(d*r) conditional scales: sigma_cond[j] = ||B0^{-1} e_j||_2^{-1} = ((B0^{-T} B0^{-1})_jj)^{-1/2}.
   Vec conditional_scales()const {
-    Vec precision_factor(diagonal.size(),1);
+    const std::size_t d=diagonal.size();
+    Vec row_norm_sq(d,0.0),inv_scaled_sq(d,0.0);
     for(std::size_t k=0;k<directions.size();++k){
-      const double inv_mult_sq=1/(multipliers[k]*multipliers[k])-1;
-      for(std::size_t j=0;j<precision_factor.size();++j)
-        precision_factor[j]+=inv_mult_sq*directions[k][j]*directions[k][j];
+      const double inv_mk=1.0/multipliers[k];
+      for(std::size_t j=0;j<d;++j){
+        const double v=directions[k][j];
+        row_norm_sq[j]+=v*v;
+        inv_scaled_sq[j]+=(inv_mk*v)*(inv_mk*v);
+      }
     }
-    Vec out(diagonal.size());
-    for(std::size_t j=0;j<out.size();++j){
-      require(precision_factor[j]>0,"nonpositive basis conditional precision");
-      out[j]=diagonal[j]/std::sqrt(precision_factor[j]);
+    Vec out(d);
+    for(std::size_t j=0;j<d;++j){
+      const double pf=std::max(0.0,1.0-row_norm_sq[j])+inv_scaled_sq[j];
+      require(pf>0,"nonpositive basis conditional precision");
+      out[j]=diagonal[j]/std::sqrt(pf);
     }
     return out;
   }

@@ -13,7 +13,7 @@ import numpy as np
 
 from .bridge import StanTarget
 from .reparam import reparameterize_stan
-from .sampler import sample
+from .sampler import SampleResult, sample
 from .vi import diagnose, fit_vi
 
 
@@ -34,11 +34,11 @@ def _json_clean(value):
 
 
 def _parse_threads_arg(raw: str) -> int | str:
-    if raw == "auto":
-        return "auto"
+    if raw in ("auto", "max"):
+        return raw
     val = int(raw)
     if val < 1:
-        raise ValueError("threads must be 'auto' or a positive integer")
+        raise ValueError("threads must be 'auto', 'max', or a positive integer")
     return val
 
 
@@ -102,10 +102,10 @@ def main(argv=None):
         subcommand_mode = raw_argv.pop(0)
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", type=Path, help="Compiled BridgeStan model library")
+    parser.add_argument("model", type=Path, help="Stan .stan source file or compiled BridgeStan library")
     parser.add_argument("--data", type=Path, help="Stan data JSON")
     parser.add_argument("--user-header", type=Path, help="External C++ USER_HEADER file (enables --allow-undefined)")
-    parser.add_argument("--out", type=Path, help="New NPZ output file")
+    parser.add_argument("--out", type=Path, help="Optional NPZ output file (prints posterior summary table if omitted)")
     parser.add_argument("--init", type=Path, help="JSON list of constrained initial values")
     parser.add_argument(
         "--mode",
@@ -177,8 +177,6 @@ def main(argv=None):
     ):
         parser.error("Invalid chain count, draw count, rank, warmup, or seed")
 
-    if args.out is None and not (args.mode == "vi" and args.insights is not None):
-        parser.error("--out is required unless running 'weftmc vi --insights'")
     if args.out is not None and args.out.exists():
         parser.error(f"Output already exists: {args.out}")
 
@@ -191,7 +189,11 @@ def main(argv=None):
 
     if args.mode == "vi":
         start_vec = initial_points(target, args, 1)[0] if args.init else None
-        eff_refine = "never" if (args.refine == "auto" and args.out is None) else args.refine
+        eff_refine = (
+            "never"
+            if (args.refine == "auto" and args.out is None and args.insights is not None)
+            else args.refine
+        )
         res = fit_vi(
             target,
             start=start_vec,
@@ -231,9 +233,24 @@ def main(argv=None):
             print(json.dumps(_json_clean(res.insights.to_dict()), indent=2, allow_nan=False))
         elif args.insights == "table":
             print(res.summary())
+        elif args.out is None:
+            print(res.summary().splitlines()[0])
+            print(res.format_posterior_table())
         return
 
-    starts = initial_points(target, args, args.chains)
+    if args.init is None and args.chains >= 16 and args.transport != "none":
+        starts = fit_vi(
+            target,
+            draws=max(args.chains * 4, 1024),
+            rank=args.rank,
+            threads=threads,
+            transport=args.transport,
+            refine="never",
+            seed=args.seed,
+        )
+    else:
+        starts = initial_points(target, args, args.chains)
+
     native, info = sample(
         target,
         starts,
@@ -260,35 +277,51 @@ def main(argv=None):
         )
         info["insights"] = insights_obj.to_dict()
 
-    parameters = target.transform(native)
     info.update(
         seed=args.seed,
         gradient_calls=target.score_calls,
         log_density_calls=target.lp_calls,
         invalid_pilot_evaluations=target.invalid_pilot,
     )
-    assert args.out is not None
-    args.out.parent.mkdir(exist_ok=True, parents=True)
-    with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
-        package = Path(tmp) / "draws.npz"
-        np.savez(
-            package,
-            unconstrained=native,
-            parameters=parameters,
-            initial=starts_arr,
-            parameter_names=np.array(target.model.param_names()),
-            diagnostics=json.dumps(_json_clean(info), allow_nan=False),
-        )
-        os.link(package, args.out)
-    if args.insights == "json" and insights_obj is not None:
-        print(json.dumps(_json_clean(insights_obj.to_dict()), indent=2, allow_nan=False))
+    if args.out is not None:
+        parameters = target.transform(native)
+        args.out.parent.mkdir(exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
+            package = Path(tmp) / "draws.npz"
+            np.savez(
+                package,
+                unconstrained=native,
+                parameters=parameters,
+                initial=starts_arr,
+                parameter_names=np.array(target.model.param_names()),
+                diagnostics=json.dumps(_json_clean(info), allow_nan=False),
+            )
+            os.link(package, args.out)
+        if args.insights == "json" and insights_obj is not None:
+            print(json.dumps(_json_clean(insights_obj.to_dict()), indent=2, allow_nan=False))
+        else:
+            print(
+                f"{args.out}  {args.chains} chains x {args.draws} retained draws "
+                f"({info['production_kernel']})"
+            )
+            if args.insights == "table" and insights_obj is not None:
+                print(insights_obj.summary())
     else:
-        print(
-            f"{args.out}  {args.chains} chains x {args.draws} retained draws "
-            f"({info['production_kernel']})"
-        )
-        if args.insights == "table" and insights_obj is not None:
-            print(insights_obj.summary())
+        if args.insights == "json" and insights_obj is not None:
+            print(json.dumps(_json_clean(insights_obj.to_dict()), indent=2, allow_nan=False))
+        else:
+            fit_res = SampleResult(
+                draws=target.transform(native, outputs=True, seed=args.seed),
+                unconstrained=native,
+                diagnostics=info,
+                wall_seconds=float(info.get("wall_seconds", 0.0)),
+                _stan_target=target,
+                _outputs=True,
+            )
+            print(fit_res.summary())
+            if args.insights == "table" and insights_obj is not None:
+                print()
+                print(insights_obj.summary())
 
 
 if __name__ == "__main__":

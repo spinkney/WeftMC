@@ -671,7 +671,10 @@ def _detect_nonlinear_couplings(
         ckind = str(specs[j].get("kind", "unknown"))
         mj = float(mean_vec[j])
         z_sds = float(abs(mj) / max(marg_sd[j], 1e-12))
-        if ckind == "logit_bounded" and abs(mj) >= 3.5 and z_sds >= 6.0 and (float(gauss_res[j]) >= 10.0 or psis_k_hat >= 0.5):
+        ridge_j = float(marg_sd[j] / max(cond_sd[j], 1e-12))
+        if ckind == "logit_bounded" and abs(mj) >= 3.5 and z_sds >= 6.0 and (
+            float(gauss_res[j]) >= 10.0 or psis_k_hat >= 0.5 or ridge_j >= 2.5
+        ):
             pinned_logit_indices.append(j)
 
     findings: list[NonlinearLinkFinding] = []
@@ -709,7 +712,11 @@ def _detect_nonlinear_couplings(
     for grp_label, ja, jb in pair_candidates:
         max_g = max(float(gauss_res[ja]), float(gauss_res[jb]))
         max_t = max(float(trans_res[ja]), float(trans_res[jb]))
-        if max_g < 1.0 or (psis_k_hat < 0.5 and max_t < 0.5):
+        max_ridge = max(
+            float(marg_sd[ja] / max(cond_sd[ja], 1e-12)),
+            float(marg_sd[jb] / max(cond_sd[jb], 1e-12)),
+        )
+        if max_ridge < 2.5 and (max_g < 1.0 or (psis_k_hat < 0.5 and max_t < 0.5)):
             continue
         theta_a = np.exp(np.clip(q_draws[:, ja], -40.0, 40.0))
         theta_b = np.exp(np.clip(q_draws[:, jb], -40.0, 40.0))
@@ -823,7 +830,8 @@ def _detect_nonlinear_couplings(
         )
         if not (is_logit or is_generic_extreme):
             continue
-        if abs(mj) < 3.5 or z_sds < 6.0 or (float(gauss_res[j]) < 10.0 and psis_k_hat < 0.5):
+        ridge_j = float(marg_sd[j] / max(cond_sd[j], 1e-12))
+        if abs(mj) < 3.5 or z_sds < 6.0 or (float(gauss_res[j]) < 10.0 and psis_k_hat < 0.5 and ridge_j < 2.5):
             continue
 
         pj = _format_stan_param(names[j])

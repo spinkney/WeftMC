@@ -16,11 +16,32 @@ To install `arviz-stats` for running the PosteriorDB benchmark and audit scripts
 
 ## Sample a Stan model
 
-Compile the five-component simplex example with a configured BridgeStan toolchain and sample four chains:
+Pass a `.stan` file, a compiled BridgeStan `_model.so`, or an inline Stan program string with a Python `dict` or `.json` data path to `fit_sr_vi` (zero-MCMC Singularity-Resolved WeftVI), `sample_ensemble` (`80 x 50` cross-chain pooled warmup), or `sample_stan` (`4 x 1,000` per-chain transport MCMC):
+
+```python
+from weftmc import fit_sr_vi, sample_ensemble, sample_stan
+
+# 1. Pure variational inference (SR-WeftVI: 0 s MCMC, refine="never")
+vi = fit_sr_vi("model.stan", data="data.json", draws=4000, threads=4)
+print(vi.format_posterior_table())
+vi_draws = vi.to_dict()  # {"mu": (4000,), "theta": (4000, J), ...}
+
+# 2. Massively-parallel short-chain MCMC (80 chains x 50 draws, ~20 pooled warmup steps)
+fit_80 = sample_ensemble("model.stan", data="data.json", chains=80, draws=50, threads="max")
+print(fit_80.summary())  # reports ESS, split R-hat, and 16x5 nested R-hat
+ens_draws = fit_80.to_dict()  # {"mu": (80, 50), "theta": (80, 50, J), ...}
+
+# 3. Standard 4-chain WeftMC (4 chains x 1,000 draws)
+fit_4 = sample_stan("model.stan", data="data.json", chains=4, draws=1000, threads=4)
+print(fit_4.summary())
+```
+
+From the command line (compiles `.stan` automatically with `STAN_THREADS=true`; omit `--out` to print the posterior summary table directly, or pass `--out draws.npz` to save draws):
 
 ```sh
-python -c "import bridgestan; bridgestan.compile_model('examples/simplex.stan')"
-weftmc examples/simplex_model.so --chains 4 --draws 2000 --seed 911 --out draws.npz
+weftmc vi examples/simplex.stan --draws 4000 --refine never --threads 4
+weftmc sample examples/simplex.stan --chains 80 --draws 50 --threads max
+weftmc sample examples/simplex.stan --chains 4 --draws 1000 --threads 4 --out draws.npz
 ```
 
 Pass `--data data.json` for models with data and `--init starts.json` (or `--init vi_draws.npz` from `weftmc vi`) to supply initial states. `StanTarget` accepts either a `.stan` source file (compiling automatically with `STAN_THREADS=true`) or a compiled `_model.so` library, and multi-chain Stan sampling runs chains concurrently across worker handles when `--threads > 1`. Optional flags select `--kernel {auto,mtm,nuts,gist}`, `--transport {auto,affine,woodbury,none}`, and `--start-policy {original,draw}`. The output `.npz` archive contains `unconstrained` and `parameters` arrays of shape `(chains, draws, dim)`, `parameter_names`, `initial`, and a JSON `diagnostics` record.

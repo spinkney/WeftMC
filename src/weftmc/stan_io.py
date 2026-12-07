@@ -5,11 +5,14 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 import csv
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 import numpy as np
+from scipy.special import ndtri
+from scipy.stats import rankdata
 
 
 _BLOCK_HEADER_RE = re.compile(
@@ -113,14 +116,23 @@ def resolve_stan_library(
     stanc_args: Sequence[str] | None = None,
     make_args: Sequence[str] | None = None,
 ) -> tuple[Path, Path | None]:
-    """Accept either a compiled BridgeStan shared library or a .stan file (auto-compiling if needed).
+    """Accept a compiled BridgeStan library, a .stan file, or an inline Stan source string.
 
     Sanitizes filenames containing spaces or parentheses (e.g. ``model (1).stan``) so GNU Make
-    and ``stanc3`` succeed cleanly. Returns ``(library_path, stan_source_path_or_None)``.
+    and ``stanc3`` succeed cleanly, and caches inline Stan strings under ``~/.cache/weftmc/stan_models``.
+    Returns ``(library_path, stan_source_path_or_None)``.
     """
-    p = Path(model_or_stan).expanduser().resolve()
-    if not p.exists():
-        raise FileNotFoundError(f"Stan model or library not found: {p}")
+    if isinstance(model_or_stan, str) and ("{" in model_or_stan or "\n" in model_or_stan):
+        sha16 = hashlib.sha256(model_or_stan.encode("utf-8")).hexdigest()[:16]
+        cache_dir = Path.home() / ".cache" / "weftmc" / "stan_models" / f"inline_{sha16}"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        p = cache_dir / f"inline_{sha16}.stan"
+        if not p.is_file() or p.read_text(encoding="utf-8") != model_or_stan:
+            p.write_text(model_or_stan, encoding="utf-8")
+    else:
+        p = Path(model_or_stan).expanduser().resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Stan model or library not found: {p}")
 
     if p.suffix in (".so", ".dylib", ".dll"):
         return p, find_companion_stan_file(p)
@@ -461,12 +473,138 @@ def discover_stan_schema(
     )
 
 
+def extract_structured_draws(schema: StanModelSchema, flat_draws: np.ndarray) -> dict[str, np.ndarray]:
+    """Reshape 2D ``(draws, P)`` or 3D ``(chains, draws, P)`` flat constrained columns into named Stan arrays."""
+    arr = np.asarray(flat_draws, dtype=np.float64)
+    if arr.ndim not in (2, 3):
+        raise ValueError("flat_draws must have shape (draws, params) or (chains, draws, params)")
+    lead_shape = arr.shape[:-1]
+    out: dict[str, np.ndarray] = {}
+    for var in schema.variables:
+        cols = arr[..., list(var.flat_indices)]
+        if var.shape == ():
+            out[var.name] = cols[..., 0]
+        else:
+            # Stan / BridgeStan flatten multi-dimensional variables in Fortran (column-major) order:
+            # theta.1.1, theta.2.1, ..., theta.1.2, theta.2.2 -> reshape(..., *var.shape, order="F")
+            expected = int(np.prod(var.shape))
+            if cols.shape[-1] == expected:
+                flat_lead = int(np.prod(lead_shape))
+                reshaped = np.reshape(cols.reshape(flat_lead, expected), (flat_lead, *var.shape), order="F")
+                out[var.name] = reshaped.reshape(*lead_shape, *var.shape)
+            else:
+                out[var.name] = cols
+    return out
+
+
+def _default_superchain_ids(n_chains: int) -> np.ndarray | None:
+    """Choose K in {16, 8, 4} equal-sized superchains of >= 2 subchains for nested R-hat when n_chains >= 16."""
+    if n_chains < 16:
+        return None
+    for k_super in (16, 8, 4):
+        if n_chains % k_super == 0 and (n_chains // k_super) >= 2:
+            return np.repeat(np.arange(k_super, dtype=np.int64), n_chains // k_super)
+    return None
+
+
+def _split_chains_2d(col_chains: np.ndarray) -> np.ndarray:
+    c, n = col_chains.shape
+    half = n // 2
+    if half < 2:
+        return col_chains
+    return np.vstack([col_chains[:, :half], col_chains[:, n - half :]])
+
+
+def _z_scale_2d(ary: np.ndarray) -> np.ndarray:
+    flat = ary.ravel()
+    s = len(flat)
+    ranks = rankdata(flat, method="average")
+    u = np.clip((ranks - 0.375) / (float(s) + 0.25), 1e-12, 1.0 - 1e-12)
+    return ndtri(u).reshape(ary.shape)
+
+
+def _numpy_rhat_split(ary_split_z: np.ndarray) -> float:
+    m, n = ary_split_z.shape
+    if m < 2 or n < 2:
+        return float("nan")
+    chain_means = np.mean(ary_split_z, axis=1)
+    chain_vars = np.var(ary_split_z, axis=1, ddof=1)
+    w = float(np.mean(chain_vars))
+    if w <= 0.0:
+        return 1.0
+    b_over_n = float(np.var(chain_means, ddof=1))
+    var_plus = ((n - 1.0) / n) * w + b_over_n
+    return float(np.sqrt(var_plus / w))
+
+
+def _numpy_rhat_nested_raw(ary: np.ndarray, superchain_ids: np.ndarray) -> float:
+    """Exact nested R-hat (Margossian, Hoffman, Sountris, Zhang & Carpenter 2024, Eq. 4-8)."""
+    _, n = ary.shape
+    superchains = np.unique(superchain_ids)
+    m_per = len(superchain_ids) // len(superchains)
+    chain_mean = np.mean(ary, axis=1)
+    chain_var = np.var(ary, axis=1, ddof=1) if n > 1 else np.zeros(len(ary))
+    super_mean = np.array([np.mean(chain_mean[superchain_ids == k]) for k in superchains])
+    b_within = (
+        np.zeros(len(superchains))
+        if m_per <= 1
+        else np.array([np.var(chain_mean[superchain_ids == k], ddof=1) for k in superchains])
+    )
+    w_within = (
+        np.zeros(len(superchains))
+        if n <= 1
+        else np.array([np.mean(chain_var[superchain_ids == k]) for k in superchains])
+    )
+    b_super = float(np.var(super_mean, ddof=1))
+    w_super = float(np.mean(w_within + b_within))
+    if w_super <= 0.0:
+        return 1.0
+    return float(np.sqrt(1.0 + b_super / w_super))
+
+
+def _numpy_ess_1d_chains(ary_split_z: np.ndarray) -> float:
+    """Geyer's initial positive sequence bulk/tail ESS on split rank-normalized chains."""
+    m, n = ary_split_z.shape
+    if m < 1 or n < 4:
+        return float(m * n)
+    chain_vars = np.var(ary_split_z, axis=1, ddof=1)
+    w = float(np.mean(chain_vars))
+    if w <= 1e-30:
+        return float(m * n)
+    b_over_n = float(np.var(np.mean(ary_split_z, axis=1), ddof=1)) if m > 1 else 0.0
+    var_plus = ((n - 1.0) / n) * w + b_over_n
+    centered = ary_split_z - np.mean(ary_split_z, axis=1, keepdims=True)
+    n_fft = 1 << int(np.ceil(np.log2(max(2 * n, 4))))
+    spec = np.fft.rfft(centered, n=n_fft, axis=1)
+    acov = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=1)[:, :n]
+    acov /= np.arange(n, 0, -1, dtype=np.float64)[None, :]
+    # Unbiased sample scaling (n / (n - 1)) on lag-0 matches ddof=1 variance
+    mean_acov = np.mean(acov, axis=0) * (float(n) / max(float(n - 1), 1.0))
+    rho_hat = 1.0 - (w - mean_acov) / max(var_plus, 1e-30)
+    max_pairs = n // 2
+    if max_pairs < 1:
+        return float(m * n)
+    p_sum = rho_hat[0 : 2 * max_pairs : 2] + rho_hat[1 : 2 * max_pairs : 2]
+    pos_pairs: list[float] = []
+    for val in p_sum:
+        if val <= 0.0:
+            break
+        pos_pairs.append(float(val))
+    for k in range(1, len(pos_pairs)):
+        if pos_pairs[k] > pos_pairs[k - 1]:
+            pos_pairs[k] = pos_pairs[k - 1]
+    tau_hat = -1.0 + 2.0 * sum(pos_pairs)
+    tau_hat = max(tau_hat, 1.0 / (1.0 + np.log10(max(m * n, 2))))
+    return float(min(m * n, (m * n) / tau_hat))
+
+
 def summarize_draws(
     draws: np.ndarray,
     names: Sequence[str],
     *,
     ci_prob: float = 0.89,
     psis_ess: float | None = None,
+    superchain_ids: Sequence[int] | None = None,
 ) -> list[dict]:
     """Compute posterior summary rows for 2D VI ``(draws, params)`` or 3D MCMC ``(chains, draws, params)``."""
     arr = np.asarray(draws, dtype=np.float64)
@@ -482,6 +620,12 @@ def summarize_draws(
     n_chains, n_draws, n_params = arr3.shape
     if len(names) != n_params:
         raise ValueError(f"Expected {n_params} parameter names, got {len(names)}")
+
+    eff_super = (
+        np.asarray(superchain_ids, dtype=np.int64)
+        if superchain_ids is not None
+        else (_default_superchain_ids(n_chains) if is_mcmc else None)
+    )
 
     alpha = 0.5 * (1.0 - float(ci_prob))
     q_lo, q_hi = alpha, 1.0 - alpha
@@ -503,22 +647,45 @@ def summarize_draws(
         ess_bulk: float | None = None
         ess_tail: float | None = None
         r_hat: float | None = None
+        r_hat_nested: float | None = None
         mcse_mean: float | None = None
         mcse_sd: float | None = None
 
-        if is_mcmc and az_stats is not None and n_draws >= 4:
+        if is_mcmc and n_draws >= 4:
             if float(np.ptp(col_flat)) == 0.0:
                 ess_bulk = float(n_chains * n_draws)
                 ess_tail = float(n_chains * n_draws)
                 r_hat = 1.0
+                r_hat_nested = 1.0 if eff_super is not None else None
                 mcse_mean = 0.0
                 mcse_sd = 0.0
-            else:
+            elif az_stats is not None:
                 ess_bulk = float(az_stats.ess(col_chains, method="bulk"))
                 ess_tail = float(az_stats.ess(col_chains, method="tail", prob=0.90))
                 r_hat = float(az_stats.rhat(col_chains))
+                if eff_super is not None:
+                    r_hat_nested = float(az_stats.rhat_nested(col_chains, superchain_ids=eff_super))
                 mcse_mean = float(az_stats.mcse(col_chains, method="mean"))
                 mcse_sd = float(az_stats.mcse(col_chains, method="sd"))
+            else:
+                split_c = _split_chains_2d(col_chains)
+                z_bulk = _z_scale_2d(split_c)
+                z_fold = _z_scale_2d(np.abs(split_c - np.median(split_c)))
+                ess_bulk = _numpy_ess_1d_chains(z_bulk)
+                q05, q95 = np.quantile(split_c, [0.05, 0.95])
+                ess_tail = min(
+                    _numpy_ess_1d_chains((split_c <= q05).astype(np.float64)),
+                    _numpy_ess_1d_chains((split_c >= q95).astype(np.float64)),
+                )
+                r_hat = max(_numpy_rhat_split(z_bulk), _numpy_rhat_split(z_fold))
+                if eff_super is not None:
+                    sup_split = np.hstack([eff_super, eff_super]) if len(split_c) == 2 * len(eff_super) else eff_super
+                    r_hat_nested = max(
+                        _numpy_rhat_nested_raw(z_bulk, sup_split),
+                        _numpy_rhat_nested_raw(z_fold, sup_split),
+                    )
+                mcse_mean = sd / np.sqrt(max(ess_bulk, 1.0))
+                mcse_sd = sd / np.sqrt(max(2.0 * (ess_bulk - 1.0), 1.0))
         elif psis_ess is not None and psis_ess > 1.0:
             eff_n = float(psis_ess)
             ess_bulk = eff_n
@@ -536,6 +703,7 @@ def summarize_draws(
                 "ess_bulk": ess_bulk,
                 "ess_tail": ess_tail,
                 "r_hat": r_hat,
+                "r_hat_nested": r_hat_nested,
                 "mcse_mean": mcse_mean,
                 "mcse_sd": mcse_sd,
             }
@@ -562,23 +730,30 @@ def format_summary_table(
         if include_mcmc_cols is not None
         else any(r.get("r_hat") is not None for r in rows)
     )
+    has_nested = has_mcmc and any(r.get("r_hat_nested") is not None for r in rows)
     width = max(max(len(str(r["name"])) for r in rows), 12)
     fmt = lambda v: f"{float(v):.{digits}g}" if v is not None and np.isfinite(v) else "    n/a"
 
     if has_mcmc:
+        nest_hdr = f" {'rhat_nest':>9}" if has_nested else ""
         header = (
             f"{'':<{width}} {'mean':>8} {'sd':>8} {lb_hdr:>8} {ub_hdr:>8} "
-            f"{'ess_bulk':>8} {'ess_tail':>8} {'r_hat':>6} {'mcse_mean':>9} {'mcse_sd':>8}"
+            f"{'ess_bulk':>8} {'ess_tail':>8} {'r_hat':>6}{nest_hdr} {'mcse_mean':>9} {'mcse_sd':>8}"
         )
         lines = [header]
         for r in rows:
             eb = f"{int(round(r['ess_bulk'])):d}" if r.get("ess_bulk") is not None and np.isfinite(r["ess_bulk"]) else "n/a"
             et = f"{int(round(r['ess_tail'])):d}" if r.get("ess_tail") is not None and np.isfinite(r["ess_tail"]) else "n/a"
             rh = f"{float(r['r_hat']):.3f}" if r.get("r_hat") is not None and np.isfinite(r["r_hat"]) else "  n/a"
+            rn = (
+                f" {float(r['r_hat_nested']):>9.3f}"
+                if has_nested and r.get("r_hat_nested") is not None and np.isfinite(r["r_hat_nested"])
+                else ("       n/a" if has_nested else "")
+            )
             lines.append(
                 f"{str(r['name']):<{width}} {fmt(r['mean']):>8} {fmt(r['sd']):>8} "
                 f"{fmt(r['eti_lb']):>8} {fmt(r['eti_ub']):>8} "
-                f"{eb:>8} {et:>8} {rh:>6} {fmt(r.get('mcse_mean')):>9} {fmt(r.get('mcse_sd')):>8}"
+                f"{eb:>8} {et:>8} {rh:>6}{rn} {fmt(r.get('mcse_mean')):>9} {fmt(r.get('mcse_sd')):>8}"
             )
         return "\n".join(lines)
 

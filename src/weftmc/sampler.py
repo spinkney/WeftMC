@@ -1,11 +1,14 @@
 """Per-chain variational transport with PSIS-gated multiple-try MH and NUTS."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import ctypes as ct
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import queue
+import time
 import numpy as np
 from scipy.special import gammaln
 
@@ -13,16 +16,18 @@ from .bridge import (
     NativePlan,
     PythonTargetAdapter,
     StanTarget,
+    WeftEnsembleNutsConfig,
     WeftEvalCounts,
     WeftGistConfig,
     WeftNutsConfig,
     WeftPrepareConfig,
     WeftWarmupRefitConfig,
+    coerce_stan_target,
     load_batch,
     load_kernel,
     resolve_threads,
 )
-from .psis import psis_diagnostics
+from .psis import psis_diagnostics, psis_smooth_weights
 
 LOG2PI = float(np.log(2.0 * np.pi))
 PSIS_DRAWS = 1024
@@ -577,6 +582,193 @@ def _run_mtm_chain(
     return out, float(accepted / draws)
 
 
+def _run_mtm_ensemble(
+    kernel_lib,
+    batch_lib,
+    backend,
+    is_stan: bool,
+    shared_plan: NativePlan,
+    starts: np.ndarray,
+    substreams: list,
+    warmup: int,
+    draws: int,
+    tries: int,
+    start_policy: str,
+    threads: int | str = "auto",
+) -> tuple[np.ndarray, list[float]]:
+    """Evaluate multi-chain MTM proposals in batched multi-threaded C++ passes on a shared NativePlan."""
+    n_chains, d = starts.shape
+    z_start = np.empty(d, dtype=np.float64)
+    q_start = np.empty(d, dtype=np.float64)
+    err = ct.create_string_buffer(2048)
+    rc = kernel_lib.weft_plan_get_starts(shared_plan.ptr, d, z_start, q_start, err, len(err))
+    if rc != 0:
+        raise FloatingPointError(err.value.decode("utf-8", errors="replace"))
+
+    if start_policy == "draw":
+        z0 = np.broadcast_to(z_start, (n_chains, d)).copy()
+    else:
+        z0 = shared_plan.inverse(starts)
+        radii = np.linalg.norm(z0, axis=1)
+        bad_r = ~np.isfinite(radii) | (radii > 6.0 * np.sqrt(max(d, 4)))
+        if np.any(bad_r):
+            z0[bad_r] = z_start
+
+    q0, lp0 = _evaluate_latent(kernel_lib, backend, is_stan, shared_plan, z0, threads=threads)
+    curr_ratios = lp0 - latent_mixture_logpdf(z0)
+    bad_init = ~np.isfinite(curr_ratios)
+    if np.any(bad_init):
+        q_fb, lp_fb = _evaluate_latent(
+            kernel_lib, backend, is_stan, shared_plan, z_start[None, :], threads=1
+        )
+        fb_ratio = float(lp_fb[0] - latent_mixture_logpdf(z_start[None, :])[0])
+        if not np.isfinite(fb_ratio):
+            raise FloatingPointError("Initial log importance ratio is nonfinite")
+        q0[bad_init] = q_fb[0]
+        curr_ratios[bad_init] = fb_ratio
+
+    rngs = [np.random.default_rng(_seed64(substreams[c][2])) for c in range(n_chains)]
+    state_q = q0.copy()
+    result = np.empty((n_chains, draws, d), dtype=np.float64)
+    accepted = np.zeros(n_chains, dtype=np.int64)
+    total_steps = warmup + draws
+
+    # Chunk across steps so total batch rows per C++ call stays cache-friendly (<= ~32k points).
+    chunk_steps = max(1, min(total_steps, max(32, 32768 // max(1, n_chains * tries))))
+    for begin in range(0, total_steps, chunk_steps):
+        n = min(chunk_steps, total_steps - begin)
+        per_chain = n * tries
+        z_batch = np.empty((n_chains * per_chain, d), dtype=np.float64)
+        for c in range(n_chains):
+            z_batch[c * per_chain : (c + 1) * per_chain] = latent_mixture_draw(rngs[c], per_chain, d)
+
+        q_batch, lp_batch = _evaluate_latent(
+            kernel_lib, backend, is_stan, shared_plan, z_batch, threads=threads
+        )
+        logq_batch = latent_mixture_logpdf(z_batch)
+        if np.isnan(lp_batch).any() or np.isposinf(lp_batch).any() or not np.isfinite(logq_batch).all():
+            raise FloatingPointError("A production density or proposal is numerically undefined")
+
+        all_ratios = lp_batch - logq_batch
+        first = max(0, warmup - begin)
+        for c in range(n_chains):
+            sl = slice(c * per_chain, (c + 1) * per_chain)
+            ratios_c = all_ratios[sl].reshape(n, tries)
+            q_cand_c = q_batch[sl]
+            index, chosen, others = trial_pool(rngs[c], ratios_c)
+            q_sel = q_cand_c[np.arange(n) * tries + index]
+            path = np.empty(n, dtype=np.int32)
+            batch_lib.select_path(
+                n,
+                float(curr_ratios[c]),
+                np.ascontiguousarray(chosen),
+                others,
+                -rngs[c].exponential(size=n),
+                path,
+            )
+            if first < n:
+                keep = path[first:]
+                result[c, begin + first - warmup : begin + n - warmup] = np.where(
+                    keep[:, None] >= 0, q_sel[keep], state_q[c]
+                )
+                accepted[c] += int(np.count_nonzero(keep == np.arange(first, n)))
+            if path[-1] >= 0:
+                state_q[c] = q_sel[path[-1]]
+                curr_ratios[c] = float(chosen[path[-1]])
+
+    return result, [float(a / draws) for a in accepted]
+
+
+def _run_ensemble_nuts(
+    kernel_lib,
+    backend,
+    is_stan: bool,
+    shared_plan: NativePlan,
+    starts: np.ndarray,
+    seed64: int,
+    warmup: int,
+    draws: int,
+    start_policy: str,
+    threads: int | str = "auto",
+) -> tuple[np.ndarray, dict]:
+    """Run C++17 cross-chain pooled ensemble warmup and dynamic work-stealing NUTS sampling."""
+    n_chains, d = starts.shape
+    cfg = WeftEnsembleNutsConfig(
+        seed=int(seed64),
+        chains=int(n_chains),
+        warmup=int(warmup),
+        draws_per_chain=int(draws),
+        max_depth=8 if d < 8 else 10,
+        min_size=4,
+        step_size=0.25,
+        gamma=0.0 if d <= 4096 else 0.5,
+        step_jitter=0.2,
+        target_fidelity=0.90,
+        start_policy=1 if start_policy == "draw" else 0,
+        step_guard=1,
+    )
+    out_3d = np.empty((n_chains, draws, d), dtype=np.float64)
+    out_lp = np.empty((n_chains, draws), dtype=np.float64)
+    counts = WeftEvalCounts()
+    diag_cap = max(262144, 2048 * n_chains)
+    diag_buf = ct.create_string_buffer(diag_cap)
+    err_buf = ct.create_string_buffer(4096)
+    starts_c = np.ascontiguousarray(starts, dtype=np.float64)
+
+    if is_stan:
+        n_req = min(n_chains, resolve_threads(threads))
+        eff_w, model_arr = (
+            backend.worker_models(n_req, need_grad=True)
+            if n_req > 1 and backend.supports_threads
+            else (1, None)
+        )
+        m = backend.model
+        if model_arr is None or eff_w <= 1:
+            eff_w = 1
+            model_arr = (ct.c_void_p * 1)(m.model)
+        rc = kernel_lib.weft_sample_ensemble_nuts_stan(
+            shared_plan.ptr,
+            eff_w,
+            model_arr,
+            m.stanlib.bs_log_density,
+            m.stanlib.bs_log_density_gradient,
+            m.stanlib.bs_free_error_msg,
+            int(bool(backend.sensitivity_density)),
+            starts_c.reshape(-1),
+            ct.byref(cfg),
+            out_3d.reshape(-1),
+            out_lp.reshape(-1),
+            ct.byref(counts),
+            diag_buf,
+            len(diag_buf),
+            err_buf,
+            len(err_buf),
+        )
+        backend.record_native_counts(counts)
+    else:
+        rc = kernel_lib.weft_sample_ensemble_nuts_callback(
+            shared_plan.ptr,
+            backend.callback,
+            None,
+            starts_c.reshape(-1),
+            ct.byref(cfg),
+            out_3d.reshape(-1),
+            out_lp.reshape(-1),
+            ct.byref(counts),
+            diag_buf,
+            len(diag_buf),
+            err_buf,
+            len(err_buf),
+        )
+        backend.record_native_counts(counts)
+        if rc == 2:
+            backend.reraise_if_fatal()
+
+    if rc != 0:
+        raise FloatingPointError(err_buf.value.decode("utf-8", errors="replace"))
+    return out_3d, json.loads(diag_buf.value.decode("utf-8"))
+
+
 def _parallel_stan_chains(backend, threads: int | str, n_chains: int, fn):
     """Execute per-chain C++ sampling/prep tasks concurrently across independent BridgeStan handles."""
     n_req = resolve_threads(threads)
@@ -624,10 +816,87 @@ def _parallel_stan_chains(backend, threads: int | str, n_chains: int, fn):
     return out
 
 
+def _eval_finite_grad_mask(target, x: np.ndarray) -> np.ndarray:
+    """Return boolean mask of rows in ``x`` with finite log density and gradient."""
+    try:
+        lp, grad = target.evaluate(x, score=True, strict=False)
+        lp_arr = np.asarray(lp, dtype=np.float64)
+        g_arr = np.asarray(grad, dtype=np.float64)
+        return np.isfinite(lp_arr) & np.all(np.isfinite(g_arr), axis=1)
+    except Exception:
+        mask = np.zeros(len(x), dtype=bool)
+        for i in range(len(x)):
+            try:
+                lp_i, g_i = target.evaluate(x[i : i + 1], score=True, strict=False)
+                mask[i] = bool(np.isfinite(lp_i[0]) and np.all(np.isfinite(g_i)))
+            except Exception:
+                mask[i] = False
+        return mask
+
+
+def _default_unconstrained_starts(target, count: int, seed: int) -> np.ndarray:
+    """Generate ``count`` dispersed unconstrained initial states with finite log density and gradient."""
+    if not hasattr(target, "dimension"):
+        raise ValueError("Pass starts=... or supply a target with a .dimension attribute")
+    dim = int(target.dimension)
+    if dim < 1:
+        raise ValueError("Target dimension must be positive")
+    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(0x494E4954,)))
+    found: list[np.ndarray] = []
+    for radius in (2.0, 0.5, 0.1, 0.01):
+        need = count - len(found)
+        if need <= 0:
+            break
+        batch_n = max(need * 4, 16)
+        cands = rng.uniform(-radius, radius, size=(batch_n, dim))
+        ok = _eval_finite_grad_mask(target, cands)
+        for row in cands[ok]:
+            found.append(np.ascontiguousarray(row, dtype=np.float64))
+            if len(found) == count:
+                return np.stack(found)
+    z0 = np.zeros((1, dim), dtype=np.float64)
+    if _eval_finite_grad_mask(target, z0)[0]:
+        while len(found) < count:
+            cand = z0 + (0.0 if not found else 1e-3) * rng.normal(size=(1, dim))
+            if _eval_finite_grad_mask(target, cand)[0]:
+                found.append(np.ascontiguousarray(cand[0], dtype=np.float64))
+            else:
+                found.append(np.ascontiguousarray(z0[0], dtype=np.float64))
+        return np.stack(found[:count])
+    raise ValueError("Could not find finite unconstrained initial states in [-2, 2]. Supply starts=...")
+
+
+def _ensure_finite_grad_starts(target, starts: np.ndarray, seed: int) -> np.ndarray:
+    """Replace any auto-selected starting row whose autodiff gradient is non-finite."""
+    ok = _eval_finite_grad_mask(target, starts)
+    if bool(np.all(ok)):
+        return starts
+    out = np.array(starts, dtype=np.float64, copy=True)
+    good = out[ok]
+    if len(good) == 0:
+        return _default_unconstrained_starts(target, len(out), seed)
+    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(0x46495853,)))
+    bad_idxs = np.where(~ok)[0]
+    for idx in bad_idxs:
+        base = good[int(idx) % len(good)]
+        replaced = False
+        for scale in (1e-2, 1e-3, 0.0):
+            cand = (base + scale * rng.normal(size=out.shape[1]))[None, :]
+            if _eval_finite_grad_mask(target, cand)[0]:
+                out[idx] = cand[0]
+                replaced = True
+                break
+        if not replaced:
+            out[idx] = base
+    return out
+
+
 def sample(
     target,
-    starts,
+    starts=None,
     *,
+    data: str | Path | Mapping | None = None,
+    user_header: str | Path | None = None,
     draws: int = 2000,
     warmup: int | None = None,
     chains: int | None = None,
@@ -638,18 +907,39 @@ def sample(
     threads: int | str = "auto",
     warmup_refit: bool = True,
     use_vi_plan: bool = True,
+    ensemble_warmup: bool | str = "auto",
     batch=None,
     _initial_plans: list[NativePlan] | None = None,
 ):
     """Return unconstrained posterior draws [chain, draw, coordinate] and diagnostics.
 
-    ``starts`` may be an ``(n_chains, dim)`` array of unconstrained initial states, a
-    ``VariationalResult`` returned by ``fit_vi``, or a path to a saved WeftVI ``.npz`` archive.
-    When warm-started from WeftVI with ``use_vi_plan=True`` (default), chains initialize at
-    distinct PSIS-SIR draws and inherit the Stein-IV Gaussian preconditioning chart before
-    running independent per-chain PSIS gating, Markov trajectory refitting, and sampling.
+    ``target`` may be a ``StanTarget``, a ``.stan`` file path, a compiled BridgeStan ``_model.so``
+    path, an inline Stan source string (with optional ``data=...``), or a custom Python target.
+    ``starts`` may be ``None`` (automatic initialization), an ``(n_chains, dim)`` array of
+    unconstrained initial states, a ``VariationalResult`` returned by ``fit_vi``, or a path to a
+    saved WeftVI ``.npz`` archive. When ``starts is None`` and ``chains >= 16`` (or
+    ``ensemble_warmup=True``), ``sample`` automatically fits a shared WeftVI chart and runs
+    cross-chain pooled ensemble warmup.
     """
-    from .vi import VariationalResult
+    from .vi import VariationalResult, fit_vi
+
+    t_compile0 = time.perf_counter()
+    was_coerced = isinstance(target, (str, Path))
+    target = coerce_stan_target(target, data=data, seed=seed, user_header=user_header)
+    compile_elapsed = (time.perf_counter() - t_compile0) if was_coerced else 0.0
+    t_sample0 = time.perf_counter()
+
+    if kernel not in ("auto", "mtm", "nuts", "gist"):
+        raise ValueError("kernel must be 'auto', 'mtm', 'nuts', or 'gist'")
+    if transport not in ("auto", "affine", "none", "woodbury"):
+        raise ValueError("transport must be 'auto', 'affine', 'woodbury', or 'none'")
+    if start_policy not in ("original", "draw"):
+        raise ValueError("start_policy must be 'original' or 'draw'")
+    if kernel == "mtm" and transport == "none":
+        raise ValueError("kernel='mtm' requires transport='auto', 'affine', or 'woodbury'")
+    if not (isinstance(ensemble_warmup, bool) or ensemble_warmup == "auto"):
+        raise ValueError("ensemble_warmup must be True, False, or 'auto'")
+    resolve_threads(threads)
 
     vi_source: VariationalResult | None = None
     if isinstance(starts, VariationalResult):
@@ -661,7 +951,35 @@ def sample(
 
     if vi_source is not None:
         eff_chains = 4 if chains is None else int(chains)
-        starts = vi_source.initial_points(eff_chains, seed=None)
+        if isinstance(chains, bool) or eff_chains < 1:
+            raise ValueError("chains must be a positive integer")
+        starts = _ensure_finite_grad_starts(
+            target, vi_source.initial_points(eff_chains, seed=None), seed
+        )
+    elif starts is None:
+        if chains is not None and (isinstance(chains, bool) or not isinstance(chains, (int, np.integer)) or int(chains) < 1):
+            raise ValueError("chains must be a positive integer")
+        eff_chains = 4 if chains is None else int(chains)
+        want_auto_vi = (ensemble_warmup is True) or (
+            ensemble_warmup == "auto"
+            and eff_chains >= 16
+            and use_vi_plan
+            and transport != "none"
+        )
+        if want_auto_vi:
+            vi_source = fit_vi(
+                target,
+                draws=max(eff_chains * 4, PSIS_DRAWS),
+                transport=transport,
+                threads=threads,
+                refine="never",
+                seed=seed,
+            )
+            starts = _ensure_finite_grad_starts(
+                target, vi_source.initial_points(eff_chains, seed=None), seed
+            )
+        else:
+            starts = _default_unconstrained_starts(target, eff_chains, seed)
     elif chains is not None:
         starts_tmp = np.asarray(starts, dtype=np.float64)
         if starts_tmp.ndim == 2 and len(starts_tmp) != int(chains):
@@ -682,19 +1000,15 @@ def sample(
     ):
         raise ValueError("Invalid starts, warmup, or draw counts")
 
-    if kernel not in ("auto", "mtm", "nuts", "gist"):
-        raise ValueError("kernel must be 'auto', 'mtm', 'nuts', or 'gist'")
-    if transport not in ("auto", "affine", "none", "woodbury"):
-        raise ValueError("transport must be 'auto', 'affine', 'woodbury', or 'none'")
-    if start_policy not in ("original", "draw"):
-        raise ValueError("start_policy must be 'original' or 'draw'")
-    if kernel == "mtm" and transport == "none":
-        raise ValueError("kernel='mtm' requires transport='auto', 'affine', or 'woodbury'")
-    resolve_threads(threads)
-
     n_chains, dim = starts.shape
     draws = int(draws)
     transport_mode = {"none": 0, "affine": 1, "auto": 2, "woodbury": 3}[transport]
+    use_ensemble = (ensemble_warmup is True) or (
+        ensemble_warmup == "auto"
+        and n_chains >= 16
+        and vi_source is not None
+        and use_vi_plan
+    )
 
     is_stan = isinstance(target, StanTarget)
     if is_stan:
@@ -718,8 +1032,216 @@ def sample(
     plans: list[NativePlan] = []
     owns_plan: list[bool] = []
     preparation_forced_nuts = False
+    ensemble_meta: dict | None = None
+    ensemble_psis_override: dict | None = None
     try:
-        if _initial_plans is not None:
+        if use_ensemble:
+            def _psis_rank(p: dict) -> tuple:
+                v_ok = bool(p.get("valid", False)) and np.isfinite(p.get("k_hat", float("inf")))
+                p_ok = (
+                    v_ok
+                    and float(p["k_hat"]) < PSIS_KHAT_THRESHOLD
+                    and float(p.get("ess_fraction", 0.0)) >= PSIS_ESS_THRESHOLD
+                )
+                kv = float(p["k_hat"]) if v_ok else 1e9
+                ef = float(p.get("ess_fraction", 0.0)) if v_ok else 0.0
+                return (1 if p_ok else 0, 1 if v_ok else 0, -kv, ef)
+
+            def _make_dispersed_starts(rng_d: np.random.Generator, count: int) -> np.ndarray:
+                out_s = np.empty((count, dim), dtype=np.float64)
+                for idx_s in range(count):
+                    placed = False
+                    for rad in (0.0 if idx_s == 0 else 2.0, 2.0, 0.5, 0.1, 0.01):
+                        cand = (
+                            np.zeros((1, dim), dtype=np.float64)
+                            if rad == 0.0
+                            else rng_d.uniform(-rad, rad, size=(1, dim))
+                        )
+                        lp_c, g_c = backend.evaluate(cand, score=True, strict=False)
+                        if np.isfinite(lp_c[0]) and np.all(np.isfinite(g_c)):
+                            out_s[idx_s] = cand[0]
+                            placed = True
+                            break
+                    if not placed:
+                        out_s[idx_s] = starts[idx_s % len(starts)]
+                return out_s
+
+            if _initial_plans is not None:
+                shared_plan = _initial_plans[0]
+                plans = [shared_plan] * n_chains
+                owns_plan = [False] * n_chains
+            elif transport_mode == 0:
+                shared_plan = _prepare_chain(
+                    kernel_lib, backend, is_stan, starts[0], _seed64(substreams[0][0]), 0
+                )
+                plans = [shared_plan] * n_chains
+                owns_plan = [True] + [False] * (n_chains - 1)
+            else:
+                if vi_source is None:
+                    from .vi import fit_vi as _fit_vi_shared
+
+                    vi_source = _fit_vi_shared(
+                        target,
+                        start=starts[0],
+                        draws=max(n_chains * 4, PSIS_DRAWS),
+                        transport=transport,
+                        threads=threads,
+                        refine="never",
+                        seed=seed,
+                    )
+
+                raw_vi_psis = (
+                    vi_source.diagnostics.get("primary_chart_psis")
+                    if isinstance(getattr(vi_source, "diagnostics", None), dict)
+                    and isinstance(vi_source.diagnostics.get("primary_chart_psis"), dict)
+                    else vi_source.psis
+                )
+                best_psis = dict(raw_vi_psis) if isinstance(raw_vi_psis, dict) else {"valid": False, "k_hat": float("inf"), "ess_fraction": 0.0}
+                best_rank = _psis_rank(best_psis)
+                vi_rw = vi_source.raw_log_ratios[np.isfinite(vi_source.raw_log_ratios)]
+                vi_elbo = float(np.mean(vi_rw)) if len(vi_rw) > 0 else -float("inf")
+                best_min_sd = (
+                    float(np.nanmin(vi_source.marginal_scales))
+                    if len(vi_source.marginal_scales) > 0 and np.any(np.isfinite(vi_source.marginal_scales))
+                    else 1.0
+                )
+                winning_scout: NativePlan | None = None
+                winning_starts: np.ndarray | None = None
+
+                # When Stein-IV VI fails the PSIS gate, run parallel entropy-regularized
+                # _prepare_chain scouts and select among charts near the top ELBO.
+                if best_rank[0] == 0:
+                    scout_rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(0x534354,)))
+                    n_scouts = min(4 if dim <= 64 else 2, n_chains)
+                    scout_inits = _make_dispersed_starts(scout_rng, n_scouts)
+                    scout_plans: list[NativePlan | None] = []
+                    if is_stan and n_scouts > 1:
+                        def _scout_task(s_idx: int, m_ptr, cnt: WeftEvalCounts):
+                            s_seed = _seed64(substreams[s_idx][0])
+                            try:
+                                return _prepare_chain(
+                                    kernel_lib,
+                                    backend,
+                                    True,
+                                    scout_inits[s_idx],
+                                    s_seed,
+                                    transport_mode,
+                                    model_ptr=m_ptr,
+                                    out_counts=cnt,
+                                )
+                            except FloatingPointError:
+                                return None
+
+                        scout_plans = _parallel_stan_chains(backend, threads, n_scouts, _scout_task)
+                    else:
+                        for s_idx in range(n_scouts):
+                            try:
+                                scout_plans.append(
+                                    _prepare_chain(
+                                        kernel_lib,
+                                        backend,
+                                        is_stan,
+                                        scout_inits[s_idx],
+                                        _seed64(substreams[s_idx][0]),
+                                        transport_mode,
+                                    )
+                                )
+                            except FloatingPointError:
+                                scout_plans.append(None)
+
+                    n_eval_s = max(PSIS_DRAWS, n_chains * 4)
+                    from .vi import _systematic_sir
+
+                    evaluated_scouts: list[tuple[int, NativePlan, float, tuple, dict, float, np.ndarray, np.ndarray]] = []
+                    max_elbo = vi_elbo
+                    for s_idx, sp in enumerate(scout_plans):
+                        if sp is None:
+                            continue
+                        try:
+                            z_s = latent_mixture_draw(scout_rng, n_eval_s, dim)
+                            q_s, lp_s = _evaluate_latent(
+                                kernel_lib, backend, is_stan, sp, z_s, threads=threads
+                            )
+                            lw_s = lp_s - latent_mixture_logpdf(z_s)
+                            lw_fin = lw_s[np.isfinite(lw_s)]
+                            if len(lw_fin) < 16:
+                                sp.close()
+                                continue
+                            elbo_s = float(np.mean(lw_fin))
+                            if elbo_s > max_elbo:
+                                max_elbo = elbo_s
+                            sm_lw, ps_s = psis_smooth_weights(lw_s)
+                            rk_s = _psis_rank(ps_s)
+                            finite_rows = np.all(np.isfinite(q_s), axis=1)
+                            sd_min_s = (
+                                float(np.min(np.std(q_s[finite_rows], axis=0)))
+                                if int(np.count_nonzero(finite_rows)) >= 8
+                                else 0.0
+                            )
+                            evaluated_scouts.append((s_idx, sp, elbo_s, rk_s, ps_s, sd_min_s, q_s, sm_lw))
+                        except FloatingPointError:
+                            sp.close()
+
+                    # Only consider candidate charts within 8 nats of the highest-ELBO basin
+                    # so a locally Gaussian flatland mode with lower evidence never beats the posterior mode.
+                    elbo_floor = max_elbo - 8.0 if np.isfinite(max_elbo) else -float("inf")
+                    if vi_elbo < elbo_floor:
+                        best_rank = (-1, -1, -1e9, 0.0)
+
+                    for s_idx, sp, elbo_s, rk_s, ps_s, sd_min_s, q_s, sm_lw in evaluated_scouts:
+                        if elbo_s >= elbo_floor and rk_s > best_rank:
+                            if winning_scout is not None:
+                                winning_scout.close()
+                            winning_scout = sp
+                            best_psis = ps_s
+                            best_rank = rk_s
+                            best_min_sd = sd_min_s
+                            sir_s = _systematic_sir(scout_rng, q_s, sm_lw, max(n_chains * 2, 128))
+                            uniq: list[np.ndarray] = []
+                            seen_b: set[bytes] = set()
+                            order_w = np.argsort(-np.where(np.isfinite(sm_lw), sm_lw, -np.inf))
+                            for cand_row in list(sir_s) + [q_s[int(i)] for i in order_w]:
+                                if np.all(np.isfinite(cand_row)):
+                                    kb = np.ascontiguousarray(cand_row, dtype=np.float64).tobytes()
+                                    if kb not in seen_b:
+                                        seen_b.add(kb)
+                                        uniq.append(np.ascontiguousarray(cand_row, dtype=np.float64))
+                                        if len(uniq) == n_chains:
+                                            break
+                            while len(uniq) < n_chains:
+                                base_r = uniq[len(uniq) % max(1, len(uniq))] if uniq else scout_inits[s_idx]
+                                uniq.append(np.ascontiguousarray(base_r + 1e-2 * scout_rng.normal(size=dim), dtype=np.float64))
+                            winning_starts = np.stack(uniq[:n_chains])
+                        else:
+                            sp.close()
+
+                # If even the best chart collapsed onto a boundary/funnel singularity (< 5e-4 SD with failed PSIS),
+                # fall back to dispersed unconstrained starts so chains aren't trapped in a 1e-5 basis.
+                if best_rank[0] == 0 and float(best_psis.get("k_hat", 99.0)) >= 0.70 and best_min_sd < 5e-4:
+                    if winning_scout is not None:
+                        winning_scout.close()
+                        winning_scout = None
+                    disp_rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(0x44495350,)))
+                    starts = _make_dispersed_starts(disp_rng, n_chains)
+                    shared_plan = _prepare_chain(
+                        kernel_lib, backend, is_stan, starts[0], _seed64(substreams[0][0]), 0
+                    )
+                    plans = [shared_plan] * n_chains
+                    owns_plan = [True] + [False] * (n_chains - 1)
+                    preparation_forced_nuts = True
+                elif winning_scout is not None:
+                    shared_plan = winning_scout
+                    if winning_starts is not None:
+                        starts = winning_starts
+                    plans = [shared_plan] * n_chains
+                    owns_plan = [True] + [False] * (n_chains - 1)
+                    ensemble_psis_override = best_psis
+                else:
+                    shared_plan = vi_source.to_plan()
+                    plans = [shared_plan] * n_chains
+                    owns_plan = [True] + [False] * (n_chains - 1)
+                    ensemble_psis_override = best_psis
+        elif _initial_plans is not None:
             if len(_initial_plans) != n_chains:
                 raise ValueError("_initial_plans length must match starts chain count")
             for p in _initial_plans:
@@ -797,11 +1319,33 @@ def sample(
         chain_burst_done = [0] * n_chains
 
         if kernel == "mtm" or (kernel == "auto" and transport_mode != 0 and not preparation_forced_nuts):
-            if vi_source is not None and use_vi_plan and isinstance(vi_source.psis, dict) and "k_hat" in vi_source.psis:
+            if use_ensemble and ensemble_psis_override is not None:
                 for _ in range(n_chains):
-                    diag1 = dict(vi_source.psis)
+                    diag1 = dict(ensemble_psis_override)
                     gate1_psis.append(diag1)
                     chain_psis.append(diag1)
+            elif vi_source is not None and (use_vi_plan or use_ensemble) and isinstance(vi_source.psis, dict) and "k_hat" in vi_source.psis:
+                src_psis = (
+                    vi_source.diagnostics.get("primary_chart_psis")
+                    if isinstance(getattr(vi_source, "diagnostics", None), dict)
+                    and isinstance(vi_source.diagnostics.get("primary_chart_psis"), dict)
+                    and "k_hat" in vi_source.diagnostics.get("primary_chart_psis", {})
+                    else vi_source.psis
+                )
+                for _ in range(n_chains):
+                    diag1 = dict(src_psis)
+                    gate1_psis.append(diag1)
+                    chain_psis.append(diag1)
+            elif use_ensemble:
+                psis_rng = np.random.default_rng(_seed64(substreams[0][1]))
+                z_psis = latent_mixture_draw(psis_rng, PSIS_DRAWS, dim)
+                _, lp_psis = _evaluate_latent(
+                    kernel_lib, backend, is_stan, plans[0], z_psis, threads=threads
+                )
+                diag1 = psis_diagnostics(lp_psis - latent_mixture_logpdf(z_psis))
+                for _ in range(n_chains):
+                    gate1_psis.append(dict(diag1))
+                    chain_psis.append(dict(diag1))
             else:
                 for c in range(n_chains):
                     psis_rng = np.random.default_rng(_seed64(substreams[c][1]))
@@ -834,6 +1378,7 @@ def sample(
         if (
             kernel == "auto"
             and warmup_refit
+            and not use_ensemble
             and not (vi_source is not None and use_vi_plan and dim > 64)
             and bool(chain_psis)
             and not gate1_passed
@@ -1018,27 +1563,44 @@ def sample(
         tries: int | None = None
 
         if selected_kernel == "variational_mtm":
-            actual_warmup = 128 if warmup is None else int(warmup)
+            default_mtm_warmup = 20 if use_ensemble else 128
+            actual_warmup = default_mtm_warmup if warmup is None else int(warmup)
             min_ess_frac = min((p["ess_fraction"] for p in chain_psis), default=0.0)
             tries = 1 if min_ess_frac >= 0.80 else (4 if min_ess_frac >= 0.35 else 8)
-            for c in range(n_chains):
-                sample_seed = _seed64(substreams[c][2])
-                chain_draws, acc = _run_mtm_chain(
+            if use_ensemble and n_chains > 1:
+                result, acceptance = _run_mtm_ensemble(
                     kernel_lib,
                     batch_lib,
                     backend,
                     is_stan,
-                    plans[c],
-                    chain_starts[c],
-                    sample_seed,
+                    plans[0],
+                    chain_starts,
+                    substreams,
                     actual_warmup,
                     draws,
                     tries,
                     start_policy,
                     threads=threads,
                 )
-                result[c] = chain_draws
-                acceptance.append(acc)
+            else:
+                for c in range(n_chains):
+                    sample_seed = _seed64(substreams[c][2])
+                    chain_draws, acc = _run_mtm_chain(
+                        kernel_lib,
+                        batch_lib,
+                        backend,
+                        is_stan,
+                        plans[c],
+                        chain_starts[c],
+                        sample_seed,
+                        actual_warmup,
+                        draws,
+                        tries,
+                        start_policy,
+                        threads=threads,
+                    )
+                    result[c] = chain_draws
+                    acceptance.append(acc)
         elif selected_kernel == "gist":
             actual_warmup = 400 if warmup is None else int(warmup)
             if is_stan:
@@ -1091,8 +1653,29 @@ def sample(
                     gist_chains.append(g_diag)
                     acceptance.append(float(g_diag.get("accept_rate", 0.0)))
         else:
-            actual_warmup = 500 if warmup is None else int(warmup)
-            if is_stan:
+            default_nuts_warmup = 20 if use_ensemble else 500
+            if use_ensemble and preparation_forced_nuts and dim >= 32:
+                # Cold-started fallback after singular VI collapse needs O(log/sqrt d) drift steps into typical set.
+                eff_ens_warmup = max(int(warmup or 20), min(80, 20 + dim // 5))
+            else:
+                eff_ens_warmup = default_nuts_warmup if warmup is None else int(warmup)
+            actual_warmup = eff_ens_warmup if use_ensemble else (default_nuts_warmup if warmup is None else int(warmup))
+            if use_ensemble:
+                ens_seed = _seed64(np.random.SeedSequence(seed, spawn_key=(0x454E53,)))
+                result, ensemble_meta = _run_ensemble_nuts(
+                    kernel_lib,
+                    backend,
+                    is_stan,
+                    plans[0],
+                    chain_starts,
+                    ens_seed,
+                    actual_warmup,
+                    draws,
+                    start_policy,
+                    threads=threads,
+                )
+                nuts_chains = list(ensemble_meta.get("nuts_chains", []))
+            elif is_stan:
                 def _nuts_task(c_idx: int, m_ptr, cnt: WeftEvalCounts):
                     rem_warmup = (
                         max(250, actual_warmup - chain_burst_done[c_idx])
@@ -1178,12 +1761,289 @@ def sample(
             "acceptance": acceptance,
             "nuts_chains": nuts_chains,
             "gist_chains": gist_chains,
+            "ensemble_warmup": bool(use_ensemble),
+            "ensemble_details": (
+                {k: v for k, v in ensemble_meta.items() if k != "nuts_chains"}
+                if ensemble_meta is not None
+                else None
+            ),
             "gradient_calls": int(backend.score_calls),
             "log_density_calls": int(backend.lp_calls),
             "invalid_pilot_evaluations": int(backend.invalid_pilot),
+            "wall_seconds": float(time.perf_counter() - t_sample0),
+            "compile_seconds": float(compile_elapsed),
         }
         return result, info
     finally:
         for p, owned in zip(plans, owns_plan):
             if owned:
                 p.close()
+
+
+@dataclass
+class SampleResult:
+    """Ergonomic MCMC posterior container with constrained Stan arrays, summaries, and nested R-hat."""
+
+    draws: np.ndarray
+    unconstrained: np.ndarray
+    diagnostics: dict
+    wall_seconds: float
+    _stan_target: StanTarget | None = None
+    _outputs: bool = True
+
+    def constrain(self, *, outputs: bool = True, seed: int = 1) -> np.ndarray:
+        """Return 3D ``(chains, draws, n_params)`` constrained Stan draws."""
+        if self._stan_target is None:
+            return self.draws
+        if bool(outputs) == bool(self._outputs):
+            return self.draws
+        if self._outputs and not outputs:
+            n_p = int(self._stan_target.model.param_num(include_tp=False, include_gq=False))
+            return self.draws[..., :n_p]
+        return self._stan_target.transform(self.unconstrained, outputs=outputs, seed=seed)
+
+    def parameter_labels(
+        self,
+        *,
+        outputs: bool | None = None,
+        coords: Mapping[str, Sequence[str]] | None = None,
+        dims: Mapping[str, Sequence[str]] | None = None,
+        one_based: bool = True,
+    ) -> list[str]:
+        """Return discovered parameter labels matching ``constrain(outputs=...)``."""
+        eff_out = self._outputs if outputs is None else bool(outputs)
+        if self._stan_target is None:
+            d = int(self.draws.shape[-1])
+            return [f"x[{j + (1 if one_based else 0)}]" for j in range(d)]
+        return self._stan_target.parameter_labels(
+            include_tp=eff_out,
+            include_gq=eff_out,
+            coords=coords,
+            dims=dims,
+            one_based=one_based,
+        )
+
+    def to_dict(self, *, outputs: bool | None = None) -> dict[str, np.ndarray]:
+        """Return named posterior draws shaped ``(chains, draws, *var_shape)``."""
+        eff_out = self._outputs if outputs is None else bool(outputs)
+        cache = getattr(self, "_draws_dict_cache", None)
+        if cache is None:
+            cache = {}
+            object.__setattr__(self, "_draws_dict_cache", cache)
+        if eff_out in cache:
+            return dict(cache[eff_out])
+
+        if self._stan_target is not None:
+            from .stan_io import extract_structured_draws
+
+            flat = self.constrain(outputs=eff_out)
+            schema = self._stan_target.schema(include_tp=eff_out, include_gq=eff_out)
+            structured = extract_structured_draws(schema, flat)
+        else:
+            labels = self.parameter_labels(outputs=eff_out)
+            structured = {lbl: self.draws[..., j] for j, lbl in enumerate(labels)}
+        cache[eff_out] = structured
+        return dict(structured)
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        """Look up a structured Stan variable's 3D draws by name (e.g. ``fit['theta']``)."""
+        return self.to_dict(outputs=self._outputs)[name]
+
+    def posterior_summary(
+        self,
+        *,
+        outputs: bool | None = None,
+        ci_prob: float = 0.89,
+        coords: Mapping[str, Sequence[str]] | None = None,
+        dims: Mapping[str, Sequence[str]] | None = None,
+        superchain_ids: Sequence[int] | None = None,
+    ) -> list[dict]:
+        """Compute posterior summary rows including ESS, split R-hat, and nested R-hat (when chains >= 16)."""
+        from .stan_io import summarize_draws
+
+        eff_out = self._outputs if outputs is None else bool(outputs)
+        arr = self.constrain(outputs=eff_out)
+        names = self.parameter_labels(outputs=eff_out, coords=coords, dims=dims)
+        return summarize_draws(arr, names, ci_prob=ci_prob, superchain_ids=superchain_ids)
+
+    def format_posterior_table(
+        self,
+        *,
+        outputs: bool | None = None,
+        prefixes: Sequence[str] | None = None,
+        ci_prob: float = 0.89,
+        digits: int = 3,
+        coords: Mapping[str, Sequence[str]] | None = None,
+        dims: Mapping[str, Sequence[str]] | None = None,
+        superchain_ids: Sequence[int] | None = None,
+    ) -> str:
+        """Format an aligned plain-text MCMC posterior summary table."""
+        from .stan_io import format_summary_table
+
+        rows = self.posterior_summary(
+            outputs=outputs,
+            ci_prob=ci_prob,
+            coords=coords,
+            dims=dims,
+            superchain_ids=superchain_ids,
+        )
+        if prefixes:
+            pfx = tuple(prefixes)
+            filtered = [r for r in rows if str(r["name"]).startswith(pfx)]
+            if filtered:
+                rows = filtered
+        return format_summary_table(rows, ci_prob=ci_prob, digits=digits, include_mcmc_cols=True)
+
+    def summary(
+        self,
+        *,
+        outputs: bool | None = None,
+        prefixes: Sequence[str] | None = None,
+        ci_prob: float = 0.89,
+        digits: int = 3,
+    ) -> str:
+        """Format a run header plus posterior summary table (with nested R-hat when chains >= 16)."""
+        n_c, n_d, _ = self.unconstrained.shape
+        kern = self.diagnostics.get("production_kernel", "nuts")
+        ens = bool(self.diagnostics.get("ensemble_warmup", False))
+        w_steps = self.diagnostics.get("warmup", 0)
+        grads = self.diagnostics.get("gradient_calls", 0)
+        header = (
+            f"SampleResult: {n_c} chains x {n_d} draws ({kern}, "
+            f"ensemble_warmup={ens}, warmup={w_steps}, "
+            f"grad_calls={grads}, wall={self.wall_seconds:.3f}s)"
+        )
+        table = self.format_posterior_table(
+            outputs=outputs,
+            prefixes=prefixes,
+            ci_prob=ci_prob,
+            digits=digits,
+        )
+        return f"{header}\n{table}"
+
+    def save_csv(
+        self,
+        path: str | Path,
+        *,
+        outputs: bool | None = None,
+        coords: Mapping[str, Sequence[str]] | None = None,
+        dims: Mapping[str, Sequence[str]] | None = None,
+    ) -> Path:
+        """Write constrained 3D draws with discovered labels to CSV."""
+        from .stan_io import write_draws_table_csv
+
+        eff_out = self._outputs if outputs is None else bool(outputs)
+        arr = self.constrain(outputs=eff_out)
+        names = self.parameter_labels(outputs=eff_out, coords=coords, dims=dims)
+        return write_draws_table_csv(path, names, arr)
+
+    def save_npz(
+        self,
+        path: str | Path,
+        *,
+        outputs: bool | None = None,
+        coords: Mapping[str, Sequence[str]] | None = None,
+        dims: Mapping[str, Sequence[str]] | None = None,
+    ) -> Path:
+        """Save unconstrained draws, constrained parameters/outputs, and diagnostics to NPZ."""
+        out_p = Path(path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        eff_out = self._outputs if outputs is None else bool(outputs)
+        con = self.constrain(outputs=eff_out)
+        payload: dict = {
+            "unconstrained": self.unconstrained,
+            "parameters": self.constrain(outputs=False) if self._stan_target is not None else con,
+            "outputs": con,
+            "parameter_names": np.array(self.parameter_labels(outputs=eff_out, coords=coords, dims=dims)),
+            "diagnostics": json.dumps(self.diagnostics, default=str),
+        }
+        np.savez(out_p, **payload)
+        return out_p
+
+
+def sample_stan(
+    target,
+    data: str | Path | Mapping | None = None,
+    *,
+    starts=None,
+    chains: int = 4,
+    draws: int = 1000,
+    warmup: int | None = None,
+    threads: int | str = "auto",
+    seed: int = 911,
+    kernel: str = "auto",
+    transport: str = "auto",
+    ensemble_warmup: bool | str = "auto",
+    outputs: bool = True,
+    user_header: str | Path | None = None,
+    **kwargs,
+) -> SampleResult:
+    """Compile (if needed) and sample a Stan model, returning a ``SampleResult`` with constrained draws."""
+    t_compile0 = time.perf_counter()
+    was_coerced = isinstance(target, (str, Path))
+    target_obj = coerce_stan_target(target, data=data, seed=seed, user_header=user_header)
+    compile_elapsed = (time.perf_counter() - t_compile0) if was_coerced else 0.0
+
+    t0 = time.perf_counter()
+    unc, info = sample(
+        target_obj,
+        starts,
+        draws=draws,
+        warmup=warmup,
+        chains=chains,
+        seed=seed,
+        kernel=kernel,
+        transport=transport,
+        threads=threads,
+        ensemble_warmup=ensemble_warmup,
+        **kwargs,
+    )
+    is_stan = isinstance(target_obj, StanTarget)
+    con = target_obj.transform(unc, outputs=outputs, seed=seed) if is_stan else unc.copy()
+    elapsed = time.perf_counter() - t0
+    info = dict(info)
+    info["wall_seconds"] = float(elapsed)
+    info["compile_seconds"] = float(compile_elapsed)
+    return SampleResult(
+        draws=con,
+        unconstrained=unc,
+        diagnostics=info,
+        wall_seconds=float(elapsed),
+        _stan_target=target_obj if is_stan else None,
+        _outputs=bool(outputs),
+    )
+
+
+def sample_ensemble(
+    target,
+    data: str | Path | Mapping | None = None,
+    *,
+    starts=None,
+    chains: int = 80,
+    draws: int = 50,
+    warmup: int | None = None,
+    threads: int | str = "max",
+    seed: int = 911,
+    kernel: str = "auto",
+    transport: str = "auto",
+    outputs: bool = True,
+    user_header: str | Path | None = None,
+    **kwargs,
+) -> SampleResult:
+    """Run WeftMC cross-chain pooled ensemble warmup (default 80 chains x 50 draws, ~20 warmup steps)."""
+    return sample_stan(
+        target,
+        data=data,
+        starts=starts,
+        chains=chains,
+        draws=draws,
+        warmup=warmup,
+        threads=threads,
+        seed=seed,
+        kernel=kernel,
+        transport=transport,
+        ensemble_warmup=True,
+        outputs=outputs,
+        user_header=user_header,
+        **kwargs,
+    )
