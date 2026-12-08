@@ -203,6 +203,9 @@ def main(argv=None):
             transport=args.transport,
             refine=eff_refine,
             seed=args.seed,
+            # The table and summary printed below carry the same verdict; --insights without --out
+            # prints no draws at all.
+            warn_unreliable=False,
         )
         if args.out is not None:
             parameters = res.constrain()
@@ -229,6 +232,9 @@ def main(argv=None):
                     f"{args.out}  {args.draws} {draw_kind} "
                     f"(stein_iv, k_hat={k_txt}, threads={res.diagnostics['threads']})"
                 )
+            saved_message = res.reliability()["message"]
+            if saved_message:
+                print(f"WARNING: {saved_message}", file=sys.stderr)
         if args.insights == "json":
             print(json.dumps(_json_clean(res.insights.to_dict()), indent=2, allow_nan=False))
         elif args.insights == "table":
@@ -247,6 +253,7 @@ def main(argv=None):
             transport=args.transport,
             refine="never",
             seed=args.seed,
+            warn_unreliable=False,
         )
     else:
         starts = initial_points(target, args, args.chains)

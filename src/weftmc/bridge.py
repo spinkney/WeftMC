@@ -139,6 +139,7 @@ class WeftViRefineConfig(ct.Structure):
         ("max_depth", I),
         ("target_fidelity", ct.c_double),
         ("recovery_windows", I),
+        ("diagonal_frame", I),
     ]
 
 

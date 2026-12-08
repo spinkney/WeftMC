@@ -1,6 +1,6 @@
 # WeftMC benchmarks against CmdStan 2.40.0
 
-This directory evaluates WeftMC on PosteriorDB models against three CmdStan 2.40.0 baselines under single-threaded execution (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `STAN_NUM_THREADS=1`):
+This directory evaluates WeftMC on PosteriorDB models against three CmdStan 2.40.0 baselines under single-threaded execution (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `STAN_NUM_THREADS=1`). Both the CmdStan executable and the BridgeStan library are compiled with default flags (no `STAN_THREADS`), so the two arms pay the same cost per gradient, and the WeftMC arm calls `sample(..., threads=1)`:
 
 1. **`stan_dense` (primary baseline):** CmdStan NUTS with `metric=dense_e`, `num_warmup=1000`, `num_samples=2000`, `delta=0.8`, `max_depth=10`.
 2. **`stan_pathfinder_dense`:** CmdStan multi-path Pathfinder (`num_paths=4`, `num_draws=1000`, `num_psis_draws=1000`, `psis_resample=1`), whose unconstrained sample covariance and draws initialize a 4-chain `metric=dense_e` NUTS run with `num_warmup=500`, `num_samples=2000`. Both Pathfinder and NUTS runtime and model evaluations are charged to this arm.
@@ -20,7 +20,7 @@ Each run executes four serial chains of 2,000 retained draws per seed across two
 - rank-normalized $\widehat R \le 1.01$,
 - rank-based bulk ESS $\ge 400$ and tail ESS $\ge 400$,
 - first and second posterior moments within four combined Monte Carlo standard errors of the reference moments, and
-- sampler health checks: zero divergences, tree-depth cap hits $\le 1$%, and E-BFMI $\ge 0.30$ for CmdStan NUTS; unflagged warmup readiness, depth-cap hits $\le 1$%, and E-BFMI $\ge 0.30$ when WeftMC selects `nuts`.
+- sampler health checks: zero divergences, tree-depth cap hits $\le 1$%, and E-BFMI $\ge 0.30$ for CmdStan NUTS; unflagged warmup readiness, zero retained reflected leapfrog steps (`retained_numerical_failures`, the non-finite subset of CmdStan's divergences), depth-cap hits $\le 1$%, and E-BFMI $\ge 0.30$ when WeftMC selects `nuts`.
 
 Because `variational_mtm` evaluates density-only proposals after gradient-based variational transport fitting whereas `nuts` and CmdStan NUTS evaluate gradients at every trajectory step, reports record three efficiency measures side by side and stratify WeftMC summaries by `production_kernel`:
 
@@ -29,6 +29,8 @@ Because `variational_mtm` evaluates density-only proposals after gradient-based 
 - **`ESS/grad`:** minimum ESS divided by full gradient calls across initialization, fitting, warmup, and retained sampling.
 
 ## Holdout evaluation results (CmdStan 2.40.0)
+
+The results below and the records in `evidence/` were produced before two protocol changes: the BridgeStan library was built with `STAN_THREADS=true` (slower per gradient single-threaded), and reflected leapfrog steps did not count against the WeftMC arm. The stored evidence does not record reflected-step counts, so qualification under the current rule, and timings under the current build, need a rerun of `--panel holdout`.
 
 Executing the six staged PosteriorDB holdout models once after freezing sampler development (`--panel holdout`, two seeds of four 2,000-draw chains per arm, 384,000 total retained draws audited in [evidence/holdout-audit.json](evidence/holdout-audit.json) and 156 CmdStan replays counted in [evidence/holdout-efficiency.json](evidence/holdout-efficiency.json)) gave:
 

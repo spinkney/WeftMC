@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import re
 
@@ -206,6 +207,28 @@ def _iter_dist_calls(model_clean: str, dist: str) -> list[tuple[str, list[str], 
                 rhs = stmt[bar_pos + 1 : close_pos]
                 results.append((lhs, _split_top_level_commas(rhs), stmt))
     return results
+
+
+def _partial_centering_weight(advice) -> float:
+    """Weight w of the variance-stabilized scale s(tau) = tau / sqrt(1 + w tau^2) for one block.
+
+    For effects x_i = m + s(tau) z_i with x_i ~ normal(m, tau) and a Gaussian likelihood of standard
+    deviation sigma for x_i, the conditional precision of z_i is
+    (tau^2 + sigma^2) / ((1 + w tau^2) sigma^2), which is 1 for every tau exactly when
+    w = 1 / sigma^2. So w is the likelihood precision of one effect, in the units of x. The advisor
+    reports it as 1/cond_sd^2 - 1/prior_sd^2; with lambda = 1 - cond_sd^2 / prior_sd^2 that equals
+    (1 / prior_sd^2) * lambda / (1 - lambda). The rewrite preserves the posterior for any w >= 0, so
+    an imprecise weight costs efficiency and never correctness.
+    """
+    precision = getattr(advice, "likelihood_precision", None)
+    if precision is None or not math.isfinite(precision) or precision < 0.0:
+        lam = min(max(float(advice.lambda_weight), 0.0), 1.0 - 1e-9)
+        prior_sd = float(getattr(advice, "prior_sd", 1.0) or 1.0)
+        precision = lam / (1.0 - lam) / (prior_sd * prior_sd)
+    if not math.isfinite(precision) or precision <= 0.0:
+        return 0.0
+    # Four significant digits keep the generated Stan literal readable.
+    return float(f"{min(precision, 1e12):.4g}")
 
 
 def _collect_declared_names(block_body: str) -> tuple[set[str], set[str]]:
@@ -1036,8 +1059,7 @@ def reparameterize_stan(
             if insights is not None and insights.centering_weights:
                 for cw in insights.centering_weights:
                     if cw.group_name == grp_nm or cw.stan_block == grp_nm:
-                        lam = min(max(cw.lambda_weight, 0.0), 0.95)
-                        tau_val = round(lam / max(1.0 - lam, 0.05), 3)
+                        tau_val = _partial_centering_weight(cw)
                         break
 
             # Case 5a: Scale-only funnel (`mu_e` has no parameter dependency, e.g. Neal's funnel `x ~ normal(0, exp(0.5*q))`)

@@ -15,6 +15,7 @@ _sources = {
     "funnel": _root / "tests/fixtures/funnel.stan",
     "funnel_permuted": _root / "tests/fixtures/funnel_permuted.stan",
     "lotka_volterra": _root / "tests/fixtures/lotka_volterra/lotka_volterra.stan",
+    "collatz_centered": _root / "tests/fixtures/collatz/collatz_centered.stan",
 }
 
 

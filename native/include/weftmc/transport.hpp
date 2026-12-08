@@ -2267,6 +2267,9 @@ inline TransportFit fit_transport(const Target& target, const Vec& mean,
   }
 
   const bool is_low_rank = candidate && std::string(candidate->kind()) == "low_rank";
+  const double diag_sd_thresh = std::max(1.45, 0.071 * std::sqrt(static_cast<double>(d)));
+  const bool affine_needs_diag_fallback =
+      d >= 12 && (out.affine_holdout.invalid || out.affine_holdout.log_ratio_sd > diag_sd_thresh || affine_shrunk);
   bool improved = out.affine_holdout.invalid;
   const double min_gain = std::isfinite(out.holdout_comparison.mcse)
                               ? std::max(0.05, 1.5 * out.holdout_comparison.mcse)
@@ -2285,8 +2288,13 @@ inline TransportFit fit_transport(const Target& target, const Vec& mean,
     } else {
       const double aff_rmax = std::max(12.0, out.affine_holdout.score_residual_max);
       const double aff_sd = std::max(1.5, out.affine_holdout.log_ratio_sd);
+      // Accepting a hierarchical transport freezes its off-diagonal fiber basis and disables
+      // transient metric adaptation, bypassing diagonal_fallback below. When the affine chart is
+      // already in the diagonal_fallback regime, only accept the hierarchical map if it resolves
+      // held-out conditioning below diag_sd_thresh.
       if (out.transport_holdout.log_ratio_sd > 1.35 * aff_sd ||
-          out.transport_holdout.score_residual_max > 3.50 * aff_rmax) {
+          out.transport_holdout.score_residual_max > 3.50 * aff_rmax ||
+          (affine_needs_diag_fallback && out.transport_holdout.log_ratio_sd > diag_sd_thresh)) {
         improved = false;
         out.fallback_reason = "hierarchical_conditioning_degraded";
       }
@@ -2314,8 +2322,11 @@ inline TransportFit fit_transport(const Target& target, const Vec& mean,
         const double aff_rmax = std::max(12.0, out.affine_holdout.score_residual_max);
         const double aff_sd = std::max(1.5, out.affine_holdout.log_ratio_sd);
         audit_bad_cond = out.selected_audit.log_ratio_sd > 1.50 * aff_sd ||
-                         out.selected_audit.score_residual_max > 4.00 * aff_rmax;
+                         out.selected_audit.score_residual_max > 4.00 * aff_rmax ||
+                         (d >= 12 && out.selected_audit.log_ratio_sd > diag_sd_thresh);
       }
+    } else if (!is_low_rank && d >= 12 && out.selected_audit.log_ratio_sd > diag_sd_thresh) {
+      audit_bad_cond = true;
     }
     if (out.selected_audit.invalid || (options.accept_only_improved && audit_bad_cond)) {
       out.accepted = false;
@@ -2336,7 +2347,6 @@ inline TransportFit fit_transport(const Target& target, const Vec& mean,
     // On strongly non-Gaussian or boundary-shrunk targets (log_ratio_sd > max(1.45, 0.071*sqrt(d))
     // or affine_shrunk, d >= 12) where hierarchical scale transport was not accepted, drop frozen
     // off-diagonal slice correlations and mark the frame for transient diagonal adaptation.
-    const double diag_sd_thresh = std::max(1.45, 0.071 * std::sqrt(static_cast<double>(d)));
     if (d >= 12 && (out.affine_holdout.log_ratio_sd > diag_sd_thresh || affine_shrunk)) {
       if (basis->directions.empty()) {
         out.map = affine;

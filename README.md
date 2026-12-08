@@ -23,7 +23,7 @@ from weftmc import fit_sr_vi, sample_ensemble, sample_stan
 
 # 1. Pure variational inference (SR-WeftVI: 0 s MCMC, refine="never")
 vi = fit_sr_vi("model.stan", data="data.json", draws=4000, threads=4)
-print(vi.format_posterior_table())
+print(vi.format_posterior_table())  # headed by PSIS k_hat and ESS; warns when k_hat > 0.7
 vi_draws = vi.to_dict()  # {"mu": (4000,), "theta": (4000, J), ...}
 
 # 2. Massively-parallel short-chain MCMC (80 chains x 50 draws, ~20 pooled warmup steps)
@@ -33,8 +33,10 @@ ens_draws = fit_80.to_dict()  # {"mu": (80, 50), "theta": (80, 50, J), ...}
 
 # 3. Standard 4-chain WeftMC (4 chains x 1,000 draws)
 fit_4 = sample_stan("model.stan", data="data.json", chains=4, draws=1000, threads=4)
-print(fit_4.summary())
+print(fit_4.summary())  # header reports reflected steps, E-BFMI and depth-cap rate
 ```
+
+`sample`, `sample_stan` and `sample_ensemble` raise a `WeftDiagnosticWarning` when a NUTS or GIST run has retained reflected leapfrog steps (a step that produced a non-finite value, the non-finite subset of CmdStan's divergent transitions), E-BFMI below 0.30, more than 1% of transitions at the tree-depth cap, or a flagged warmup. `SampleResult.health()` returns the same record.
 
 From the command line (compiles `.stan` automatically with `STAN_THREADS=true`; omit `--out` to print the posterior summary table directly, or pass `--out draws.npz` to save draws):
 
@@ -60,10 +62,10 @@ Custom Python targets implement `evaluate(points, *, score=False, strict=True)`,
 
 ## Standalone variational inference, diagnostics, and large-dataset mini-batch VI
 
-`fit_vi` fits an $O(d \cdot r)$ low-rank plus diagonal variational approximation (with optional triangular transport on full-batch targets), evaluates Pareto-smoothed importance weights, and when `PSIS k_hat > 0.5` (`refine="auto"`, CLI `--refine {auto,always,never}`) automatically refines posterior draws with short multi-chain C++17 NUTS trajectories in the Stein-IV preconditioning chart. `diagnose` fits the variational chart with `refine=False` to build `PosteriorInsights` without trajectory sampling. The Reparameterization Advisor reports five structural families:
+`fit_vi` fits an $O(d \cdot r)$ low-rank plus diagonal variational approximation (with optional triangular transport on full-batch targets), evaluates Pareto-smoothed importance weights, and when `PSIS k_hat > 0.5` (`refine="auto"`, CLI `--refine {auto,always,never}`) automatically refines posterior draws with short multi-chain C++17 NUTS trajectories in the Stein-IV preconditioning chart. With `refine="never"` (`fit_sr_vi`) the draws are PSIS-SIR draws from the chart: `format_posterior_table()` prints their `k_hat`, effective sample size and distinct-draw count above the table, `VariationalResult.reliability()` returns the verdict, and a `WeftDiagnosticWarning` is raised when `k_hat > 0.7`, where the draws are not a usable posterior sample. `diagnose` fits the variational chart with `refine=False` to build `PosteriorInsights` without trajectory sampling. The Reparameterization Advisor reports five structural families:
 
 1. **Sum-to-zero, relative-pair, and covariate-centering ridges (`s2z_ridges`):** Translation ridges between scalar anchors and random-effect groups ($\rho_j = \sigma_{\mathrm{marg}, j} / \sigma_{\mathrm{cond}, j} > 4$), recommending `sum_to_zero_vector` when group size $\ge 3$ and reference-relative offsets when group size is $2$ (avoiding anti-diagonal coupling in `sum_to_zero_vector[2]`), plus elementwise intercept-slope couplings on uncentered predictors.
-2. **Partial-centering weights (`centering_weights`):** Per-block shrinkage weights $`\lambda_g = \mathrm{clip}(1 - \mathrm{med}_{i}(\sigma_{\mathrm{cond}, i}^2 / \sigma_{\mathrm{prior}, i}^2), 0, 1)`$ separating non-centered ($`\lambda_g < 0.20`$), partially centered, and centered ($`\lambda_g > 0.80`$) regimes.
+2. **Partial-centering weights (`centering_weights`):** Per-block shrinkage weights $`\lambda_g = \mathrm{clip}(1 - \mathrm{med}_{i}(\sigma_{\mathrm{cond}, i}^2 / \sigma_{\mathrm{prior}, i}^2), 0, 1)`$ separating non-centered ($`\lambda_g < 0.20`$), partially centered, and centered ($`\lambda_g > 0.80`$) regimes. The prior scale comes from `prior_scales`, else from the block's sampling statement in the Stan program (including a scale parameter such as `tau` in `x ~ normal(m, tau)`), else is assumed to be 1.
 3. **Funnel scale-parent couplings (`funnel_couplings`):** Scale parents modulating downstream fiber blocks, detected from antithetic odd log-curvature residuals.
 4. **Nonlinear link and boundary lever-arm couplings (`nonlinear_couplings`):** Probes each Stan coordinate's parameter constraint in four `param_constrain` evaluations (without running `transformed parameters` or ODE solvers) and combines the result with Fisher score residuals and variational proposal covariances to flag:
    - Positive growth/decay rate pairs (`difference_rate_softplus`), recommending `log1p_exp` softplus links $r = \theta_1 - \theta_2 = \log(1 + e^{u_r})$ and $\theta_2 = \log(1 + e^{u_\gamma})$ with $\theta_1 = \theta_2 + r$ so net growth decouples from decay and avoids the double exponential $\exp(t e^{z_r})$.

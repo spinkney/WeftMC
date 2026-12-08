@@ -94,7 +94,9 @@ def _regularized_inv_metric(unconstrained_draws: np.ndarray) -> np.ndarray:
 def run_candidate(model, x, data, seed, folder, batch):
     start = time.perf_counter()
     target = StanTarget(model["library"], str(data), batch=batch)
-    native, info = sample(target, x, draws=DRAWS, seed=seed, batch=batch)
+    # threads=1: the benchmark library is built without STAN_THREADS, so it must never be
+    # evaluated concurrently, whatever the environment says.
+    native, info = sample(target, x, draws=DRAWS, seed=seed, batch=batch, threads=1)
     output = np.stack(
         [target.transform(a, outputs=True, seed=seed + chain) for chain, a in enumerate(native)]
     )
@@ -314,6 +316,11 @@ def candidate_diagnostic_failures(pilot_info: dict) -> list[str]:
             failures.append("max_depth")
         if any(h.get("bfmi") is None or not (h["bfmi"] >= 0.3) for h in chains):
             failures.append("bfmi")
+        # A reflected leapfrog step (non-finite position, potential, gradient or energy) is the
+        # non-finite subset of what CmdStan counts as a divergent transition. CmdStan arms fail on
+        # any divergence, so the WeftMC arm fails on any retained reflected step.
+        if any(int(h.get("retained_numerical_failures", 0) or 0) > 0 for h in chains):
+            failures.append("numerical_failures")
     return failures
 
 
