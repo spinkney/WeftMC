@@ -1,5 +1,6 @@
 """Per-chain variational transport with Stein-IV VI, PSIS-gated MTM, and NUTS sampling."""
 from .bridge import PythonTargetAdapter, StanTarget
+from .diagnostics import WeftDiagnosticWarning
 from .insights import NonlinearLinkFinding, PosteriorInsights, ReparameterizationTrick
 from .minibatch_vi import MiniBatchTarget, fit_minibatch_vi
 from .psis import psis_diagnostics, psis_smooth_weights
@@ -28,6 +29,7 @@ __all__ = [
     "StanReparamResult",
     "StanTarget",
     "VariationalResult",
+    "WeftDiagnosticWarning",
     "diagnose",
     "discover_stan_schema",
     "extract_structured_draws",

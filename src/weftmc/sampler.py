@@ -974,6 +974,7 @@ def sample(
                 threads=threads,
                 refine="never",
                 seed=seed,
+                warn_unreliable=False,
             )
             starts = _ensure_finite_grad_starts(
                 target, vi_source.initial_points(eff_chains, seed=None), seed

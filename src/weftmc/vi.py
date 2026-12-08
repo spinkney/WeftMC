@@ -23,6 +23,7 @@ from .bridge import (
     load_kernel,
     resolve_threads,
 )
+from .diagnostics import PSIS_K_HAT_RELIABLE, psis_is_reliable, warn_diagnostic
 from .insights import PosteriorInsights, build_posterior_insights, probe_stan_constraints
 from .psis import psis_diagnostics, psis_smooth_weights
 from .sampler import (
@@ -127,6 +128,89 @@ class VariationalResult:
         """Look up a structured Stan variable's posterior draws by name (e.g. ``vi['theta']``)."""
         return self.to_dict(outputs=True)[name]
 
+    def reliability(self) -> dict:
+        """Say how far ``draws`` can be trusted as a posterior sample.
+
+        ``status`` is one of
+
+        - ``"refined"``: the draws come from the trajectory refinement and it passed its health checks;
+        - ``"refinement_problems"``: refined, but the refinement chains failed a health check;
+        - ``"reliable"``: PSIS-SIR draws with a valid PSIS fit and k-hat at or below 0.7;
+        - ``"unreliable"``: PSIS-SIR draws whose k-hat exceeds 0.7 or whose PSIS fit is invalid;
+        - ``"unchecked"``: PSIS could not be evaluated (mini-batch target without a full-data density).
+
+        ``message`` is ``None`` unless the status calls for a warning.
+        """
+        n_draws = int(len(self.draws))
+        k_hat = self.psis.get("k_hat", float("nan"))
+        k_val = float(k_hat) if k_hat is not None else float("nan")
+        ess_fraction = float(self.psis.get("ess_fraction", 0.0) or 0.0)
+        # PSIS is evaluated on the proposal pool, which is larger than ``draws`` when the fit
+        # evaluates extra proposals; the effective sample size refers to that pool.
+        proposals = int(
+            self.diagnostics.get("psis_eval_draws") or self.psis.get("evaluated_draws") or n_draws
+        )
+        ess = self.psis.get("ess")
+        ess_val = float(ess) if ess is not None and np.isfinite(ess) else ess_fraction * proposals
+        out = {
+            "refined": self.ensemble_draws_3d is not None,
+            "k_hat": k_val,
+            "ess": ess_val,
+            "ess_fraction": ess_fraction,
+            "proposals": proposals,
+            "draws": n_draws,
+            "distinct_draws": _count_distinct_rows(self.draws),
+            "status": "reliable",
+            "message": None,
+        }
+        refinement = self.diagnostics.get("ensemble_refinement")
+        if out["refined"]:
+            health = refinement.get("health") if isinstance(refinement, Mapping) else None
+            problems = list(health.get("problems", ())) if isinstance(health, Mapping) else []
+            out["status"] = "refinement_problems" if problems else "refined"
+            if problems:
+                out["message"] = (
+                    "The trajectory refinement of the variational draws failed a health check: "
+                    + "; ".join(problems)
+                    + ". Reparameterize the model (see .insights) or use sample()."
+                )
+            return out
+        if self.psis.get("mode") == "gaussian_draws_only":
+            out["status"] = "unchecked"
+            return out
+        if not psis_is_reliable(self.psis):
+            k_txt = f"{k_val:.2f}" if np.isfinite(k_val) else "not finite"
+            out["status"] = "unreliable"
+            out["message"] = (
+                f"PSIS k_hat is {k_txt} (reliable at or below {PSIS_K_HAT_RELIABLE}): the importance "
+                f"weights carry an effective sample size of {ess_val:.1f} from {proposals} proposals, and "
+                f"the {n_draws} returned draws hold {out['distinct_draws']} distinct values. These "
+                "unrefined variational draws are not a reliable posterior sample. Use "
+                'fit_vi(refine="auto") or sample(), or reparameterize the model (see .insights).'
+            )
+        return out
+
+    def _reliability_header(self, *, resampled: bool = True) -> list[str]:
+        """Lines shown above a posterior table so its provenance is visible where it is read."""
+        if not resampled:
+            return ["Unweighted draws from the variational chart (not importance-resampled)."]
+        rel = self.reliability()
+        if rel["refined"]:
+            return [f"WARNING: {rel['message']}"] if rel["message"] else []
+        if rel["status"] == "unchecked":
+            return ["Draws from the variational approximation; PSIS was not evaluated for this target."]
+        k_txt = f"{rel['k_hat']:.2f}" if np.isfinite(rel["k_hat"]) else "inf"
+        lines = [
+            f"PSIS-SIR draws, no MCMC: k_hat={k_txt}, ESS={rel['ess']:.1f} of {rel['proposals']} proposals "
+            f"({100.0 * rel['ess_fraction']:.1f}%), {rel['distinct_draws']} distinct among {rel['draws']} draws"
+        ]
+        if rel["status"] == "unreliable":
+            lines.append(
+                f"WARNING: k_hat exceeds {PSIS_K_HAT_RELIABLE}, so this table is not a reliable posterior "
+                'summary. Use fit_vi(refine="auto") or sample(), or reparameterize (see .insights).'
+            )
+        return lines
+
     def posterior_summary(
         self,
         *,
@@ -190,7 +274,9 @@ class VariationalResult:
             if filtered:
                 rows = filtered
         has_mc = bool(resampled and self.ensemble_draws_3d is not None)
-        return format_summary_table(rows, ci_prob=ci_prob, digits=digits, include_mcmc_cols=has_mc)
+        table = format_summary_table(rows, ci_prob=ci_prob, digits=digits, include_mcmc_cols=has_mc)
+        header = self._reliability_header(resampled=resampled)
+        return "\n".join([*header, table]) if header else table
 
     def save_csv(
         self,
@@ -547,7 +633,11 @@ class VariationalResult:
                 f"draws_per_chain={ref.get('draws_per_chain')}, "
                 f"grads={ref.get('gradient_calls', 0)}, wall={ref.get('wall_seconds', 0.0):.3f}s"
             )
-        return header + "\n" + "-" * min(124, max(len(line) for line in header.splitlines())) + "\n" + self.insights.summary()
+        rule = "-" * min(124, max(len(line) for line in header.splitlines()))
+        message = self.reliability()["message"]
+        if message:
+            header += f"\nWARNING: {message}"
+        return header + "\n" + rule + "\n" + self.insights.summary()
 
 
 def _qmc_antithetic_standard_normal(seed64: int, n: int, dim: int) -> np.ndarray:
@@ -1694,6 +1784,23 @@ def _evaluate_latent_mt(
     return out_q, out_lp
 
 
+def _count_distinct_rows(draws: np.ndarray) -> int:
+    """Number of distinct rows, from a random one-dimensional projection (O(n d + n log n))."""
+    arr = np.asarray(draws, dtype=np.float64)
+    if arr.ndim != 2 or len(arr) == 0:
+        return int(len(arr))
+    weights = np.random.default_rng(0x5EED).standard_normal(arr.shape[1])
+    with np.errstate(invalid="ignore", over="ignore"):
+        projected = arr @ weights
+    return int(len(np.unique(projected[np.isfinite(projected)]))) + int(np.sum(~np.isfinite(projected)))
+
+
+def _warn_if_unreliable(result: "VariationalResult", *, stacklevel: int = 2) -> None:
+    message = result.reliability()["message"]
+    if message:
+        warn_diagnostic(message, stacklevel=stacklevel + 1)
+
+
 def _stein_chart_nuts_refine(
     kernel_lib,
     backend,
@@ -1846,12 +1953,19 @@ def fit_vi(
     prior_scales: float | Mapping[str, float] | np.ndarray | None = None,
     param_names: Sequence[str] | None = None,
     groups: Mapping[str, Sequence[int]] | None = None,
+    warn_unreliable: bool = True,
 ) -> VariationalResult:
-    """Fit parallel O(d*r) Stein-IV VI + transport, compute PSIS-SIR draws, and build PosteriorInsights."""
+    """Fit parallel O(d*r) Stein-IV VI + transport, compute PSIS-SIR draws, and build PosteriorInsights.
+
+    With ``warn_unreliable=True`` (the default) a ``WeftDiagnosticWarning`` is raised when the returned
+    draws fail a reliability check: unrefined PSIS-SIR draws with k-hat above 0.7 or an invalid PSIS
+    fit, or refined draws whose trajectory chains failed a health check. ``VariationalResult.reliability()``
+    holds the same verdict. Pass ``False`` when only the chart or the insights are used.
+    """
     from .minibatch_vi import MiniBatchTarget, fit_minibatch_vi
 
     if isinstance(target, MiniBatchTarget):
-        return fit_minibatch_vi(
+        mb_result = fit_minibatch_vi(
             target,
             start=start,
             draws=draws,
@@ -1867,6 +1981,9 @@ def fit_vi(
             param_names=param_names,
             groups=groups,
         )
+        if warn_unreliable:
+            _warn_if_unreliable(mb_result)
+        return mb_result
 
     t_compile0 = time.perf_counter()
     was_coerced = isinstance(target, (str, Path))
@@ -2183,7 +2300,7 @@ def fit_vi(
         )
 
         saved_plan = best_plan.clone()
-        return VariationalResult(
+        result = VariationalResult(
             draws=final_draws,
             proposal_draws=q_prop,
             latent_draws=z_prop,
@@ -2203,6 +2320,9 @@ def fit_vi(
             ensemble_draws_3d=ens_draws_3d,
             _native_plan=saved_plan,
         )
+        if warn_unreliable:
+            _warn_if_unreliable(result)
+        return result
     finally:
         for p in plans:
             p.close()
@@ -2288,5 +2408,6 @@ def diagnose(
         prior_scales=prior_scales,
         param_names=param_names,
         groups=groups,
+        warn_unreliable=False,
     )
     return vi_res.insights
