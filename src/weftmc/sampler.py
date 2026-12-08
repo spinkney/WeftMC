@@ -27,7 +27,7 @@ from .bridge import (
     load_kernel,
     resolve_threads,
 )
-from .diagnostics import format_trajectory_health, trajectory_health, warn_diagnostic
+from .diagnostics import format_trajectory_health, proposal_health, trajectory_health, warn_diagnostic
 from .psis import psis_diagnostics, psis_smooth_weights
 
 LOG2PI = float(np.log(2.0 * np.pi))
@@ -77,6 +77,24 @@ def trial_pool(rng: np.random.Generator, weights: np.ndarray):
     rest = weights.copy()
     rest[np.arange(n), index] = -np.inf
     return index, chosen, np.logaddexp.reduce(rest, axis=1)
+
+
+def _proposal_log_ratios(lp: np.ndarray, logq: np.ndarray) -> tuple[np.ndarray, int]:
+    """Log importance ratios of a batch of independence proposals, and how many had no finite density.
+
+    The latent evaluator reports every failed evaluation as NaN: a non-finite point after the
+    transport, an exception from the target, and a log density of -inf alike. Each is a proposal the
+    target gives no mass, so it gets log ratio -inf and is never selected, which is how Stan treats a
+    rejected proposal. The acceptance ratio sums weights over the pool, and a zero weight drops out of
+    both sums. A density of +inf, or a proposal the mixture cannot score, has no such reading.
+    """
+    if np.isposinf(lp).any() or not np.isfinite(logq).all():
+        raise FloatingPointError("A production density or proposal is numerically undefined")
+    undefined = ~np.isfinite(lp)
+    rejected = int(np.count_nonzero(undefined))
+    if rejected:
+        lp = np.where(undefined, -np.inf, lp)
+    return lp - logq, rejected
 
 
 def _seed64(seq: np.random.SeedSequence) -> int:
@@ -552,16 +570,16 @@ def _run_mtm_chain(
     state_q = q0[0].copy()
     out = np.empty((draws, d), dtype=np.float64)
     accepted = 0
+    rejected = 0
     total_steps = warmup + draws
 
     for begin in range(0, total_steps, 2048):
         n = min(2048, total_steps - begin)
         z_cand = latent_mixture_draw(rng, n * tries, d)
         q_cand, lp_cand = _evaluate_latent(kernel_lib, backend, is_stan, plan, z_cand, threads=threads)
-        logq_cand = latent_mixture_logpdf(z_cand)
-        if np.isnan(lp_cand).any() or np.isposinf(lp_cand).any() or not np.isfinite(logq_cand).all():
-            raise FloatingPointError("A production density or proposal is numerically undefined")
-        ratios = (lp_cand - logq_cand).reshape(n, tries)
+        flat_ratios, n_rejected = _proposal_log_ratios(lp_cand, latent_mixture_logpdf(z_cand))
+        rejected += n_rejected
+        ratios = flat_ratios.reshape(n, tries)
         index, chosen, others = trial_pool(rng, ratios)
         sel_rows = np.arange(n) * tries + index
         q_sel = q_cand[sel_rows]
@@ -580,7 +598,7 @@ def _run_mtm_chain(
             state_q = q_sel[path[-1]]
             current = float(chosen[path[-1]])
 
-    return out, float(accepted / draws)
+    return out, float(accepted / draws), rejected
 
 
 def _run_mtm_ensemble(
@@ -596,7 +614,7 @@ def _run_mtm_ensemble(
     tries: int,
     start_policy: str,
     threads: int | str = "auto",
-) -> tuple[np.ndarray, list[float]]:
+) -> tuple[np.ndarray, list[float], int]:
     """Evaluate multi-chain MTM proposals in batched multi-threaded C++ passes on a shared NativePlan."""
     n_chains, d = starts.shape
     z_start = np.empty(d, dtype=np.float64)
@@ -632,6 +650,7 @@ def _run_mtm_ensemble(
     state_q = q0.copy()
     result = np.empty((n_chains, draws, d), dtype=np.float64)
     accepted = np.zeros(n_chains, dtype=np.int64)
+    rejected = 0
     total_steps = warmup + draws
 
     # Chunk across steps so total batch rows per C++ call stays cache-friendly (<= ~32k points).
@@ -646,11 +665,8 @@ def _run_mtm_ensemble(
         q_batch, lp_batch = _evaluate_latent(
             kernel_lib, backend, is_stan, shared_plan, z_batch, threads=threads
         )
-        logq_batch = latent_mixture_logpdf(z_batch)
-        if np.isnan(lp_batch).any() or np.isposinf(lp_batch).any() or not np.isfinite(logq_batch).all():
-            raise FloatingPointError("A production density or proposal is numerically undefined")
-
-        all_ratios = lp_batch - logq_batch
+        all_ratios, n_rejected = _proposal_log_ratios(lp_batch, latent_mixture_logpdf(z_batch))
+        rejected += n_rejected
         first = max(0, warmup - begin)
         for c in range(n_chains):
             sl = slice(c * per_chain, (c + 1) * per_chain)
@@ -677,7 +693,7 @@ def _run_mtm_ensemble(
                 state_q[c] = q_sel[path[-1]]
                 curr_ratios[c] = float(chosen[path[-1]])
 
-    return result, [float(a / draws) for a in accepted]
+    return result, [float(a / draws) for a in accepted], rejected
 
 
 def _run_ensemble_nuts(
@@ -1563,14 +1579,18 @@ def sample(
         nuts_chains: list[dict] = []
         gist_chains: list[dict] = []
         tries: int | None = None
+        proposals: int | None = None
+        rejected_proposals: int | None = None
 
         if selected_kernel == "variational_mtm":
             default_mtm_warmup = 20 if use_ensemble else 128
             actual_warmup = default_mtm_warmup if warmup is None else int(warmup)
             min_ess_frac = min((p["ess_fraction"] for p in chain_psis), default=0.0)
             tries = 1 if min_ess_frac >= 0.80 else (4 if min_ess_frac >= 0.35 else 8)
+            proposals = n_chains * (actual_warmup + draws) * tries
+            rejected_proposals = 0
             if use_ensemble and n_chains > 1:
-                result, acceptance = _run_mtm_ensemble(
+                result, acceptance, rejected_proposals = _run_mtm_ensemble(
                     kernel_lib,
                     batch_lib,
                     backend,
@@ -1587,7 +1607,7 @@ def sample(
             else:
                 for c in range(n_chains):
                     sample_seed = _seed64(substreams[c][2])
-                    chain_draws, acc = _run_mtm_chain(
+                    chain_draws, acc, chain_rejected = _run_mtm_chain(
                         kernel_lib,
                         batch_lib,
                         backend,
@@ -1603,6 +1623,7 @@ def sample(
                     )
                     result[c] = chain_draws
                     acceptance.append(acc)
+                    rejected_proposals += chain_rejected
         elif selected_kernel == "gist":
             actual_warmup = 400 if warmup is None else int(warmup)
             if is_stan:
@@ -1760,6 +1781,8 @@ def sample(
             },
             "transport_chains": [p.diagnostics for p in plans],
             "tries": tries,
+            "proposals": proposals,
+            "rejected_proposals": rejected_proposals,
             "acceptance": acceptance,
             "nuts_chains": nuts_chains,
             "gist_chains": gist_chains,
@@ -1791,12 +1814,20 @@ def sample(
 
 
 def _sampler_health(info: Mapping) -> dict | None:
-    """Trajectory health of a finished run; ``None`` for kernels without trajectories (MTM)."""
+    """Health of a finished run.
+
+    NUTS and GIST report trajectory health. The multiple-try kernel has no trajectories and reports
+    only proposals that had no finite density, so its record is ``None`` when there were none.
+    """
     kernel = info.get("production_kernel")
     if kernel == "nuts":
         chains = info.get("nuts_chains") or []
     elif kernel == "gist":
         chains = info.get("gist_chains") or []
+    elif kernel == "variational_mtm":
+        return proposal_health(
+            info.get("proposals"), info.get("rejected_proposals"), chains=int(info.get("chains") or 0)
+        )
     else:
         return None
     # Ensemble chains are tens of draws long, so E-BFMI and depth-cap rates are pooled over chains.
@@ -1824,7 +1855,9 @@ class SampleResult:
     def health(self) -> dict | None:
         """Trajectory health: reflected steps, E-BFMI, depth-cap rate, flagged chains, and ``problems``.
 
-        ``None`` when the run used the multiple-try Metropolis kernel, which has no trajectories.
+        The multiple-try Metropolis kernel has no trajectories. Its record holds ``proposals``,
+        ``rejected_proposals`` (those with no finite log density) and ``problems``, and is ``None``
+        when every proposal evaluated.
         """
         health = self.diagnostics.get("health")
         if health is None and "production_kernel" in self.diagnostics:

@@ -7,7 +7,10 @@ import warnings
 
 
 class WeftDiagnosticWarning(UserWarning):
-    """A returned result failed a reliability check (PSIS k-hat, reflected steps, E-BFMI, tree depth)."""
+    """A returned result failed a reliability check.
+
+    The checks are PSIS k-hat, reflected steps, E-BFMI, tree depth, and rejected proposals.
+    """
 
 
 # Vehtari, Simpson, Gelman, Yao and Gabry (2024, JMLR 25(72)): PSIS estimates are not reliable at
@@ -16,6 +19,11 @@ PSIS_K_HAT_RELIABLE = 0.7
 # Trajectory health thresholds, shared with the qualification rules in benchmarks/protocol.py.
 MIN_BFMI = 0.3
 MAX_DEPTH_CAP_FRACTION = 0.01
+# The PSIS gate admits the multiple-try kernel only if none of its 1,024 draws from the proposal
+# fails to evaluate, which excludes failure rates much above 1 in 1,000 (a rate of 0.3% passes the
+# gate 5% of the time). A production rate above that means the gate was bypassed (kernel="mtm") or
+# its sample was unlucky.
+MAX_REJECTED_PROPOSAL_FRACTION = 1.0e-3
 
 
 def psis_is_reliable(psis: Mapping) -> bool:
@@ -108,8 +116,40 @@ def trajectory_problems(health: Mapping) -> list[str]:
     return problems
 
 
+def proposal_health(proposals: int | None, rejected: int | None, *, chains: int = 0) -> dict | None:
+    """Health record of a multiple-try Metropolis run, or ``None`` when every proposal evaluated.
+
+    ``rejected_proposals`` counts independence proposals, warmup included, whose log density was not
+    finite: the target threw, overflowed, or returned -inf there. They carry zero weight and are never
+    selected. A few in tens of thousands are far-tail draws from the proposal's Student-t component
+    and cost nothing; a rate above ``MAX_REJECTED_PROPOSAL_FRACTION`` is reported as a problem.
+    """
+    n_rejected = int(rejected or 0)
+    if n_rejected <= 0:
+        return None
+    n_total = int(proposals or 0)
+    fraction = (n_rejected / n_total) if n_total > 0 else float("nan")
+    problems: list[str] = []
+    if n_total > 0 and fraction > MAX_REJECTED_PROPOSAL_FRACTION:
+        problems.append(
+            f"{n_rejected} of {n_total} proposals ({100.0 * fraction:.2f}%) had no finite log density and were "
+            f"rejected, more than the {100.0 * MAX_REJECTED_PROPOSAL_FRACTION:.1f}% the PSIS gate (no failure in "
+            "1,024 draws) is sized to exclude; the proposal reaches where the model cannot be evaluated"
+        )
+    return {
+        "kernel": "variational_mtm",
+        "chains": int(chains),
+        "proposals": n_total,
+        "rejected_proposals": n_rejected,
+        "rejected_fraction": fraction,
+        "problems": problems,
+    }
+
+
 def format_trajectory_health(health: Mapping) -> str:
     """One-line health record for summary headers."""
+    if "rejected_proposals" in health:
+        return f"rejected_proposals={int(health['rejected_proposals'])} of {int(health.get('proposals', 0))}"
     bfmi = health.get("min_bfmi")
     bfmi_txt = f"{bfmi:.2f}" if bfmi is not None else "n/a"
     label = "E-BFMI" if health.get("pooled") else "min E-BFMI"

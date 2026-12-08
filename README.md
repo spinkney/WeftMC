@@ -36,7 +36,7 @@ fit_4 = sample_stan("model.stan", data="data.json", chains=4, draws=1000, thread
 print(fit_4.summary())  # header reports reflected steps, E-BFMI and depth-cap rate
 ```
 
-`sample`, `sample_stan` and `sample_ensemble` raise a `WeftDiagnosticWarning` when a NUTS or GIST run has retained reflected leapfrog steps (a step that produced a non-finite value, the non-finite subset of CmdStan's divergent transitions), E-BFMI below 0.30, more than 1% of transitions at the tree-depth cap, or a flagged warmup. `SampleResult.health()` returns the same record.
+`sample`, `sample_stan` and `sample_ensemble` raise a `WeftDiagnosticWarning` when a NUTS or GIST run has retained reflected leapfrog steps (a step that produced a non-finite value, the non-finite subset of CmdStan's divergent transitions), E-BFMI below 0.30, more than 1% of transitions at the tree-depth cap, or a flagged warmup. `SampleResult.health()` returns the same record. A multiple-try Metropolis run has no trajectories; it reports the proposals that had no finite log density (`rejected_proposals`), which carry zero weight, and warns when they exceed 0.1% of all proposals.
 
 From the command line (compiles `.stan` automatically with `STAN_THREADS=true`; omit `--out` to print the posterior summary table directly, or pass `--out draws.npz` to save draws):
 
