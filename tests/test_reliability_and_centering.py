@@ -185,6 +185,28 @@ model {
         self.assertTrue(_refinement_needs_diagonal_frame({"selected_audit": {"log_ratio_sd": float("nan")}}, 28))
         self.assertTrue(_refinement_needs_diagonal_frame({"selected_audit": {"invalid": 3, "log_ratio_sd": 0.1}}, 28))
         self.assertTrue(_refinement_needs_diagonal_frame({}, 28))
+        # When a nonlinear transport was accepted, refinement_plan strips it back to the Gaussian
+        # affine chart, so gaussian_holdout governs whether the off-diagonal basis is dropped.
+        self.assertTrue(
+            _refinement_needs_diagonal_frame(
+                {
+                    "selected_kind": "hierarchical",
+                    "gaussian_holdout": {"log_ratio_sd": 2.4},
+                    "selected_audit": {"log_ratio_sd": 1.1},
+                },
+                28,
+            )
+        )
+        self.assertFalse(
+            _refinement_needs_diagonal_frame(
+                {
+                    "selected_kind": "hierarchical",
+                    "gaussian_holdout": {"log_ratio_sd": 1.2},
+                    "selected_audit": {"log_ratio_sd": 2.0},
+                },
+                28,
+            )
+        )
 
     def test_sample_result_summary_reports_health(self):
         rng = np.random.default_rng(5)
@@ -256,6 +278,14 @@ class CollatzHierarchyTests(unittest.TestCase):
             self.assertEqual(advice.prior_sd_source, "explicit")
             self.assertGreater(advice.lambda_weight, 0.99)
 
+        # Re-diagnosing an existing VariationalResult with a partial prior_scales override still
+        # resolves the remaining blocks from the Stan program.
+        vi_res = fit_vi(target, draws=256, threads=1, seed=911, refine="never", warn_unreliable=False)
+        partial = {c.group_name: c for c in diagnose(vi_res, prior_scales={"log_v": 1.0}).centering_weights}
+        self.assertEqual(partial["log_v"].prior_sd_source, "explicit")
+        self.assertEqual(partial["log_mu"].prior_sd_source, "stan_source")
+        self.assertEqual(partial["log_mu"].scale_parent, "tau_mu")
+
     def test_guided_rewrite_uses_likelihood_precision_and_fixes_the_chart(self):
         target = StanTarget(self.centered_lib, self.data, seed=911)
         insights = diagnose(target, threads=1, seed=911)
@@ -320,6 +350,55 @@ class CollatzHierarchyTests(unittest.TestCase):
         self.assertIn(refined.reliability()["status"], ("refined", "refinement_problems"))
         self.assertLess(float(refined["tau_mu"].mean()), 0.02)
         self.assertFalse(refined.format_posterior_table().startswith("PSIS-SIR"))
+
+    def test_ill_conditioned_hierarchical_transport_falls_back_to_diagonal(self):
+        from weftmc import sample
+
+        noncentered_code = """
+data {
+  int<lower=1> N;
+  int<lower=1> B;
+  array[N] int<lower=1, upper=B> block;
+  vector<lower=0>[N] a;
+  vector<lower=0>[N] t;
+}
+parameters {
+  real log_mu_bar;
+  real log_v_bar;
+  real<lower=0> tau_mu;
+  real<lower=0> tau_v;
+  vector[B] z_mu;
+  vector[B] z_v;
+}
+transformed parameters {
+  vector[B] log_mu = log_mu_bar + tau_mu * z_mu;
+  vector[B] log_v = log_v_bar + tau_v * z_v;
+}
+model {
+  log_mu_bar ~ normal(-2, 1);
+  log_v_bar ~ normal(-1, 1);
+  tau_mu ~ normal(0, 0.5);
+  tau_v ~ normal(0, 0.5);
+  z_mu ~ std_normal();
+  z_v ~ std_normal();
+  {
+    vector[N] mu_i = exp(log_mu[block]);
+    vector[N] lv_i = log_v[block];
+    target += -0.5 * sum(lv_i) - 0.5 * sum(square(a - mu_i .* t) ./ t .* exp(-lv_i));
+  }
+}
+"""
+        nc_path = Path(self.tmp.name) / "collatz_noncentered.stan"
+        nc_path.write_text(noncentered_code)
+        nc_target = StanTarget(nc_path, self.data, seed=911)
+        # Every chain whose affine chart fails diag_sd_thresh must only accept a hierarchical map
+        # if that map brings both holdout and audit log_ratio_sd within diag_sd_thresh.
+        _, info = sample(nc_target, draws=500, seed=14, threads=1, warmup_refit=False)
+        for tc in info["transport_chains"]:
+            if tc.get("selected_kind") == "hierarchical":
+                self.assertLessEqual(tc["selected_audit"]["log_ratio_sd"], 1.45)
+        self.assertEqual(info["health"]["reflected_steps"], 0)
+        self.assertEqual(info["health"]["problems"], [])
 
 
 if __name__ == "__main__":
