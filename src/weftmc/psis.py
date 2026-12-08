@@ -73,6 +73,15 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
     finite_mask = np.isfinite(lw)
     finite_count = int(finite_mask.sum())
 
+    if not np.isposinf(lw).any() and finite_count >= 25:
+        lw_max = float(np.max(lw[finite_mask]))
+        shifted = np.where(finite_mask, lw - lw_max, -np.inf)
+        max_raw_ratio = float(total * np.exp(-float(logsumexp(shifted))))
+    else:
+        lw_max = float("nan")
+        shifted = np.full(total, -np.inf, dtype=float)
+        max_raw_ratio = float("inf")
+
     if has_bad or finite_count < max(25, int(0.95 * total)):
         return {
             "valid": False,
@@ -80,13 +89,13 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
             "ess_fraction": 0.0,
             "raw_ess_fraction": 0.0,
             "psis_ess_fraction": 0.0,
+            "max_weight_ratio": float("inf"),
+            "max_raw_weight_ratio": max_raw_ratio,
             "tail_samples": 0,
             "invalid_draws": invalid,
             "zero_density_draws": neg_inf,
         }
 
-    lw_max = float(np.max(lw[finite_mask]))
-    shifted = np.where(finite_mask, lw - lw_max, -np.inf)
     raw_ess = float(np.exp(2.0 * logsumexp(shifted) - logsumexp(2.0 * shifted)) / total)
 
     m_tail = min(total // 5, int(np.ceil(3.0 * np.sqrt(total))))
@@ -97,6 +106,8 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
             "ess_fraction": 0.0,
             "raw_ess_fraction": raw_ess,
             "psis_ess_fraction": 0.0,
+            "max_weight_ratio": float("inf"),
+            "max_raw_weight_ratio": max_raw_ratio,
             "tail_samples": m_tail,
             "invalid_draws": invalid,
             "zero_density_draws": neg_inf,
@@ -112,6 +123,8 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
             "ess_fraction": 0.0,
             "raw_ess_fraction": raw_ess,
             "psis_ess_fraction": 0.0,
+            "max_weight_ratio": float("inf"),
+            "max_raw_weight_ratio": max_raw_ratio,
             "tail_samples": m_tail,
             "invalid_draws": invalid,
             "zero_density_draws": neg_inf,
@@ -129,6 +142,8 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
             "ess_fraction": raw_ess,
             "raw_ess_fraction": raw_ess,
             "psis_ess_fraction": raw_ess,
+            "max_weight_ratio": max_raw_ratio,
+            "max_raw_weight_ratio": max_raw_ratio,
             "tail_samples": m_tail,
             "invalid_draws": 0,
             "zero_density_draws": neg_inf,
@@ -142,6 +157,8 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
             "ess_fraction": 0.0,
             "raw_ess_fraction": raw_ess,
             "psis_ess_fraction": 0.0,
+            "max_weight_ratio": float("inf"),
+            "max_raw_weight_ratio": max_raw_ratio,
             "tail_samples": m_tail,
             "invalid_draws": invalid,
             "zero_density_draws": neg_inf,
@@ -157,9 +174,11 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
 
     smoothed_lw = sorted_lw.copy()
     smoothed_lw[total - m_tail :] = np.log(smoothed_tail)
+    lse_smoothed = float(logsumexp(smoothed_lw))
     psis_ess = float(
-        np.exp(2.0 * logsumexp(smoothed_lw) - logsumexp(2.0 * smoothed_lw)) / total
+        np.exp(2.0 * lse_smoothed - float(logsumexp(2.0 * smoothed_lw))) / total
     )
+    max_psis_ratio = float(total * np.exp(float(smoothed_lw[-1]) - lse_smoothed))
     ess_frac = min(raw_ess, psis_ess)
     return {
         "valid": True,
@@ -167,6 +186,8 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
         "ess_fraction": ess_frac,
         "raw_ess_fraction": raw_ess,
         "psis_ess_fraction": psis_ess,
+        "max_weight_ratio": max_psis_ratio,
+        "max_raw_weight_ratio": max_raw_ratio,
         "tail_samples": m_tail,
         "invalid_draws": 0,
         "zero_density_draws": neg_inf,

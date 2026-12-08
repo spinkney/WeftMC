@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import ctypes as ct
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import queue
 import time
@@ -634,6 +635,8 @@ def _run_mtm_ensemble(
     tries: int,
     start_policy: str,
     threads: int | str = "auto",
+    *,
+    starts_from_pool: bool = False,
 ) -> tuple[np.ndarray, list[float], int]:
     """Evaluate multi-chain MTM proposals in batched multi-threaded C++ passes on a shared NativePlan."""
     n_chains, d = starts.shape
@@ -649,7 +652,8 @@ def _run_mtm_ensemble(
     else:
         z0 = shared_plan.inverse(starts)
         radii = np.linalg.norm(z0, axis=1)
-        bad_r = ~np.isfinite(radii) | (radii > 6.0 * np.sqrt(max(d, 4)))
+        max_radius = (1.0e4 if starts_from_pool else 6.0) * np.sqrt(max(d, 4))
+        bad_r = ~np.isfinite(radii) | (radii > max_radius)
         if np.any(bad_r):
             z0[bad_r] = z_start
 
@@ -985,6 +989,8 @@ def sample(
         vi_source = VariationalResult.load_npz(
             starts, target=target if isinstance(target, StanTarget) else None
         )
+    auto_starts = starts is None or vi_source is not None
+    auto_vi_fitted = False
 
     if vi_source is not None:
         eff_chains = 4 if chains is None else int(chains)
@@ -1013,6 +1019,7 @@ def sample(
                 seed=seed,
                 warn_unreliable=False,
             )
+            auto_vi_fitted = True
             starts = _ensure_finite_grad_starts(
                 target, vi_source.initial_points(eff_chains, seed=None), seed
             )
@@ -1047,6 +1054,13 @@ def sample(
         and vi_source is not None
         and use_vi_plan
     )
+    if use_ensemble and draws < 250:
+        short_frac = min(1.0, max(0.0, (250.0 - float(draws)) / 150.0))
+        eff_khat_threshold = PSIS_KHAT_THRESHOLD - 0.05 * short_frac
+        eff_ess_threshold = PSIS_ESS_THRESHOLD + 0.15 * short_frac
+    else:
+        eff_khat_threshold = PSIS_KHAT_THRESHOLD
+        eff_ess_threshold = PSIS_ESS_THRESHOLD
 
     is_stan = isinstance(target, StanTarget)
     if is_stan:
@@ -1061,6 +1075,10 @@ def sample(
     else:
         batch_lib = batch or load_batch()
         backend = PythonTargetAdapter(target, dim)
+        if auto_vi_fitted and vi_source is not None and isinstance(vi_source.diagnostics, Mapping):
+            backend.score_calls += int(vi_source.diagnostics.get("gradient_calls", 0))
+            backend.lp_calls += int(vi_source.diagnostics.get("log_density_calls", 0))
+            backend.invalid_pilot += int(vi_source.diagnostics.get("invalid_evaluations", 0))
         density_check = backend.validate_starts(starts)
 
     kernel_lib = load_kernel()
@@ -1072,18 +1090,25 @@ def sample(
     preparation_forced_nuts = False
     ensemble_meta: dict | None = None
     ensemble_psis_override: dict | None = None
+    winning_pool_q: np.ndarray | None = None
+    winning_pool_raw_lw: np.ndarray | None = None
     try:
         if use_ensemble:
             def _psis_rank(p: dict) -> tuple:
                 v_ok = bool(p.get("valid", False)) and np.isfinite(p.get("k_hat", float("inf")))
-                p_ok = (
+                gate_ok = (
+                    v_ok
+                    and float(p["k_hat"]) < eff_khat_threshold
+                    and float(p.get("ess_fraction", 0.0)) >= eff_ess_threshold
+                )
+                chart_ok = (
                     v_ok
                     and float(p["k_hat"]) < PSIS_KHAT_THRESHOLD
                     and float(p.get("ess_fraction", 0.0)) >= PSIS_ESS_THRESHOLD
                 )
                 kv = float(p["k_hat"]) if v_ok else 1e9
                 ef = float(p.get("ess_fraction", 0.0)) if v_ok else 0.0
-                return (1 if p_ok else 0, 1 if v_ok else 0, -kv, ef)
+                return (1 if gate_ok else 0, 1 if chart_ok else 0, 1 if v_ok else 0, -kv, ef)
 
             def _make_dispersed_starts(rng_d: np.random.Generator, count: int) -> np.ndarray:
                 out_s = np.empty((count, dim), dtype=np.float64)
@@ -1095,9 +1120,17 @@ def sample(
                             if rad == 0.0
                             else rng_d.uniform(-rad, rad, size=(1, dim))
                         )
-                        # A custom Python target is wrapped by PythonTargetAdapter, which has no evaluate.
-                        evaluate = backend.evaluate if is_stan else backend.target.evaluate
-                        lp_c, g_c = evaluate(cand, score=True, strict=False)
+                        try:
+                            if is_stan:
+                                lp_c, g_c = backend.evaluate(cand, score=True, strict=False)
+                            else:
+                                # A custom Python target is wrapped by PythonTargetAdapter, which has no evaluate.
+                                backend.score_calls += 1
+                                lp_c, g_c = backend.target.evaluate(cand, score=True, strict=False)
+                        except FloatingPointError:
+                            if not is_stan:
+                                backend.invalid_pilot += 1
+                            continue
                         if np.isfinite(lp_c[0]) and np.all(np.isfinite(g_c)):
                             out_s[idx_s] = cand[0]
                             placed = True
@@ -1128,7 +1161,12 @@ def sample(
                         threads=threads,
                         refine="never",
                         seed=seed,
+                        warn_unreliable=False,
                     )
+                    if not is_stan and isinstance(vi_source.diagnostics, Mapping):
+                        backend.score_calls += int(vi_source.diagnostics.get("gradient_calls", 0))
+                        backend.lp_calls += int(vi_source.diagnostics.get("log_density_calls", 0))
+                        backend.invalid_pilot += int(vi_source.diagnostics.get("invalid_evaluations", 0))
 
                 raw_vi_psis = (
                     vi_source.diagnostics.get("primary_chart_psis")
@@ -1148,9 +1186,9 @@ def sample(
                 winning_scout: NativePlan | None = None
                 winning_starts: np.ndarray | None = None
 
-                # When Stein-IV VI fails the PSIS gate, run parallel entropy-regularized
+                # When Stein-IV VI fails the base PSIS chart check, run parallel entropy-regularized
                 # _prepare_chain scouts and select among charts near the top ELBO.
-                if best_rank[0] == 0:
+                if best_rank[1] == 0:
                     scout_rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(0x534354,)))
                     n_scouts = min(4 if dim <= 64 else 2, n_chains)
                     scout_inits = _make_dispersed_starts(scout_rng, n_scouts)
@@ -1192,7 +1230,7 @@ def sample(
                     n_eval_s = max(PSIS_DRAWS, n_chains * 4)
                     from .vi import _systematic_sir
 
-                    evaluated_scouts: list[tuple[int, NativePlan, float, tuple, dict, float, np.ndarray, np.ndarray]] = []
+                    evaluated_scouts: list[tuple[int, NativePlan, float, tuple, dict, float, np.ndarray, np.ndarray, np.ndarray]] = []
                     max_elbo = vi_elbo
                     for s_idx, sp in enumerate(scout_plans):
                         if sp is None:
@@ -1218,7 +1256,7 @@ def sample(
                                 if int(np.count_nonzero(finite_rows)) >= 8
                                 else 0.0
                             )
-                            evaluated_scouts.append((s_idx, sp, elbo_s, rk_s, ps_s, sd_min_s, q_s, sm_lw))
+                            evaluated_scouts.append((s_idx, sp, elbo_s, rk_s, ps_s, sd_min_s, q_s, sm_lw, lw_s))
                         except FloatingPointError:
                             sp.close()
 
@@ -1226,9 +1264,9 @@ def sample(
                     # so a locally Gaussian flatland mode with lower evidence never beats the posterior mode.
                     elbo_floor = max_elbo - 8.0 if np.isfinite(max_elbo) else -float("inf")
                     if vi_elbo < elbo_floor:
-                        best_rank = (-1, -1, -1e9, 0.0)
+                        best_rank = (-1, -1, -1, -1e9, 0.0)
 
-                    for s_idx, sp, elbo_s, rk_s, ps_s, sd_min_s, q_s, sm_lw in evaluated_scouts:
+                    for s_idx, sp, elbo_s, rk_s, ps_s, sd_min_s, q_s, sm_lw, lw_s in evaluated_scouts:
                         if elbo_s >= elbo_floor and rk_s > best_rank:
                             if winning_scout is not None:
                                 winning_scout.close()
@@ -1236,6 +1274,8 @@ def sample(
                             best_psis = ps_s
                             best_rank = rk_s
                             best_min_sd = sd_min_s
+                            winning_pool_q = q_s
+                            winning_pool_raw_lw = lw_s
                             sir_s = _systematic_sir(scout_rng, q_s, sm_lw, max(n_chains * 2, 128))
                             uniq: list[np.ndarray] = []
                             seen_b: set[bytes] = set()
@@ -1257,10 +1297,12 @@ def sample(
 
                 # If even the best chart collapsed onto a boundary/funnel singularity (< 5e-4 SD with failed PSIS),
                 # fall back to dispersed unconstrained starts so chains aren't trapped in a 1e-5 basis.
-                if best_rank[0] == 0 and float(best_psis.get("k_hat", 99.0)) >= 0.70 and best_min_sd < 5e-4:
+                if best_rank[1] == 0 and float(best_psis.get("k_hat", 99.0)) >= 0.70 and best_min_sd < 5e-4:
                     if winning_scout is not None:
                         winning_scout.close()
                         winning_scout = None
+                    winning_pool_q = None
+                    winning_pool_raw_lw = None
                     disp_rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(0x44495350,)))
                     starts = _make_dispersed_starts(disp_rng, n_chains)
                     shared_plan = _prepare_chain(
@@ -1275,7 +1317,21 @@ def sample(
                         starts = winning_starts
                     plans = [shared_plan] * n_chains
                     owns_plan = [True] + [False] * (n_chains - 1)
-                    ensemble_psis_override = best_psis
+                    # Re-audit a gate-passing scout on an independent holdout batch so selecting the best
+                    # of multiple scouts does not admit a lucky sample; pool both batches for MTM starts.
+                    if best_rank[0] == 1 and (kernel == "auto" or kernel == "mtm"):
+                        hold_rng = np.random.default_rng(_seed64(substreams[0][1]))
+                        z_hold = latent_mixture_draw(hold_rng, PSIS_DRAWS, dim)
+                        q_hold, lp_hold = _evaluate_latent(
+                            kernel_lib, backend, is_stan, shared_plan, z_hold, threads=threads
+                        )
+                        lw_hold = lp_hold - latent_mixture_logpdf(z_hold)
+                        ensemble_psis_override = psis_diagnostics(lw_hold)
+                        if winning_pool_q is not None and winning_pool_raw_lw is not None:
+                            winning_pool_q = np.vstack([winning_pool_q, q_hold])
+                            winning_pool_raw_lw = np.concatenate([winning_pool_raw_lw, lw_hold])
+                    else:
+                        ensemble_psis_override = best_psis
                 else:
                     shared_plan = vi_source.to_plan()
                     plans = [shared_plan] * n_chains
@@ -1401,8 +1457,8 @@ def sample(
         def _chain_passes(p: dict) -> bool:
             return bool(
                 p["valid"]
-                and p["k_hat"] < PSIS_KHAT_THRESHOLD
-                and p["ess_fraction"] >= PSIS_ESS_THRESHOLD
+                and p["k_hat"] < eff_khat_threshold
+                and p["ess_fraction"] >= eff_ess_threshold
             )
 
         gate1_passed = bool(chain_psis and all(_chain_passes(p) for p in chain_psis))
@@ -1605,13 +1661,66 @@ def sample(
         rejected_proposals: int | None = None
 
         if selected_kernel == "variational_mtm":
-            default_mtm_warmup = 20 if use_ensemble else 128
-            actual_warmup = default_mtm_warmup if warmup is None else int(warmup)
             min_ess_frac = min((p["ess_fraction"] for p in chain_psis), default=0.0)
-            tries = 1 if min_ess_frac >= 0.80 else (4 if min_ess_frac >= 0.35 else 8)
+            psis_tails = [float(p.get("max_weight_ratio", float("inf"))) for p in chain_psis]
+            raw_tails = [float(p.get("max_raw_weight_ratio", float("inf"))) for p in chain_psis]
+            fin_psis_tails = [w for w in psis_tails if math.isfinite(w)]
+            fin_raw_tails = [w for w in raw_tails if math.isfinite(w)]
+            unbounded_tail = bool(chain_psis) and not fin_psis_tails and not fin_raw_tails
+            max_psis_tail = max(fin_psis_tails) if fin_psis_tails else (max(fin_raw_tails) if fin_raw_tails else 1.0)
+            max_raw_tail = max(fin_raw_tails) if fin_raw_tails else max_psis_tail
+            tail_for_tries = float("inf") if unbounded_tail else max(max_psis_tail, max_raw_tail)
+            fin_k_vals = [float(p["k_hat"]) for p in chain_psis if np.isfinite(p.get("k_hat", float("inf")))]
+            max_k_for_tries = (
+                float("inf")
+                if any(not np.isfinite(p.get("k_hat", float("inf"))) for p in chain_psis)
+                else (max(fin_k_vals) if fin_k_vals else 0.0)
+            )
+            if min_ess_frac >= 0.90 and max_k_for_tries <= 0.25 and tail_for_tries <= 3.5:
+                tries = 1
+            elif min_ess_frac >= 0.35 and tail_for_tries <= 80.0:
+                tries = 4
+            else:
+                tries = 8
+
+            if use_ensemble:
+                if unbounded_tail or not gate_passed:
+                    default_mtm_warmup = 256
+                else:
+                    k_pos = max(0.0, min(0.70, max_k_for_tries if math.isfinite(max_k_for_tries) else 0.70))
+                    horizon_ratio = max(1.0, float(n_chains * (20 + draws) * tries) / float(PSIS_DRAWS))
+                    eff_tail = max(max_psis_tail, 0.75 * max_raw_tail) * (horizon_ratio ** k_pos)
+                    default_mtm_warmup = min(
+                        256, max(20, int(math.ceil(3.0 * eff_tail / float(tries))))
+                    )
+            else:
+                default_mtm_warmup = 128
+            actual_warmup = default_mtm_warmup if warmup is None else int(warmup)
             proposals = n_chains * (actual_warmup + draws) * tries
             rejected_proposals = 0
             if use_ensemble and n_chains > 1:
+                starts_from_pool = False
+                if start_policy == "original" and not preparation_forced_nuts:
+                    mtm_init_rng = np.random.default_rng(
+                        np.random.SeedSequence(seed, spawn_key=(0x4D544D53,))
+                    )
+                    if winning_pool_q is not None and winning_pool_raw_lw is not None:
+                        from .vi import _systematic_sir
+
+                        valid_rows = np.all(np.isfinite(winning_pool_q), axis=1) & np.isfinite(
+                            winning_pool_raw_lw
+                        )
+                        if np.any(valid_rows):
+                            chain_starts = _systematic_sir(
+                                mtm_init_rng,
+                                winning_pool_q[valid_rows],
+                                winning_pool_raw_lw[valid_rows],
+                                n_chains,
+                            )
+                            starts_from_pool = True
+                    elif auto_starts and vi_source is not None:
+                        chain_starts = vi_source._raw_sir_starts(n_chains, mtm_init_rng)
+                        starts_from_pool = True
                 result, acceptance, rejected_proposals = _run_mtm_ensemble(
                     kernel_lib,
                     batch_lib,
@@ -1625,6 +1734,7 @@ def sample(
                     tries,
                     start_policy,
                     threads=threads,
+                    starts_from_pool=starts_from_pool,
                 )
             else:
                 for c in range(n_chains):
@@ -1776,6 +1886,18 @@ def sample(
             else (float(max(finite_khats)) if finite_khats else None)
         )
         min_ess = float(min(p["ess_fraction"] for p in chain_psis)) if chain_psis else None
+        psis_w_vals = [float(p.get("max_weight_ratio", float("inf"))) for p in chain_psis]
+        raw_w_vals = [float(p.get("max_raw_weight_ratio", float("inf"))) for p in chain_psis]
+        max_weight_ratio = (
+            (float("inf") if any(not math.isfinite(w) for w in psis_w_vals) else float(max(psis_w_vals)))
+            if chain_psis
+            else None
+        )
+        max_raw_weight_ratio = (
+            (float("inf") if any(not math.isfinite(w) for w in raw_w_vals) else float(max(raw_w_vals)))
+            if chain_psis
+            else None
+        )
 
         info = {
             "production_kernel": selected_kernel,
@@ -1792,10 +1914,12 @@ def sample(
                 "passed": gate_passed,
                 "gate1_passed": gate1_passed,
                 "draws_per_chain": PSIS_DRAWS if chain_psis else 0,
-                "k_hat_threshold": PSIS_KHAT_THRESHOLD,
-                "ess_fraction_threshold": PSIS_ESS_THRESHOLD,
+                "k_hat_threshold": eff_khat_threshold,
+                "ess_fraction_threshold": eff_ess_threshold,
                 "max_k_hat": max_k_hat,
                 "min_ess_fraction": min_ess,
+                "max_weight_ratio": max_weight_ratio,
+                "max_raw_weight_ratio": max_raw_weight_ratio,
                 "chains": chain_psis,
                 "gate1_chains": gate1_psis,
                 "gate2_chains": gate2_psis,
@@ -1847,8 +1971,37 @@ def _sampler_health(info: Mapping) -> dict | None:
     elif kernel == "gist":
         chains = info.get("gist_chains") or []
     elif kernel == "variational_mtm":
+        tail_ratio: float | None = None
+        if info.get("ensemble_warmup"):
+            gate = info.get("psis_gate") or {}
+            w_psis = gate.get("max_weight_ratio")
+            w_raw = gate.get("max_raw_weight_ratio")
+            if w_psis is not None and math.isfinite(float(w_psis)):
+                tail_ratio = float(w_psis)
+            elif w_raw is not None:
+                tail_ratio = float(w_raw)
+            elif w_psis is not None:
+                tail_ratio = float(w_psis)
+            max_k = gate.get("max_k_hat")
+            if (
+                tail_ratio is not None
+                and math.isfinite(tail_ratio)
+                and max_k is not None
+                and math.isfinite(float(max_k))
+                and float(max_k) > 0.0
+            ):
+                k_eff = min(float(max_k), 0.85)
+                m_gate = max(1, int(gate.get("draws_per_chain") or PSIS_DRAWS))
+                pareto_scale = (0.02 ** (-k_eff / (1.0 - k_eff))) / max(1.0, float(m_gate) ** k_eff)
+                tail_ratio *= max(1.0, pareto_scale)
         return proposal_health(
-            info.get("proposals"), info.get("rejected_proposals"), chains=int(info.get("chains") or 0)
+            info.get("proposals"),
+            info.get("rejected_proposals"),
+            chains=int(info.get("chains") or 0),
+            max_weight_ratio=tail_ratio,
+            warmup=info.get("warmup") if tail_ratio is not None else None,
+            draws=info.get("draws") if tail_ratio is not None else None,
+            tries=info.get("tries") if tail_ratio is not None else None,
         )
     else:
         return None
