@@ -191,6 +191,7 @@ struct WeftViRefineConfig {
   int max_depth;             // default 8 (d < 8) or 10 (d >= 8)
   double target_fidelity;    // default 0.95
   int recovery_windows;      // default 1
+  int diagonal_frame;        // 1 = run in the marginal-scale diagonal chart with transient metric adaptation
 };
 
 struct WeftEnsembleNutsConfig {
@@ -1779,6 +1780,48 @@ std::shared_ptr<weftmc::LowRankBasis> unpack_basis(int d, int r_basis,
   return std::make_shared<weftmc::LowRankBasis>(std::move(diag_vec), std::move(dir_vecs), std::move(mult_vec));
 }
 
+// Chart that the VI refinement chains run in. The Stein chart freezes its low-rank directions.
+// When the caller reports that the chart is far from the posterior (the held-out log-ratio rule
+// that fit_transport uses for its own diagonal fallback), those directions pinch trajectories
+// away from the variational mean, so they are dropped: the chains run in the marginal-scale
+// diagonal chart and sample_nuts_impl adapts a transient diagonal metric there.
+const WeftPlan* refinement_plan(const WeftPlan* plan, const WeftViRefineConfig* cfg,
+                                WeftPlan& holder) {
+  const std::size_t d = plan->dimension;
+  const bool has_gaussian = plan->gaussian_basis && plan->gaussian_mean.size() == d;
+  if (cfg->diagonal_frame != 0 && has_gaussian) {
+    weftmc::Vec scales = plan->marginal_scales.size() == d
+        ? plan->marginal_scales
+        : plan->gaussian_basis->marginal_scales();
+    bool usable = scales.size() == d;
+    for (double s : scales) usable = usable && std::isfinite(s) && s > 0.0;
+    if (usable) {
+      holder = *plan;
+      auto diagonal_basis = std::make_shared<weftmc::LowRankBasis>(
+          std::move(scales), std::vector<weftmc::Vec>{}, weftmc::Vec{});
+      holder.map = std::make_shared<weftmc::LowRankTransport>(
+          plan->gaussian_mean, diagonal_basis,
+          std::vector<weftmc::Vec>{}, weftmc::transport_detail::identity_parameters(0));
+      holder.diagonal_fallback = true;
+      holder.z_start.assign(d, 0.0);
+      holder.q_start = plan->gaussian_mean;
+      holder.user_initial = plan->gaussian_mean;
+      return &holder;
+    }
+  }
+  if (has_gaussian && std::string(plan->map->kind()) != "affine") {
+    holder = *plan;
+    holder.map = std::make_shared<weftmc::LowRankTransport>(
+        plan->gaussian_mean, plan->gaussian_basis,
+        std::vector<weftmc::Vec>{}, weftmc::transport_detail::identity_parameters(0));
+    holder.z_start.assign(d, 0.0);
+    holder.q_start = plan->gaussian_mean;
+    holder.user_initial = plan->gaussian_mean;
+    return &holder;
+  }
+  return plan;
+}
+
 } // namespace
 
 extern "C" {
@@ -2760,18 +2803,8 @@ int weft_refine_vi_stan(const void* raw_plan,
                    "invalid arguments in weft_refine_vi_stan");
     const std::size_t d = plan->dimension;
     WeftPlan affine_holder;
-    const WeftPlan* exec_plan = plan;
-    if (plan->gaussian_basis && plan->gaussian_mean.size() == d &&
-        std::string(plan->map->kind()) != "affine") {
-      affine_holder = *plan;
-      affine_holder.map = std::make_shared<weftmc::LowRankTransport>(
-          plan->gaussian_mean, plan->gaussian_basis,
-          std::vector<weftmc::Vec>{}, weftmc::transport_detail::identity_parameters(0));
-      affine_holder.z_start.assign(d, 0.0);
-      affine_holder.q_start = plan->gaussian_mean;
-      affine_holder.user_initial = plan->gaussian_mean;
-      exec_plan = &affine_holder;
-    }
+    const WeftPlan* exec_plan = refinement_plan(plan, cfg, affine_holder);
+    const bool diagonal_frame = exec_plan->diagonal_fallback;
     const std::size_t n_c = static_cast<std::size_t>(cfg->chains);
     const std::size_t n_s = static_cast<std::size_t>(cfg->draws_per_chain);
     const std::size_t nt = std::min<std::size_t>(
@@ -2836,6 +2869,7 @@ int weft_refine_vi_stan(const void* raw_plan,
 
     std::ostringstream js;
     js << "{\"enabled\":true,\"method\":\"stein_nuts\""
+       << ",\"diagonal_frame\":" << (diagonal_frame ? "true" : "false")
        << ",\"chains\":" << n_c
        << ",\"warmup_steps\":" << cfg->warmup
        << ",\"draws_per_chain\":" << n_s
@@ -2879,18 +2913,8 @@ int weft_refine_vi_callback(const void* raw_plan,
                    "invalid arguments in weft_refine_vi_callback");
     const std::size_t d = plan->dimension;
     WeftPlan affine_holder;
-    const WeftPlan* exec_plan = plan;
-    if (plan->gaussian_basis && plan->gaussian_mean.size() == d &&
-        std::string(plan->map->kind()) != "affine") {
-      affine_holder = *plan;
-      affine_holder.map = std::make_shared<weftmc::LowRankTransport>(
-          plan->gaussian_mean, plan->gaussian_basis,
-          std::vector<weftmc::Vec>{}, weftmc::transport_detail::identity_parameters(0));
-      affine_holder.z_start.assign(d, 0.0);
-      affine_holder.q_start = plan->gaussian_mean;
-      affine_holder.user_initial = plan->gaussian_mean;
-      exec_plan = &affine_holder;
-    }
+    const WeftPlan* exec_plan = refinement_plan(plan, cfg, affine_holder);
+    const bool diagonal_frame = exec_plan->diagonal_fallback;
     const std::size_t n_c = static_cast<std::size_t>(cfg->chains);
     const std::size_t n_s = static_cast<std::size_t>(cfg->draws_per_chain);
     const int eff_depth = cfg->max_depth > 0 ? cfg->max_depth : (d < 8 ? 8 : 10);
@@ -2942,6 +2966,7 @@ int weft_refine_vi_callback(const void* raw_plan,
 
     std::ostringstream js;
     js << "{\"enabled\":true,\"method\":\"stein_nuts\""
+       << ",\"diagonal_frame\":" << (diagonal_frame ? "true" : "false")
        << ",\"chains\":" << n_c
        << ",\"warmup_steps\":" << cfg->warmup
        << ",\"draws_per_chain\":" << n_s

@@ -23,7 +23,13 @@ from .bridge import (
     load_kernel,
     resolve_threads,
 )
-from .diagnostics import PSIS_K_HAT_RELIABLE, psis_is_reliable, warn_diagnostic
+from .diagnostics import (
+    PSIS_K_HAT_RELIABLE,
+    format_trajectory_health,
+    psis_is_reliable,
+    trajectory_health,
+    warn_diagnostic,
+)
 from .insights import PosteriorInsights, build_posterior_insights, probe_stan_constraints
 from .psis import psis_diagnostics, psis_smooth_weights
 from .sampler import (
@@ -633,6 +639,9 @@ class VariationalResult:
                 f"draws_per_chain={ref.get('draws_per_chain')}, "
                 f"grads={ref.get('gradient_calls', 0)}, wall={ref.get('wall_seconds', 0.0):.3f}s"
             )
+            health = ref.get("health")
+            if isinstance(health, Mapping):
+                header += f"\nRefinementHealth: {format_trajectory_health(health)}"
         rule = "-" * min(124, max(len(line) for line in header.splitlines()))
         message = self.reliability()["message"]
         if message:
@@ -1801,6 +1810,25 @@ def _warn_if_unreliable(result: "VariationalResult", *, stacklevel: int = 2) -> 
         warn_diagnostic(message, stacklevel=stacklevel + 1)
 
 
+def _refinement_needs_diagonal_frame(plan_diagnostics: Mapping, dim: int) -> bool:
+    """Apply fit_transport's diagonal-fallback rule to the chart the refinement is about to run in.
+
+    ``native/include/weftmc/transport.hpp`` drops a chart's frozen off-diagonal directions when
+    ``d >= 12`` and the held-out log-ratio standard deviation of the affine chart exceeds
+    ``max(1.45, 0.071 * sqrt(d))``. The refinement runs because the same chart already failed the
+    PSIS check, so the same evidence decides whether its low-rank directions can be trusted.
+    """
+    if dim < 12:
+        return False
+    audit = plan_diagnostics.get("selected_audit") or {}
+    if audit.get("invalid"):
+        return True
+    log_ratio_sd = audit.get("log_ratio_sd")
+    if log_ratio_sd is None or not np.isfinite(log_ratio_sd):
+        return True
+    return float(log_ratio_sd) > max(1.45, 0.071 * float(np.sqrt(dim)))
+
+
 def _stein_chart_nuts_refine(
     kernel_lib,
     backend,
@@ -1815,8 +1843,13 @@ def _stein_chart_nuts_refine(
     draws: int,
     threads: int | str,
     seed64: int,
+    diagonal_frame: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Run native C++17 multi-chain NUTS inside the fitted Stein-IV chart when PSIS k_hat > 0.5.
+
+    With ``diagonal_frame=True`` the chains run in the chart's marginal-scale diagonal frame and adapt
+    a transient diagonal metric, as ``sample`` does on its ``diagonal_fallback`` charts, instead of
+    trusting the chart's frozen low-rank directions.
 
     Chains run concurrently across ``WorkerPool`` worker threads (with 16 MB POSIX stacks) while
     deriving per-chain SplitMix64 seeds solely from ``seed64`` and chain index, ensuring exact
@@ -1860,6 +1893,7 @@ def _stein_chart_nuts_refine(
         max_depth=8 if d < 8 else 10,
         target_fidelity=0.95,
         recovery_windows=2,
+        diagonal_frame=int(bool(diagonal_frame)),
     )
     out_3d = np.empty((n_chains, draws_per_chain, d), dtype=np.float64)
     out_inter = np.empty((n_chains * draws_per_chain, d), dtype=np.float64)
@@ -2224,10 +2258,12 @@ def fit_vi(
                 draws=draws,
                 threads=threads,
                 seed64=_seed64(ref_seq),
+                diagonal_frame=_refinement_needs_diagonal_frame(best_plan.diagnostics, dim),
             )
             if ref_info.get("enabled"):
                 final_draws = ref_draws_2d
                 ens_draws_3d = ref_3d
+                ref_info["health"] = trajectory_health(ref_info.get("nuts_chains", ()))
 
         resolved_names: Sequence[str] | None = param_names
         auto_groups: Mapping[str, Sequence[int]] | None = None
