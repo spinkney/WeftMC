@@ -553,10 +553,15 @@ class VariationalResult:
             from .stan_io import resolve_unconstrained_names
 
             p_names, _ = resolve_unconstrained_names(target.model)
+        saved_constraints = diag_saved.get("constraint_specs") if isinstance(diag_saved, Mapping) else None
+        if saved_constraints is None and target is not None:
+            saved_constraints = probe_stan_constraints(target.model)
+        con_names = target.model.param_names() if target is not None and ins_dict.get("parameter_names") is None else None
         gauss_res = np.zeros(d, dtype=np.float64)
         insights = build_posterior_insights(
             dimension=d,
             param_names=p_names,
+            constrained_param_names=con_names,
             basis_diagonal=b_diag,
             basis_directions=b_dirs,
             basis_multipliers=b_mults,
@@ -569,6 +574,7 @@ class VariationalResult:
             transport_kind="affine",
             mean=mean,
             proposal_draws=prop,
+            constraint_specs=saved_constraints,
             stan_source=getattr(target, "stan_source", None) if target is not None else None,
         )
         return cls(
@@ -1815,12 +1821,18 @@ def _refinement_needs_diagonal_frame(plan_diagnostics: Mapping, dim: int) -> boo
 
     ``native/include/weftmc/transport.hpp`` drops a chart's frozen off-diagonal directions when
     ``d >= 12`` and the held-out log-ratio standard deviation of the affine chart exceeds
-    ``max(1.45, 0.071 * sqrt(d))``. The refinement runs because the same chart already failed the
-    PSIS check, so the same evidence decides whether its low-rank directions can be trusted.
+    ``max(1.45, 0.071 * sqrt(d))``. ``refinement_plan`` in ``native/weft_kernel.cpp`` strips any
+    nonlinear transport back to the Gaussian affine chart, so when ``selected_kind`` is nonlinear we
+    audit ``gaussian_holdout`` (the affine chart refinement runs in) rather than ``selected_audit``.
     """
     if dim < 12:
         return False
-    audit = plan_diagnostics.get("selected_audit") or {}
+    kind = plan_diagnostics.get("selected_kind", "affine")
+    gauss_audit = plan_diagnostics.get("gaussian_holdout")
+    if kind != "affine" and isinstance(gauss_audit, Mapping) and gauss_audit:
+        audit = gauss_audit
+    else:
+        audit = plan_diagnostics.get("selected_audit") or {}
     if audit.get("invalid"):
         return True
     log_ratio_sd = audit.get("log_ratio_sd")
@@ -2411,9 +2423,23 @@ def diagnose(
         res = target_or_result
         if prior_scales is None and param_names is None and groups is None:
             return res.insights
+        stan_target = res._stan_target
+        auto_groups: Mapping[str, Sequence[int]] | None = None
+        if groups is None and param_names is None and stan_target is not None:
+            from .stan_io import resolve_unconstrained_names
+
+            _, fam_groups = resolve_unconstrained_names(stan_target.model)
+            if fam_groups:
+                auto_groups = fam_groups
+        resolved_con_names = (
+            stan_target.model.param_names()
+            if stan_target is not None and param_names is None
+            else None
+        )
         return build_posterior_insights(
             dimension=len(res.mean),
             param_names=param_names if param_names is not None else res.insights.parameter_names,
+            constrained_param_names=resolved_con_names,
             basis_diagonal=res.basis_diagonal,
             basis_directions=res.basis_directions,
             basis_multipliers=res.basis_multipliers,
@@ -2425,10 +2451,11 @@ def diagnose(
             psis=res.psis,
             transport_kind=str(res.diagnostics.get("selected_kind", "affine")),
             prior_scales=prior_scales,
-            groups=groups,
+            groups=groups if groups is not None else auto_groups,
             mean=res.mean,
             proposal_draws=res.proposal_draws,
             constraint_specs=res.diagnostics.get("constraint_specs"),
+            stan_source=getattr(stan_target, "stan_source", None) if stan_target is not None else None,
         )
     vi_res = fit_vi(
         target_or_result,

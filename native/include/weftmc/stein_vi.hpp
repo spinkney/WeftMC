@@ -263,6 +263,7 @@ struct SteinAtlasChart {
   std::shared_ptr<const LowRankBasis> basis;
   std::shared_ptr<const TransportMap> map;
   TransportEvidence audit;
+  TransportEvidence gaussian_audit;
   std::string kind = "affine";
 };
 
@@ -4195,7 +4196,7 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
 
   // 5. Populate resolved atlas charts when multiple distinct basins were discovered.
   out.atlas_charts.push_back(SteinAtlasChart{
-      out.mean, out.basis, out.map, out.selected_audit, out.selected_kind});
+      out.mean, out.basis, out.map, out.selected_audit, out.gaussian_holdout, out.selected_kind});
 
   if (loc_basins.size() > 1 && d <= 128 && !options.preserve_basin) {
     const double primary_init_elbo = loc_basins[0].ev.mean;
@@ -4266,6 +4267,8 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
       auto sec_aff = std::make_shared<LowRankTransport>(
           sec_mean, sec_basis, std::vector<Vec>{}, transport_detail::identity_parameters(0));
       std::shared_ptr<const TransportMap> sec_map = sec_aff;
+      TransportEvidence sec_gauss_audit;
+      bool have_sec_gauss_audit = false;
 
       // Optional lightweight SAS warp on secondary basin when d <= 24 and budget remains.
       if (want_nonlinear && d <= 24 && !out.fitting_budget_exhausted &&
@@ -4296,6 +4299,8 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
           if (!s_hold.invalid && (a_hold.invalid || (s_hold.mean > a_hold.mean + 0.05 &&
                                                      s_hold.log_ratio_sd <= 1.20 * std::max(0.8, a_hold.log_ratio_sd)))) {
             sec_map = std::move(s_cand);
+            sec_gauss_audit = a_hold;
+            have_sec_gauss_audit = true;
           }
         } catch (const variational_detail::BudgetExhausted&) {
           out.fitting_budget_exhausted = true;
@@ -4308,7 +4313,7 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
         std::string sec_kind = sec_map->kind();
         out.atlas_charts.push_back(SteinAtlasChart{
             std::move(sec_mean), std::move(sec_basis), std::move(sec_map),
-            sec_audit, std::move(sec_kind)});
+            sec_audit, have_sec_gauss_audit ? sec_gauss_audit : sec_audit, std::move(sec_kind)});
       }
     }
 
@@ -4332,6 +4337,7 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
         out.basis = out.atlas_charts[0].basis;
         out.map = out.atlas_charts[0].map;
         out.selected_audit = out.atlas_charts[0].audit;
+        out.gaussian_holdout = out.atlas_charts[0].gaussian_audit;
         out.selected_kind = out.atlas_charts[0].kind;
         out.marginal_scales = out.basis->marginal_scales();
         out.conditional_scales = out.basis->conditional_scales();
