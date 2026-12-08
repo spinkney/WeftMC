@@ -1075,7 +1075,9 @@ def sample(
                             if rad == 0.0
                             else rng_d.uniform(-rad, rad, size=(1, dim))
                         )
-                        lp_c, g_c = backend.evaluate(cand, score=True, strict=False)
+                        # A custom Python target is wrapped by PythonTargetAdapter, which has no evaluate.
+                        evaluate = backend.evaluate if is_stan else backend.target.evaluate
+                        lp_c, g_c = evaluate(cand, score=True, strict=False)
                         if np.isfinite(lp_c[0]) and np.all(np.isfinite(g_c)):
                             out_s[idx_s] = cand[0]
                             placed = True
