@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import re
 import numpy as np
 
+from .diagnostics import PSIS_K_HAT_RELIABLE
+
 
 @dataclass(frozen=True)
 class S2ZRidgeFinding:
@@ -65,6 +67,16 @@ class CenteringAdvice:
     max_rho: float
     s2z_coupled: bool
     recommendation: str
+    # Where prior_sd came from: "explicit" (prior_scales=...), "stan_source" (the block's sampling
+    # statement), or "unit_default" (assumed standardized, prior sd 1).
+    prior_sd_source: str = "unit_default"
+    # Scale parameter the Stan program uses as the block's prior scale, if any.
+    scale_parent: str | None = None
+    # Median over the block of 1/cond_sd^2 - 1/prior_sd^2: the likelihood precision of one effect in
+    # the block's own units, which is the variance-stabilizing partial-centering weight.
+    likelihood_precision: float | None = None
+    # False when the variational fit behind these numbers failed the PSIS k-hat check.
+    reliable: bool = True
 
     def to_dict(self) -> dict:
         return {
@@ -78,6 +90,10 @@ class CenteringAdvice:
             "max_rho": self.max_rho,
             "s2z_coupled": self.s2z_coupled,
             "recommendation": self.recommendation,
+            "prior_sd_source": self.prior_sd_source,
+            "scale_parent": self.scale_parent,
+            "likelihood_precision": self.likelihood_precision,
+            "reliable": self.reliable,
         }
 
 
@@ -266,9 +282,21 @@ class PosteriorInsights:
         if self.centering_weights:
             lines.append("Partial-Centering Weights:")
             for c in self.centering_weights:
+                if c.prior_sd_source == "stan_source":
+                    origin = f"from {c.scale_parent}" if c.scale_parent else "from the Stan program"
+                elif c.prior_sd_source == "explicit":
+                    origin = "from prior_scales"
+                else:
+                    origin = "assumed"
                 lines.append(
-                    f"  - {c.group_name}[{c.size}]: lambda={c.lambda_weight:.3f} -> "
+                    f"  - {c.group_name}[{c.size}]: lambda={c.lambda_weight:.3f} "
+                    f"(prior sd {c.prior_sd:.3g} {origin}, cond sd {c.median_conditional_sd:.3g}) -> "
                     f"{c.classification} ({c.recommendation})"
+                )
+            if any(not c.reliable for c in self.centering_weights):
+                lines.append(
+                    f"  Low confidence: PSIS k_hat={k_str} exceeds {PSIS_K_HAT_RELIABLE}, and these weights are "
+                    "evaluated at the variational estimate of each scale."
                 )
         else:
             lines.append("Partial-Centering Weights: no hierarchical blocks detected.")
@@ -520,6 +548,131 @@ def _resolve_prior_sd(
     if len(arr) != d or not np.all(np.isfinite(arr)) or not np.all(arr > 0.0):
         raise ValueError("Array prior_scales must have length target.dimension and positive entries")
     return arr[indices], True
+
+
+@dataclass(frozen=True)
+class _SourcePrior:
+    """Prior scale of a parameter block read from its Stan sampling statement."""
+
+    scale: float              # effective prior sd in unconstrained coordinates: E_q[scale^-2]^(-1/2)
+    parent: str | None        # scale parameter name when the scale is a parameter
+    distribution: str         # "normal", "lognormal" or "std_normal"
+
+
+_NUMERIC_LITERAL_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_]\w*$")
+
+
+def _prior_precision_of_scale(
+    scale_index: int,
+    mean_vec: np.ndarray,
+    marg_sd: np.ndarray,
+    constraint_specs: Sequence[Mapping],
+) -> float | None:
+    """E_q[tau^-2] for a scalar scale parameter tau under the Gaussian variational marginal.
+
+    At a reverse-KL optimum a Gaussian fit's precision equals the expected negative Hessian, so the
+    prior part of a centered block's conditional precision is E_q[1/tau^2], not 1/E_q[tau]^2. For
+    ``real<lower=0>`` the unconstrained coordinate is u = log tau ~ N(m, s^2), which gives
+    exp(-2m + 2s^2) in closed form. The variance term is capped at s = 1 so a diffuse fit cannot
+    dominate it. Other constraints use the plug-in value at the variational mean.
+    """
+    spec = constraint_specs[scale_index]
+    kind = spec.get("kind")
+    m = float(mean_vec[scale_index])
+    if kind == "exp_lower" and float(spec.get("lower") or 0.0) == 0.0:
+        s = min(float(marg_sd[scale_index]), 1.0) if np.isfinite(marg_sd[scale_index]) else 0.0
+        log_prec = -2.0 * m + 2.0 * s * s
+        return float(np.exp(log_prec)) if abs(log_prec) < 700.0 else None
+    if kind == "identity":
+        tau = m
+    elif kind == "exp_lower":
+        tau = float(spec.get("lower") or 0.0) + float(np.exp(m)) if abs(m) < 700.0 else float("nan")
+    elif kind == "logit_bounded" and spec.get("lower") is not None and spec.get("upper") is not None:
+        lb, ub = float(spec["lower"]), float(spec["upper"])
+        tau = lb + (ub - lb) / (1.0 + float(np.exp(-m))) if abs(m) < 700.0 else float("nan")
+    else:
+        return None
+    if not np.isfinite(tau) or tau <= 0.0:
+        return None
+    return float(1.0 / (tau * tau))
+
+
+def _source_prior_scales(
+    stan_source: str | None,
+    names: Sequence[str],
+    mean_vec: np.ndarray | None,
+    marg_sd: np.ndarray,
+    constraint_specs: Sequence[Mapping] | None,
+) -> dict[str, _SourcePrior]:
+    """Prior scale of every parameter block that the Stan program gives a normal-family prior.
+
+    Handles ``x ~ std_normal()``, ``x ~ normal(m, s)`` and ``x ~ lognormal(m, s)`` (and their
+    ``_lpdf`` forms) where ``s`` is a numeric literal or a scalar parameter. A normal prior applies
+    to unconstrained blocks and a lognormal prior to ``<lower=0>`` blocks, so that ``s`` is the prior
+    standard deviation of the block's unconstrained coordinates, which is what cond_sd measures.
+    """
+    if not stan_source:
+        return {}
+    from .reparam import _ParamDecl, _iter_dist_calls, _parse_param_decls
+    from .stan_io import split_stan_blocks, strip_stan_comments
+
+    try:
+        blocks_src = split_stan_blocks(stan_source)
+    except Exception:
+        return {}
+    if "parameters" not in blocks_src or "model" not in blocks_src:
+        return {}
+    decls = {
+        item.name: item
+        for item in _parse_param_decls(blocks_src["parameters"][2])
+        if isinstance(item, _ParamDecl)
+    }
+    model_clean = strip_stan_comments(blocks_src["model"][2])
+    index_of = {nm: j for j, nm in enumerate(names)}
+    have_specs = (
+        constraint_specs is not None and mean_vec is not None and len(constraint_specs) == len(names)
+    )
+
+    def _block_kinds(block: str) -> set[str]:
+        if not have_specs:
+            return set()
+        return {
+            str(constraint_specs[j].get("kind"))
+            for j, nm in enumerate(names)
+            if _split_stan_name(nm)[:1] == [block]
+        }
+
+    def _scale(expr: str) -> tuple[float | None, str | None]:
+        text = expr.strip()
+        if _NUMERIC_LITERAL_RE.match(text):
+            val = float(text)
+            return (val, None) if np.isfinite(val) and val > 0.0 else (None, None)
+        if not (_IDENTIFIER_RE.match(text) and text in decls and text in index_of and have_specs):
+            return None, None
+        decl = decls[text]
+        if decl.type_kw != "real" or decl.array_size or decl.size_expr:
+            return None, None
+        prec = _prior_precision_of_scale(index_of[text], mean_vec, marg_sd, constraint_specs)
+        if prec is None or not np.isfinite(prec) or prec <= 0.0:
+            return None, None
+        return float(prec ** -0.5), text
+
+    out: dict[str, _SourcePrior] = {}
+    for lhs, _, _ in _iter_dist_calls(model_clean, "std_normal"):
+        if lhs in decls and lhs not in out and _block_kinds(lhs) <= {"identity"}:
+            out[lhs] = _SourcePrior(scale=1.0, parent=None, distribution="std_normal")
+    for dist, allowed in (("normal", {"identity"}), ("lognormal", {"exp_lower"})):
+        for lhs, args, _ in _iter_dist_calls(model_clean, dist):
+            if lhs not in decls or lhs in out or len(args) != 2:
+                continue
+            kinds = _block_kinds(lhs)
+            if not kinds or not kinds <= allowed:
+                continue
+            val, parent = _scale(args[1])
+            if val is not None:
+                out[lhs] = _SourcePrior(scale=val, parent=parent, distribution=dist)
+    return out
 
 
 def _format_stan_param(name: str) -> str:
@@ -1668,29 +1821,62 @@ def build_posterior_insights(
     )
     centering_list: list[CenteringAdvice] = []
     lambda_by_block: dict[str, float] = {}
+    mean_for_scales = np.asarray(mean, dtype=np.float64).reshape(d) if mean is not None else None
+    source_priors = _source_prior_scales(stan_source, names, mean_for_scales, marg_sd, constraint_specs)
+    centering_k_hat = float(psis.get("k_hat", float("inf")))
+    centering_reliable = bool(np.isfinite(centering_k_hat) and centering_k_hat <= PSIS_K_HAT_RELIABLE)
 
     for bname, sblock, bidxs in raw_blocks:
         prior_vec, explicit_prior = _resolve_prior_sd(bname, sblock, bidxs, prior_scales, d)
-        if not explicit_prior and constraint_specs is not None and len(constraint_specs) == d:
+        # Without an explicit prior scale, read it from the block's own sampling statement. A block
+        # declared `x ~ normal(m, tau)` is centered on the scale tau; measuring it against prior sd 1
+        # reports lambda near 1 for any effect known to better than a fraction of a unit.
+        src_prior = None if explicit_prior else source_priors.get(sblock)
+        if src_prior is not None:
+            prior_vec = np.full(len(bidxs), src_prior.scale, dtype=np.float64)
+        hierarchical = src_prior is not None and src_prior.parent is not None
+        if (
+            not explicit_prior
+            and src_prior is None
+            and constraint_specs is not None
+            and len(constraint_specs) == d
+        ):
             if all(constraint_specs[j].get("kind") in ("exp_lower", "exp_upper", "logit_bounded") for j in bidxs):
                 continue
-        if not _is_random_effect_block(bname, sblock, len(bidxs), has_explicit_re, explicit_prior):
+        if hierarchical:
+            if len(bidxs) < 2:
+                continue
+        elif not _is_random_effect_block(bname, sblock, len(bidxs), has_explicit_re, explicit_prior):
             continue
-        ratios_sq = (cond_sd[bidxs] / prior_vec) ** 2
+        block_cond = np.maximum(cond_sd[bidxs], 1e-150)
+        ratios_sq = (block_cond / prior_vec) ** 2
         lam_g = float(np.clip(1.0 - float(np.median(ratios_sq)), 0.0, 1.0))
+        # 1/cond_sd^2 = 1/sigma_lik^2 + 1/prior_sd^2 for a Gaussian block, so the difference is the
+        # likelihood precision of one effect in the block's own units.
+        lik_precision = float(np.median(np.maximum(block_cond ** -2 - prior_vec ** -2, 0.0)))
         lambda_by_block[bname] = lam_g
         coupled = bname in s2z_coupled_groups
         pair_suffix = " + parameterize relative to reference element" if len(bidxs) == 2 else " + add s2z constraint"
+        parent_nm = src_prior.parent if hierarchical else None
         if lam_g < 0.20:
             cls = "non_centered_optimal"
             rec = (
-                f"Keep non-centered parameterization (lambda={lam_g:.2f})"
+                (
+                    f"Non-center on {parent_nm}: {sblock} = mean + {parent_nm} * z (lambda={lam_g:.2f})"
+                    if hierarchical
+                    else f"Keep non-centered parameterization (lambda={lam_g:.2f})"
+                )
                 + (pair_suffix if coupled else "")
             )
         elif lam_g <= 0.80:
             cls = "partial_centering_recommended"
             rec = (
-                f"Use partial centering with weight lambda={lam_g:.2f}"
+                (
+                    f"Use partial centering s({parent_nm}) = {parent_nm} / sqrt(1 + w * {parent_nm}^2) "
+                    f"with w = {lik_precision:.3g}, the likelihood precision of one effect (lambda={lam_g:.2f})"
+                    if hierarchical
+                    else f"Use partial centering with weight lambda={lam_g:.2f}"
+                )
                 + (pair_suffix if coupled else "")
             )
         else:
@@ -1702,7 +1888,11 @@ def build_posterior_insights(
                     else "Use centered parameterization + sum_to_zero_vector (s2z)"
                 )
                 if coupled
-                else f"Use centered parameterization (strong data precision, lambda={lam_g:.2f})"
+                else (
+                    f"Keep centered parameterization (strong data precision, lambda={lam_g:.2f})"
+                    if hierarchical
+                    else f"Use centered parameterization (strong data precision, lambda={lam_g:.2f})"
+                )
             )
         centering_list.append(
             CenteringAdvice(
@@ -1716,6 +1906,12 @@ def build_posterior_insights(
                 max_rho=float(np.max(ridge_ratios[bidxs])),
                 s2z_coupled=coupled,
                 recommendation=rec,
+                prior_sd_source=(
+                    "explicit" if explicit_prior else ("stan_source" if src_prior is not None else "unit_default")
+                ),
+                scale_parent=parent_nm,
+                likelihood_precision=lik_precision,
+                reliable=centering_reliable,
             )
         )
 
