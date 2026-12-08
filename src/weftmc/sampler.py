@@ -82,13 +82,20 @@ def trial_pool(rng: np.random.Generator, weights: np.ndarray):
 def _proposal_log_ratios(lp: np.ndarray, logq: np.ndarray) -> tuple[np.ndarray, int]:
     """Log importance ratios of a batch of independence proposals, and how many had no finite density.
 
-    The latent evaluator reports every failed evaluation as NaN: a non-finite point after the
-    transport, an exception from the target, and a log density of -inf alike. Each is a proposal the
-    target gives no mass, so it gets log ratio -inf and is never selected, which is how Stan treats a
-    rejected proposal. The acceptance ratio sums weights over the pool, and a zero weight drops out of
-    both sums. A density of +inf, or a proposal the mixture cannot score, has no such reading.
+    ``lp`` comes from ``_evaluate_latent(..., keep_infinite=True)``: -inf where the target has zero
+    density, NaN where the evaluation failed (a non-finite point after the transport, an exception
+    from the target, a NaN), and +inf where the target returned +inf. A zero-density proposal has log
+    ratio -inf by definition, and a failed one is given the same, which is how Stan treats a rejected
+    proposal: neither is ever selected, and a zero weight drops out of both sums of the acceptance
+    ratio. A density of +inf cannot be given zero weight, and a proposal the mixture cannot score has
+    no weight at all, so those stop the run.
     """
-    if np.isposinf(lp).any() or not np.isfinite(logq).all():
+    if np.isposinf(lp).any():
+        raise FloatingPointError(
+            "The target returned a log density of +inf at a multiple-try proposal; "
+            "an unbounded density cannot be sampled"
+        )
+    if not np.isfinite(logq).all():
         raise FloatingPointError("A production density or proposal is numerically undefined")
     undefined = ~np.isfinite(lp)
     rejected = int(np.count_nonzero(undefined))
@@ -200,7 +207,16 @@ def _evaluate_latent(
     plan: NativePlan,
     z: np.ndarray,
     threads: int | str = 1,
+    *,
+    keep_infinite: bool = False,
 ):
+    """Map latent points through the plan and return them with log density plus log determinant.
+
+    A point without a finite log density comes back as NaN. With ``keep_infinite`` a density of -inf
+    or +inf that the target returned without an error is kept instead, which is what separates a
+    point of zero density from a failed evaluation; only the multiple-try loops ask for it, so the
+    PSIS gate and every other caller see what they saw before.
+    """
     z_c = np.ascontiguousarray(z, dtype=np.float64)
     n, d = z_c.shape
     out_q = np.empty((n, d), dtype=np.float64)
@@ -272,6 +288,8 @@ def _evaluate_latent(
 
     if rc != 0:
         raise FloatingPointError(err_buf.value.decode("utf-8", errors="replace"))
+    if not keep_infinite:
+        out_lp[np.isinf(out_lp)] = np.nan
     return out_q, out_lp
 
 
@@ -576,7 +594,9 @@ def _run_mtm_chain(
     for begin in range(0, total_steps, 2048):
         n = min(2048, total_steps - begin)
         z_cand = latent_mixture_draw(rng, n * tries, d)
-        q_cand, lp_cand = _evaluate_latent(kernel_lib, backend, is_stan, plan, z_cand, threads=threads)
+        q_cand, lp_cand = _evaluate_latent(
+            kernel_lib, backend, is_stan, plan, z_cand, threads=threads, keep_infinite=True
+        )
         flat_ratios, n_rejected = _proposal_log_ratios(lp_cand, latent_mixture_logpdf(z_cand))
         rejected += n_rejected
         ratios = flat_ratios.reshape(n, tries)
@@ -663,7 +683,7 @@ def _run_mtm_ensemble(
             z_batch[c * per_chain : (c + 1) * per_chain] = latent_mixture_draw(rngs[c], per_chain, d)
 
         q_batch, lp_batch = _evaluate_latent(
-            kernel_lib, backend, is_stan, shared_plan, z_batch, threads=threads
+            kernel_lib, backend, is_stan, shared_plan, z_batch, threads=threads, keep_infinite=True
         )
         all_ratios, n_rejected = _proposal_log_ratios(lp_batch, latent_mixture_logpdf(z_batch))
         rejected += n_rejected

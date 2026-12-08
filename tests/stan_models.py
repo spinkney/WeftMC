@@ -16,6 +16,7 @@ _sources = {
     "funnel_permuted": _root / "tests/fixtures/funnel_permuted.stan",
     "lotka_volterra": _root / "tests/fixtures/lotka_volterra/lotka_volterra.stan",
     "collatz_centered": _root / "tests/fixtures/collatz/collatz_centered.stan",
+    "density_modes": _root / "tests/fixtures/density_modes.stan",
 }
 
 

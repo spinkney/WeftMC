@@ -1796,6 +1796,9 @@ def _evaluate_latent_mt(
 
     if rc != 0:
         raise FloatingPointError(err_buf.value.decode("utf-8", errors="replace"))
+    # The native evaluators report a log density of -inf or +inf as such. Everything in this module
+    # (the PSIS gate above all) reads any evaluation without a finite density as NaN, as before.
+    out_lp[np.isinf(out_lp)] = np.nan
     return out_q, out_lp
 
 
