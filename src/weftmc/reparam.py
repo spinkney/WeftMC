@@ -231,6 +231,43 @@ def _partial_centering_weight(advice) -> float:
     return float(f"{min(precision, 1e12):.4g}")
 
 
+# Largest block that gets one weight per element written into the generated program.
+_MAX_ELEMENT_WEIGHTS = 1000
+
+
+def _element_centering_weights(advice, size: int | None) -> tuple[float, ...] | None:
+    """Per-element weights w_i for a block the advisor found heterogeneous, otherwise None.
+
+    One weight per block assumes every effect carries about the same likelihood precision. When
+    group sizes differ widely it does not, and the effect scales become
+    s_i(tau) = tau / sqrt(1 + w_i tau^2) with w_i the likelihood precision of effect i, which makes
+    the conditional precision of every z_i equal to 1 at every tau. The weights are literals tied to
+    the data the advisor saw, so the generated program runs only on data with the same groups.
+    """
+    if not getattr(advice, "heterogeneous", False):
+        return None
+    elems = getattr(advice, "element_likelihood_precisions", None)
+    if not elems or len(elems) < 3 or len(elems) > _MAX_ELEMENT_WEIGHTS:
+        return None
+    if size is not None and int(size) != len(elems):
+        return None
+    weights: list[float] = []
+    for value in elems:
+        if value is None or not math.isfinite(value) or value < 0.0:
+            return None
+        weights.append(float(f"{min(float(value), 1e12):.4g}"))
+    return tuple(weights)
+
+
+def _weight_vector_lines(size_expr: str, weights: Sequence[float]) -> list[str]:
+    """Stan declaration of the per-element weight vector, wrapped at eight values a line."""
+    cells = [repr(float(w)) for w in weights]
+    if len(cells) <= 8:
+        return [f"  vector[{size_expr}] w_weft = [{', '.join(cells)}]';"]
+    rows = [", ".join(cells[i : i + 8]) for i in range(0, len(cells), 8)]
+    return [f"  vector[{size_expr}] w_weft = [", *(f"    {row}," for row in rows[:-1]), f"    {rows[-1]}]';"]
+
+
 def _collect_declared_names(block_body: str) -> tuple[set[str], set[str]]:
     """Return (all_declared_names, non_scalar_names) in a Stan block."""
     all_names: set[str] = set()
@@ -1056,11 +1093,32 @@ def reparameterize_stan(
                 continue
 
             tau_val = 0.0
+            elem_w: tuple[float, ...] | None = None
             if insights is not None and insights.centering_weights:
                 for cw in insights.centering_weights:
                     if cw.group_name == grp_nm or cw.stan_block == grp_nm:
                         tau_val = _partial_centering_weight(cw)
+                        elem_w = _element_centering_weights(
+                            cw,
+                            _resolve_int_size(
+                                sz,
+                                data,
+                                strip_stan_comments(blocks["transformed data"][2]) if "transformed data" in blocks else "",
+                            ),
+                        )
                         break
+            # Scalar weight: one scale for the block. Element weights: one scale per effect.
+            if elem_w is None:
+                scale_lines = lambda sq: [f"  real s_sub_weft = sig_weft / sqrt(1.0 + {tau_val} * {sq});"]  # noqa: E731
+                weight_note = ""
+            else:
+                scale_lines = lambda sq: [  # noqa: E731
+                    *_weight_vector_lines(sz, elem_w),
+                    f"  vector[{sz}] s_sub_weft = sig_weft * inv_sqrt(1.0 + w_weft * {sq});",
+                ]
+                weight_note = f" with one centering weight per element ({min(elem_w):.4g} to {max(elem_w):.4g})"
+            times = "*" if elem_w is None else ".*"
+            log_s_sub = f"({sz}) * log(s_sub_weft)" if elem_w is None else "sum(log(s_sub_weft))"
 
             # Case 5a: Scale-only funnel (`mu_e` has no parameter dependency, e.g. Neal's funnel `x ~ normal(0, exp(0.5*q))`)
             if not mu_dep and sig_dep:
@@ -1074,14 +1132,14 @@ def reparameterize_stan(
                 )
                 assign_lines = (
                     [
-                        f"  vector[{sz}] log_grp_weft = ({mu_e}) + s_sub_weft * {z_nm};",
+                        f"  vector[{sz}] log_grp_weft = ({mu_e}) + s_sub_weft {times} {z_nm};",
                         f"  {grp_nm} = {'exp(log_grp_weft)' if is_1d_vec else 'to_array_1d(exp(log_grp_weft))'};",
-                        f"  jacobian += ({sz}) * log(s_sub_weft) + sum(log_grp_weft);",
+                        f"  jacobian += {log_s_sub} + sum(log_grp_weft);",
                     ]
                     if is_lognormal
                     else [
-                        f"  {grp_nm} = {'(' + mu_e + ') + s_sub_weft * ' + z_nm if is_1d_vec else 'to_array_1d((' + mu_e + ') + s_sub_weft * ' + z_nm + ')'};",
-                        f"  jacobian += ({sz}) * log(s_sub_weft);",
+                        f"  {grp_nm} = {'(' + mu_e + ') + s_sub_weft ' + times + ' ' + z_nm if is_1d_vec else 'to_array_1d((' + mu_e + ') + s_sub_weft ' + times + ' ' + z_nm + ')'};",
+                        f"  jacobian += {log_s_sub};",
                     ]
                 )
                 tp_Stages.append(
@@ -1091,7 +1149,7 @@ def reparameterize_stan(
                             decl_line,
                             "{",
                             f"  real sig_weft = {sig_e};",
-                            f"  real s_sub_weft = sig_weft / sqrt(1.0 + {tau_val} * square(sig_weft));",
+                            *scale_lines("square(sig_weft)"),
                             *assign_lines,
                             "}",
                         ],
@@ -1102,7 +1160,7 @@ def reparameterize_stan(
                         kind="partial_centered_s2z",
                         target_params=(grp_nm,),
                         new_params=(z_nm,),
-                        description=f"Non-centered scale funnel on {grp_nm} (scale={sig_e}).",
+                        description=f"Non-centered scale funnel on {grp_nm} (scale={sig_e}){weight_note}.",
                     )
                 )
                 continue
@@ -1252,17 +1310,37 @@ def reparameterize_stan(
                 zmu_nm = f"z_mu_{mu_nm}"
                 new_param_decls[mu_nm] = [f"real {zmu_nm};"]
                 transformed_names.add(mu_nm)
+                # With one scale the sum-to-zero deviations leave bar_weft as the block mean. With
+                # one scale per element they do not, so the first coordinate is an anchor and the
+                # block mean that the hypermean is conditioned on is computed from the effects.
+                if elem_w is None:
+                    centre_lines = [f"  real bar_weft = ({m0_e}) + s_bar_weft * {zb_nm};"]
+                    effects = f"bar_weft + s_sub_weft * {zs_nm}"
+                else:
+                    centre_lines = [
+                        f"  vector[{sz}] dev_weft = s_sub_weft .* {zs_nm};",
+                        f"  real anchor_weft = ({m0_e}) + s_bar_weft * {zb_nm};",
+                        "  real bar_weft = anchor_weft + mean(dev_weft);",
+                    ]
+                    effects = "anchor_weft + dev_weft"
                 grp_assign = (
                     [
-                        f"  vector[{sz}] log_grp_weft = bar_weft + s_sub_weft * {zs_nm};",
+                        f"  vector[{sz}] log_grp_weft = {effects};",
                         f"  {grp_nm} = {'exp(log_grp_weft)' if is_1d_vec else 'to_array_1d(exp(log_grp_weft))'};",
                     ]
                     if is_lognormal
                     else [
-                        f"  {grp_nm} = {'bar_weft + s_sub_weft * ' + zs_nm if is_1d_vec else 'to_array_1d(bar_weft + s_sub_weft * ' + zs_nm + ')'};",
+                        f"  {grp_nm} = {effects if is_1d_vec else 'to_array_1d(' + effects + ')'};",
                     ]
                 )
                 jac_extra = " + sum(log_grp_weft)" if is_lognormal else ""
+                # |det| of (z_bar, z_subj) -> effects is s_bar * prod(s_i) * sum(1 / s_i) / sqrt(K),
+                # which is s_bar * s^(K-1) * sqrt(K) when every s_i equals s.
+                jac_block = (
+                    f"0.5 * log({sz}) + log(s_bar_weft) + (({sz}) - 1) * log(s_sub_weft)"
+                    if elem_w is None
+                    else f"-0.5 * log({sz}) + log(s_bar_weft) + sum(log(s_sub_weft)) + log(sum(inv(s_sub_weft)))"
+                )
                 tp_Stages.append(
                     (
                         30,
@@ -1274,14 +1352,14 @@ def reparameterize_stan(
                             f"  real s0_sq_weft = square({s0_e});",
                             "  real sig_sq_weft = square(sig_weft);",
                             f"  real s_bar_weft = sqrt(s0_sq_weft + sig_sq_weft / ({sz}));",
-                            f"  real s_sub_weft = sig_weft / sqrt(1.0 + {tau_val} * sig_sq_weft);",
-                            f"  real bar_weft = ({m0_e}) + s_bar_weft * {zb_nm};",
+                            *scale_lines("sig_sq_weft"),
+                            *centre_lines,
                             *grp_assign,
                             f"  real denom_weft = sig_sq_weft + ({sz}) * s0_sq_weft;",
                             "  real v_mu_weft = (s0_sq_weft * sig_sq_weft) / denom_weft;",
                             f"  real m_mu_weft = (sig_sq_weft * ({m0_e}) + ({sz}) * s0_sq_weft * bar_weft) / denom_weft;",
                             f"  {mu_nm} = m_mu_weft + sqrt(v_mu_weft) * {zmu_nm};",
-                            f"  jacobian += 0.5 * log({sz}) + log(s_bar_weft) + (({sz}) - 1) * log(s_sub_weft) + 0.5 * log(v_mu_weft){jac_extra};",
+                            f"  jacobian += {jac_block} + 0.5 * log(v_mu_weft){jac_extra};",
                             "}",
                         ],
                     )
@@ -1291,21 +1369,30 @@ def reparameterize_stan(
                         kind="conjugate_hypermean",
                         target_params=(mu_nm, grp_nm),
                         new_params=(zmu_nm, zb_nm, zs_nm),
-                        description=f"Conditioned hypermean {mu_nm} on sample mean of {grp_nm} and split {grp_nm} via partial-centered s2z.",
+                        description=(
+                            f"Conditioned hypermean {mu_nm} on sample mean of {grp_nm} and split {grp_nm} "
+                            f"via partial-centered s2z{weight_note}."
+                        ),
                     )
                 )
             else:
+                effects = f"({mu_e}) + s_bar_weft * {zb_nm} + s_sub_weft {times} {zs_nm}"
                 grp_assign = (
                     [
-                        f"  vector[{sz}] log_grp_weft = ({mu_e}) + s_bar_weft * {zb_nm} + s_sub_weft * {zs_nm};",
+                        f"  vector[{sz}] log_grp_weft = {effects};",
                         f"  {grp_nm} = {'exp(log_grp_weft)' if is_1d_vec else 'to_array_1d(exp(log_grp_weft))'};",
                     ]
                     if is_lognormal
                     else [
-                        f"  {grp_nm} = {'(' + mu_e + ') + s_bar_weft * ' + zb_nm + ' + s_sub_weft * ' + zs_nm if is_1d_vec else 'to_array_1d((' + mu_e + ') + s_bar_weft * ' + zb_nm + ' + s_sub_weft * ' + zs_nm + ')'};",
+                        f"  {grp_nm} = {effects if is_1d_vec else 'to_array_1d(' + effects + ')'};",
                     ]
                 )
                 jac_extra = " + sum(log_grp_weft)" if is_lognormal else ""
+                jac_block = (
+                    f"0.5 * log({sz}) + log(s_bar_weft) + (({sz}) - 1) * log(s_sub_weft)"
+                    if elem_w is None
+                    else f"-0.5 * log({sz}) + log(s_bar_weft) + sum(log(s_sub_weft)) + log(sum(inv(s_sub_weft)))"
+                )
                 tp_Stages.append(
                     (
                         30,
@@ -1313,10 +1400,10 @@ def reparameterize_stan(
                             decl_grp_line,
                             "{",
                             f"  real sig_weft = {sig_e};",
-                            f"  real s_sub_weft = sig_weft / sqrt(1.0 + {tau_val} * square(sig_weft));",
+                            *scale_lines("square(sig_weft)"),
                             f"  real s_bar_weft = sig_weft / sqrt({sz});",
                             *grp_assign,
-                            f"  jacobian += 0.5 * log({sz}) + log(s_bar_weft) + (({sz}) - 1) * log(s_sub_weft){jac_extra};",
+                            f"  jacobian += {jac_block}{jac_extra};",
                             "}",
                         ],
                     )
@@ -1326,7 +1413,9 @@ def reparameterize_stan(
                         kind="partial_centered_s2z",
                         target_params=(grp_nm,),
                         new_params=(zb_nm, zs_nm),
-                        description=f"Split {grp_nm} into sample mean + partial-centered sum_to_zero_vector[{sz}].",
+                        description=(
+                            f"Split {grp_nm} into sample mean + partial-centered sum_to_zero_vector[{sz}]{weight_note}."
+                        ),
                     )
                 )
 
