@@ -27,6 +27,7 @@ from .bridge import (
     load_kernel,
     resolve_threads,
 )
+from .diagnostics import format_trajectory_health, trajectory_health, warn_diagnostic
 from .psis import psis_diagnostics, psis_smooth_weights
 
 LOG2PI = float(np.log(2.0 * np.pi))
@@ -1774,11 +1775,39 @@ def sample(
             "wall_seconds": float(time.perf_counter() - t_sample0),
             "compile_seconds": float(compile_elapsed),
         }
+        info["health"] = _sampler_health(info)
+        if info["health"] is not None and info["health"]["problems"]:
+            warn_diagnostic(
+                f"{selected_kernel} sampling failed a health check: "
+                + "; ".join(info["health"]["problems"])
+                + ". Check R-hat and ESS, and consider reparameterizing (weftmc.diagnose).",
+                stacklevel=2,
+            )
         return result, info
     finally:
         for p, owned in zip(plans, owns_plan):
             if owned:
                 p.close()
+
+
+def _sampler_health(info: Mapping) -> dict | None:
+    """Trajectory health of a finished run; ``None`` for kernels without trajectories (MTM)."""
+    kernel = info.get("production_kernel")
+    if kernel == "nuts":
+        chains = info.get("nuts_chains") or []
+    elif kernel == "gist":
+        chains = info.get("gist_chains") or []
+    else:
+        return None
+    # Ensemble chains are tens of draws long, so E-BFMI and depth-cap rates are pooled over chains.
+    pooled = bool(info.get("ensemble_warmup")) and kernel == "nuts"
+    details = info.get("ensemble_details") or {}
+    return trajectory_health(
+        chains,
+        kernel=str(kernel),
+        pooled_bfmi=details.get("ensemble_bfmi") if pooled else None,
+        pooled=pooled,
+    )
 
 
 @dataclass
@@ -1791,6 +1820,16 @@ class SampleResult:
     wall_seconds: float
     _stan_target: StanTarget | None = None
     _outputs: bool = True
+
+    def health(self) -> dict | None:
+        """Trajectory health: reflected steps, E-BFMI, depth-cap rate, flagged chains, and ``problems``.
+
+        ``None`` when the run used the multiple-try Metropolis kernel, which has no trajectories.
+        """
+        health = self.diagnostics.get("health")
+        if health is None and "production_kernel" in self.diagnostics:
+            health = _sampler_health(self.diagnostics)
+        return health
 
     def constrain(self, *, outputs: bool = True, seed: int = 1) -> np.ndarray:
         """Return 3D ``(chains, draws, n_params)`` constrained Stan draws."""
@@ -1914,6 +1953,11 @@ class SampleResult:
             f"ensemble_warmup={ens}, warmup={w_steps}, "
             f"grad_calls={grads}, wall={self.wall_seconds:.3f}s)"
         )
+        health = self.health()
+        if health is not None:
+            header += f"\nHealth: {format_trajectory_health(health)}"
+            if health["problems"]:
+                header += "\nWARNING: " + "; ".join(health["problems"])
         table = self.format_posterior_table(
             outputs=outputs,
             prefixes=prefixes,

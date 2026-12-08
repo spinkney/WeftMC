@@ -1,6 +1,6 @@
 # WeftMC benchmarks against CmdStan 2.40.0
 
-This directory evaluates WeftMC on PosteriorDB models against three CmdStan 2.40.0 baselines under single-threaded execution (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `STAN_NUM_THREADS=1`):
+This directory evaluates WeftMC on PosteriorDB models against three CmdStan 2.40.0 baselines under single-threaded execution (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `STAN_NUM_THREADS=1`).:
 
 1. **`stan_dense` (primary baseline):** CmdStan NUTS with `metric=dense_e`, `num_warmup=1000`, `num_samples=2000`, `delta=0.8`, `max_depth=10`.
 2. **`stan_pathfinder_dense`:** CmdStan multi-path Pathfinder (`num_paths=4`, `num_draws=1000`, `num_psis_draws=1000`, `psis_resample=1`), whose unconstrained sample covariance and draws initialize a 4-chain `metric=dense_e` NUTS run with `num_warmup=500`, `num_samples=2000`. Both Pathfinder and NUTS runtime and model evaluations are charged to this arm.
@@ -20,7 +20,7 @@ Each run executes four serial chains of 2,000 retained draws per seed across two
 - rank-normalized $\widehat R \le 1.01$,
 - rank-based bulk ESS $\ge 400$ and tail ESS $\ge 400$,
 - first and second posterior moments within four combined Monte Carlo standard errors of the reference moments, and
-- sampler health checks: zero divergences, tree-depth cap hits $\le 1$%, and E-BFMI $\ge 0.30$ for CmdStan NUTS; unflagged warmup readiness, depth-cap hits $\le 1$%, and E-BFMI $\ge 0.30$ when WeftMC selects `nuts`.
+- sampler health checks: zero divergences, tree-depth cap hits $\le 1$%, and E-BFMI $\ge 0.30$ for CmdStan NUTS; unflagged warmup readiness, zero retained reflected leapfrog steps (`retained_numerical_failures`, the non-finite subset of CmdStan's divergences), depth-cap hits $\le 1$%, and E-BFMI $\ge 0.30$ when WeftMC selects `nuts`.
 
 Because `variational_mtm` evaluates density-only proposals after gradient-based variational transport fitting whereas `nuts` and CmdStan NUTS evaluate gradients at every trajectory step, reports record three efficiency measures side by side and stratify WeftMC summaries by `production_kernel`:
 

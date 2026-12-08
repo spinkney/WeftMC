@@ -314,6 +314,11 @@ def candidate_diagnostic_failures(pilot_info: dict) -> list[str]:
             failures.append("max_depth")
         if any(h.get("bfmi") is None or not (h["bfmi"] >= 0.3) for h in chains):
             failures.append("bfmi")
+        # A reflected leapfrog step (non-finite position, potential, gradient or energy) is the
+        # non-finite subset of what CmdStan counts as a divergent transition. CmdStan arms fail on
+        # any divergence, so the WeftMC arm fails on any retained reflected step.
+        if any(int(h.get("retained_numerical_failures", 0) or 0) > 0 for h in chains):
+            failures.append("numerical_failures")
     return failures
 
 
