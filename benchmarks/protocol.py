@@ -94,7 +94,9 @@ def _regularized_inv_metric(unconstrained_draws: np.ndarray) -> np.ndarray:
 def run_candidate(model, x, data, seed, folder, batch):
     start = time.perf_counter()
     target = StanTarget(model["library"], str(data), batch=batch)
-    native, info = sample(target, x, draws=DRAWS, seed=seed, batch=batch)
+    # threads=1: the benchmark library is built without STAN_THREADS, so it must never be
+    # evaluated concurrently, whatever the environment says.
+    native, info = sample(target, x, draws=DRAWS, seed=seed, batch=batch, threads=1)
     output = np.stack(
         [target.transform(a, outputs=True, seed=seed + chain) for chain, a in enumerate(native)]
     )

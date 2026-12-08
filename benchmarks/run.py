@@ -61,9 +61,10 @@ def compile_case(case, record, out, cmdstan, cached=None):
                 stderr=subprocess.STDOUT,
                 check=True,
             )
-        library = bridgestan.compile_model(
-            build / "bridge" / source.name, make_args=["STAN_THREADS=true"]
-        )
+        # Default flags, matching the CmdStan executable above. The protocol is single-threaded, and
+        # STAN_THREADS=true makes the autodiff tape thread-local: 1.32x the time per gradient on
+        # tests/fixtures/collatz, a cost the CmdStan arms did not pay.
+        library = bridgestan.compile_model(build / "bridge" / source.name)
     else:
         if cached["source_sha256"] != record["source_sha256"]:
             raise ValueError(f"{case}: compiled cache was built from another Stan source")
