@@ -229,6 +229,42 @@ model { alpha ~ normal(mu, tau); beta ~ normal(0, 2.5); }
         self.assertIn(f"written for at most {_MAX_ELEMENT_WEIGHTS}", capped.applied[0].description)
         self.assertNotIn("w_weft", capped.stan_code)
 
+        # Size-2 relative-pair blocks report their centering weight in both conjugate and non-conjugate forms.
+        pair_stan = """
+        data { vector[2] y; }
+        parameters {
+          real m;
+          real nu;
+          real<lower=0> tau_a;
+          real<lower=0> tau_b;
+          vector[2] a;
+          vector[2] b;
+        }
+        model {
+          m ~ normal(0, 1);
+          nu ~ student_t(4, 0, 1);
+          tau_a ~ normal(0, 1);
+          tau_b ~ normal(0, 1);
+          a ~ normal(m, tau_a);
+          b ~ normal(nu, tau_b);
+          y ~ normal(a + b, 0.5);
+        }
+        """
+        pair_uncal = reparameterize_stan(pair_stan)
+        self.assertEqual([x.kind for x in pair_uncal.applied], ["relative_pair_reparam", "relative_pair_reparam"])
+        for item in pair_uncal.applied:
+            self.assertIn("centering weight 0 (non-centered and not calibrated", item.description)
+
+        pair_cal = reparameterize_stan(
+            pair_stan,
+            insights=_insights(
+                _advice("a", None, heterogeneous=False, block_weight=12.5),
+                _advice("b", None, heterogeneous=False, block_weight=4.2),
+            ),
+        )
+        self.assertIn("with centering weight 12.5.", pair_cal.applied[0].description)
+        self.assertIn("with centering weight 4.2.", pair_cal.applied[1].description)
+
 
 class ElementWeightRewriteTests(unittest.TestCase):
     @classmethod

@@ -1279,7 +1279,7 @@ def reparameterize_stan(
                             new_params=(zmu_nm, zref_nm, zrel_nm),
                             description=(
                                 f"Parameterized 2-element {grp_nm} relative to {grp_nm}[{1 if ref_first else 2}] "
-                                f"and conditioned hypermean {mu_nm} (avoiding sum_to_zero_vector[2] coupling)."
+                                f"and conditioned hypermean {mu_nm} (avoiding sum_to_zero_vector[2] coupling){weight_note}."
                             ),
                         )
                     )
@@ -1308,7 +1308,7 @@ def reparameterize_stan(
                             new_params=(zref_nm, zrel_nm),
                             description=(
                                 f"Parameterized 2-element {grp_nm} relative to {grp_nm}[{1 if ref_first else 2}] "
-                                f"instead of sum_to_zero_vector[2]."
+                                f"instead of sum_to_zero_vector[2]{weight_note}."
                             ),
                         )
                     )
