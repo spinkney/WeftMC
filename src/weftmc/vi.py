@@ -66,6 +66,8 @@ class VariationalResult:
     _stan_target: StanTarget | None = None
     ensemble_draws_3d: np.ndarray | None = None
     _native_plan: NativePlan | None = None
+    _sir_pool_draws: np.ndarray | None = None
+    _sir_pool_raw_log_ratios: np.ndarray | None = None
 
     def constrain(
         self,
@@ -354,6 +356,30 @@ class VariationalResult:
             jitter = self.mean + 0.25 * scale * rng_pad.normal(size=d)
             candidates.append(np.ascontiguousarray(jitter, dtype=np.float64))
         return np.stack(candidates[:k])
+
+    def _raw_sir_starts(self, chains: int, rng: np.random.Generator) -> np.ndarray:
+        """Sample ``chains`` starting states with replacement from untruncated importance weights.
+
+        PSIS smoothing clips the largest weights and ``initial_points`` deduplicates draws, both of
+        which under-populate high-weight regions when initializing short independence-MTM chains.
+        """
+        k = int(chains)
+        if self.ensemble_draws_3d is not None and len(self.draws) > 0:
+            finite = np.all(np.isfinite(self.draws), axis=1)
+            if np.any(finite):
+                pool = self.draws[finite]
+                return _systematic_sir(rng, pool, np.zeros(len(pool), dtype=np.float64), k)
+        pool_q = self._sir_pool_draws if self._sir_pool_draws is not None else self.proposal_draws
+        pool_lw = (
+            self._sir_pool_raw_log_ratios
+            if self._sir_pool_raw_log_ratios is not None
+            else self.raw_log_ratios
+        )
+        if len(pool_q) > 0 and len(pool_q) == len(pool_lw):
+            valid = np.all(np.isfinite(pool_q), axis=1) & np.isfinite(pool_lw)
+            if np.any(valid):
+                return _systematic_sir(rng, pool_q[valid], pool_lw[valid], k)
+        return self.initial_points(k, seed=int(rng.integers(0, 2**31 - 1)))
 
     def sample_chart(self, draws: int = 4000, *, seed: int = 911) -> np.ndarray:
         """Draw pure QMC N(0, I_d) samples pushed through the fitted chart/atlas with zero target calls."""
@@ -1315,7 +1341,7 @@ def _run_zero_grad_ais_polish(
     ais_seq: np.random.SeedSequence,
     batch_draws: int,
     max_rounds: int = 2,
-) -> tuple[np.ndarray, np.ndarray, dict, dict]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict, dict]:
     """Run up to ``max_rounds`` batched score=False latent AIS rounds with DMIS balance pooling."""
     n0, dim = z_init.shape
     n_charts = best_plan.atlas_size
@@ -1357,7 +1383,7 @@ def _run_zero_grad_ais_polish(
                     lp0_only = phys_lp_init[mask0] - chart_log_q_init[mask0, 0] + latent_mixture_logpdf(z0_only)
                     lw0_only = _sanitize_is_log_ratios(q0_only, lp0_only - latent_mixture_logpdf(z0_only))
                     _, ps0_only = psis_smooth_weights(lw0_only)
-                    sub_q, sub_lw, sub_ps, sub_info = _run_zero_grad_ais_polish(
+                    sub_q, sub_lw, sub_raw_lw, sub_ps, sub_info = _run_zero_grad_ais_polish(
                         kernel_lib,
                         backend,
                         is_stan,
@@ -1375,8 +1401,8 @@ def _run_zero_grad_ais_polish(
                         batch_draws=batch_draws,
                         max_rounds=max_rounds - r_idx,
                     )
-                    if _psis_total_ess(sub_ps, len(sub_lw), sub_lw) > best_ess:
-                        return sub_q, sub_lw, sub_ps, sub_info
+                    if _psis_total_ess(sub_ps, len(sub_raw_lw), sub_raw_lw) > best_ess:
+                        return sub_q, sub_lw, sub_raw_lw, sub_ps, sub_info
                 break
 
             s_draw = _seed64(round_seeds[2 * r_idx])
@@ -1425,7 +1451,7 @@ def _run_zero_grad_ais_polish(
         sm_best, best_psis = psis_smooth_weights(best_lw_pool)
         best_psis = dict(best_psis)
         best_psis["ess"] = float(best_ess)
-        return best_q_pool, sm_best, best_psis, {"enabled": True, "rounds": len(rounds_records), "history": rounds_records}
+        return best_q_pool, sm_best, best_lw_pool, best_psis, {"enabled": True, "rounds": len(rounds_records), "history": rounds_records}
 
     # Single-chart latent Split-Tail Normal-Crossing + eigen/low-rank + diagonal AIS with DMIS balance pooling.
     max_cap_rounds = max(max_rounds, 3 if dim <= 48 else max_rounds)
@@ -1591,7 +1617,7 @@ def _run_zero_grad_ais_polish(
     sm_best, best_psis = psis_smooth_weights(best_lw_pool)
     best_psis = dict(best_psis)
     best_psis["ess"] = float(best_ess)
-    return best_q_pool, sm_best, best_psis, {"enabled": True, "rounds": len(rounds_records), "history": rounds_records}
+    return best_q_pool, sm_best, best_lw_pool, best_psis, {"enabled": True, "rounds": len(rounds_records), "history": rounds_records}
 
 
 def _systematic_sir(rng: np.random.Generator, proposal_draws: np.ndarray, log_weights: np.ndarray, n_out: int) -> np.ndarray:
@@ -1796,6 +1822,9 @@ def _evaluate_latent_mt(
 
     if rc != 0:
         raise FloatingPointError(err_buf.value.decode("utf-8", errors="replace"))
+    # The native evaluators report a log density of -inf or +inf as such. Everything in this module
+    # (the PSIS gate above all) reads any evaluation without a finite density as NaN, as before.
+    out_lp[np.isinf(out_lp)] = np.nan
     return out_q, out_lp
 
 
@@ -2177,6 +2206,8 @@ def fit_vi(
                 "ess_fraction": 0.0,
                 "raw_ess_fraction": 0.0,
                 "psis_ess_fraction": 0.0,
+                "max_weight_ratio": float("inf"),
+                "max_raw_weight_ratio": float("inf"),
                 "tail_samples": 0,
                 "invalid_draws": 0,
                 "zero_density_draws": 0,
@@ -2219,6 +2250,7 @@ def fit_vi(
         # when refine="never" and initial chart/atlas PSIS does not already satisfy k_hat <= 0.35 & ESS >= 0.40.
         q_sir_pool = q_all
         lw_sir_pool = smoothed_lw_all
+        raw_lw_sir_pool = lw_all
         ais_info: dict = {"enabled": False, "rounds": 0}
         skip_ais = (
             bool(psis_info.get("valid", False))
@@ -2227,7 +2259,7 @@ def fit_vi(
         )
         if refine_mode == "never" and transport not in ("none", "affine") and not skip_ais:
             ais_batch = min(2048, max(512, draws))
-            q_sir_pool, lw_sir_pool, psis_info, ais_info = _run_zero_grad_ais_polish(
+            q_sir_pool, lw_sir_pool, raw_lw_sir_pool, psis_info, ais_info = _run_zero_grad_ais_polish(
                 kernel_lib,
                 backend,
                 is_stan,
@@ -2367,6 +2399,8 @@ def fit_vi(
             _stan_target=backend if is_stan else None,
             ensemble_draws_3d=ens_draws_3d,
             _native_plan=saved_plan,
+            _sir_pool_draws=q_sir_pool,
+            _sir_pool_raw_log_ratios=raw_lw_sir_pool,
         )
         if warn_unreliable:
             _warn_if_unreliable(result)

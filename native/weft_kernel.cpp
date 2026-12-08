@@ -88,6 +88,16 @@ void write_evidence_json(std::ostringstream& out, const weftmc::TransportEvidenc
   out << ",\"invalid\":" << ev.invalid << ",\"pairs\":" << ev.pairs << "}";
 }
 
+// What a latent evaluation reports when it has no finite log density. A target that returns -inf
+// or +inf without an error states that its density there is zero or unbounded, and the
+// multiple-try kernel treats the two differently, so that value is passed on, provided the
+// transport's log determinant is finite. Every other failure (an error from the target, a NaN, a
+// non-finite transported point) is NaN. The Python wrappers fold the infinities back into NaN for
+// every caller that does not ask for them.
+inline double latent_failure_value(bool evaluated, double log_density, double log_determinant) {
+  return (evaluated && std::isinf(log_density) && std::isfinite(log_determinant)) ? log_density : NAN;
+}
+
 } // namespace
 
 extern "C" {
@@ -263,6 +273,8 @@ public:
     for (std::size_t j = 0; j < dim_; ++j) gradient[j] = -score_buf[j];
   }
 
+  // Returns true with a finite lp. On false, lp is -inf or +inf when the model returned that value
+  // without an error (a point of zero or unbounded density), and NaN when the evaluation failed.
   bool evaluate_logp_row(const double* q, double& lp) const {
     for (std::size_t j = 0; j < dim_; ++j) {
       if (!std::isfinite(q[j])) {
@@ -292,7 +304,7 @@ public:
     if (err && release_) release_(err);
     if (!ok) {
       ++counts.invalid_calls;
-      lp = NAN;
+      if (!(rc == 0 && std::isinf(lp))) lp = NAN;
       return false;
     }
     return true;
@@ -340,7 +352,9 @@ public:
     for (std::size_t j = 0; j < dim_; ++j) gradient[j] = -score_buf[j];
   }
 
-  void evaluate_logp_batch(int n, const double* q, double* out_lp) const {
+  // Non-finite results count as invalid. They are written as NaN unless keep_infinite is set, in
+  // which case a -inf or +inf that the target returned is left as it is.
+  void evaluate_logp_batch(int n, const double* q, double* out_lp, bool keep_infinite = false) const {
     if (n <= 0) return;
     counts.lp_calls += static_cast<std::uint64_t>(n);
     char err_buf[2048] = {0};
@@ -356,7 +370,7 @@ public:
     }
     for (int i = 0; i < n; ++i) {
       if (!std::isfinite(out_lp[i])) {
-        out_lp[i] = NAN;
+        if (!(keep_infinite && std::isinf(out_lp[i]))) out_lp[i] = NAN;
         ++counts.invalid_calls;
       }
     }
@@ -2070,7 +2084,7 @@ int weft_eval_latent_stan_mt(const void* raw_plan,
           if (bs_err && release_fn) release_fn(bs_err);
           if (!ok) {
             ++wc.invalid_calls;
-            out_lp[i] = NAN;
+            out_lp[i] = latent_failure_value(rc == 0, phys_lp, logdet);
           } else {
             const double total = phys_lp + logdet;
             out_lp[i] = std::isfinite(total) ? total : NAN;
@@ -2183,7 +2197,7 @@ int weft_evaluate_latent_stan(const void* raw_plan,
           const double total = phys_lp + logdet;
           out_lp[i] = std::isfinite(total) ? total : NAN;
         } else {
-          out_lp[i] = NAN;
+          out_lp[i] = latent_failure_value(true, phys_lp, logdet);
         }
       } catch (const weftmc::NumericalError&) {
         for (std::size_t j = 0; j < d; ++j) q_row[j] = NAN;
@@ -2230,13 +2244,13 @@ int weft_evaluate_latent_callback(const void* raw_plan,
       }
     }
     if (static_cast<int>(valid_indices.size()) == n) {
-      target.evaluate_logp_batch(n, out_q, out_lp);
+      target.evaluate_logp_batch(n, out_q, out_lp, true);
       for (int i = 0; i < n; ++i) {
         if (std::isfinite(out_lp[i])) {
           const double total = out_lp[i] + logdets[static_cast<std::size_t>(i)];
           out_lp[i] = std::isfinite(total) ? total : NAN;
         } else {
-          out_lp[i] = NAN;
+          out_lp[i] = latent_failure_value(true, out_lp[i], logdets[static_cast<std::size_t>(i)]);
         }
       }
     } else if (!valid_indices.empty()) {
@@ -2248,7 +2262,7 @@ int weft_evaluate_latent_callback(const void* raw_plan,
         std::memcpy(packed_q.data() + static_cast<std::size_t>(k) * d,
                     out_q + static_cast<std::size_t>(idx) * d, d * sizeof(double));
       }
-      target.evaluate_logp_batch(vn, packed_q.data(), packed_lp.data());
+      target.evaluate_logp_batch(vn, packed_q.data(), packed_lp.data(), true);
       for (int k = 0; k < vn; ++k) {
         const int idx = valid_indices[static_cast<std::size_t>(k)];
         if (std::isfinite(packed_lp[static_cast<std::size_t>(k)])) {
@@ -2256,7 +2270,8 @@ int weft_evaluate_latent_callback(const void* raw_plan,
               packed_lp[static_cast<std::size_t>(k)] + logdets[static_cast<std::size_t>(idx)];
           out_lp[idx] = std::isfinite(total) ? total : NAN;
         } else {
-          out_lp[idx] = NAN;
+          out_lp[idx] = latent_failure_value(true, packed_lp[static_cast<std::size_t>(k)],
+                                             logdets[static_cast<std::size_t>(idx)]);
         }
       }
     }

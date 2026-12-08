@@ -14,6 +14,7 @@ import re
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 import warnings
 
 import numpy as np
@@ -30,6 +31,7 @@ from weftmc import (
     reparameterize_stan,
 )
 from weftmc.diagnostics import psis_is_reliable, trajectory_health
+import weftmc.insights as insights_module
 from weftmc.insights import _source_prior_scales
 from weftmc.reparam import _partial_centering_weight
 from weftmc.sampler import _sampler_health
@@ -288,7 +290,13 @@ class CollatzHierarchyTests(unittest.TestCase):
 
     def test_guided_rewrite_uses_likelihood_precision_and_fixes_the_chart(self):
         target = StanTarget(self.centered_lib, self.data, seed=911)
-        insights = diagnose(target, threads=1, seed=911)
+        # This test is about the block weight. The fixture's log_mu precisions span a factor of 41
+        # (5 from the median to the largest), which sits at the limit where the advisor switches to
+        # one weight per element: it does on 3 of 6 seeds. The switch is held off here, and
+        # tests/test_element_centering.py covers it on data where the spread is 90.
+        with mock.patch.object(insights_module, "CENTERING_SPREAD_LIMIT", float("inf")):
+            insights = diagnose(target, threads=1, seed=911)
+        self.assertFalse(any(c.heterogeneous for c in insights.centering_weights))
         guided_path = Path(self.tmp.name) / "collatz_guided.stan"
         guided = reparameterize_stan(FIXTURE / "collatz_centered.stan", insights=insights, output_path=guided_path)
         self.assertEqual({a.kind for a in guided.applied}, {"conjugate_hypermean"})

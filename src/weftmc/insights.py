@@ -77,6 +77,14 @@ class CenteringAdvice:
     likelihood_precision: float | None = None
     # False when the variational fit behind these numbers failed the PSIS k-hat check.
     reliable: bool = True
+    # 1/cond_sd^2 - 1/prior_sd^2 for each element of the block, in declaration order.
+    element_likelihood_precisions: tuple[float, ...] | None = None
+    # Smallest and largest per-element centering weight 1 - cond_sd^2 / prior_sd^2.
+    lambda_range: tuple[float, float] | None = None
+    # True when the elements' likelihood precisions differ enough that one centering choice leaves
+    # some element's conditional scale off by more than CENTERING_SPREAD_LIMIT ** 0.5 at the upper
+    # end of the scale parameter's range. See _centering_spread.
+    heterogeneous: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -94,6 +102,13 @@ class CenteringAdvice:
             "scale_parent": self.scale_parent,
             "likelihood_precision": self.likelihood_precision,
             "reliable": self.reliable,
+            "element_likelihood_precisions": (
+                None
+                if self.element_likelihood_precisions is None
+                else list(self.element_likelihood_precisions)
+            ),
+            "lambda_range": None if self.lambda_range is None else list(self.lambda_range),
+            "heterogeneous": self.heterogeneous,
         }
 
 
@@ -288,8 +303,13 @@ class PosteriorInsights:
                     origin = "from prior_scales"
                 else:
                     origin = "assumed"
+                spread = (
+                    f", elements {c.lambda_range[0]:.2f} to {c.lambda_range[1]:.2f}"
+                    if c.heterogeneous and c.lambda_range is not None
+                    else ""
+                )
                 lines.append(
-                    f"  - {c.group_name}[{c.size}]: lambda={c.lambda_weight:.3f} "
+                    f"  - {c.group_name}[{c.size}]: lambda={c.lambda_weight:.3f}{spread} "
                     f"(prior sd {c.prior_sd:.3g} {origin}, cond sd {c.median_conditional_sd:.3g}) -> "
                     f"{c.classification} ({c.recommendation})"
                 )
@@ -557,6 +577,7 @@ class _SourcePrior:
     scale: float              # effective prior sd in unconstrained coordinates: E_q[scale^-2]^(-1/2)
     parent: str | None        # scale parameter name when the scale is a parameter
     distribution: str         # "normal", "lognormal" or "std_normal"
+    upper_scale: float | None = None   # 95% point of the scale under the variational marginal
 
 
 _NUMERIC_LITERAL_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
@@ -596,6 +617,59 @@ def _prior_precision_of_scale(
     if not np.isfinite(tau) or tau <= 0.0:
         return None
     return float(1.0 / (tau * tau))
+
+
+# A centering choice that leaves an element's conditional precision off by this factor, and so its
+# conditional scale off by the square root, does not fit that element.
+CENTERING_SPREAD_LIMIT = 4.0
+
+
+def _scale_upper_quantile(
+    scale_index: int,
+    mean_vec: np.ndarray,
+    marg_sd: np.ndarray,
+    constraint_specs: Sequence[Mapping],
+) -> float | None:
+    """95% point of a scalar scale parameter tau under the Gaussian variational marginal.
+
+    The unconstrained coordinate is u ~ N(m, s^2), so the point is the constraining transform of
+    m + 1.645 s. The standard deviation is capped at 2 so a diffuse fit cannot send it to infinity.
+    """
+    spec = constraint_specs[scale_index]
+    kind = spec.get("kind")
+    s = float(marg_sd[scale_index]) if np.isfinite(marg_sd[scale_index]) else 0.0
+    u = float(mean_vec[scale_index]) + 1.645 * min(max(s, 0.0), 2.0)
+    if not np.isfinite(u) or abs(u) >= 700.0:
+        return None
+    if kind == "identity":
+        tau = u
+    elif kind == "exp_lower":
+        tau = float(spec.get("lower") or 0.0) + float(np.exp(u))
+    elif kind == "logit_bounded" and spec.get("lower") is not None and spec.get("upper") is not None:
+        lb, ub = float(spec["lower"]), float(spec["upper"])
+        tau = lb + (ub - lb) / (1.0 + float(np.exp(-u)))
+    else:
+        return None
+    return float(tau) if np.isfinite(tau) and tau > 0.0 else None
+
+
+def _centering_spread(
+    element_precisions: np.ndarray, block_precision: float, upper_scale: float
+) -> tuple[float, float]:
+    """Smallest and largest (1 + w_i t^2) / (1 + w t^2) over a block, at t = upper_scale.
+
+    Write an effect as x_i = m + s(tau) z_i with s(tau) = tau / sqrt(1 + w tau^2), prior
+    x_i ~ normal(m, tau) and likelihood precision w_i. The conditional precision of x_i is
+    w_i + 1 / tau^2, so that of z_i is s(tau)^2 (w_i + 1 / tau^2) = (1 + w_i tau^2) / (1 + w tau^2).
+    It tends to 1 as tau -> 0 whatever w is and to w_i / w as tau grows, so a block weight w that
+    does not match w_i shows as a funnel in z_i at the upper end of tau, which is where this
+    evaluates it.
+    """
+    t_sq = float(upper_scale) ** 2
+    ratios = (1.0 + np.asarray(element_precisions, dtype=np.float64) * t_sq) / (
+        1.0 + float(block_precision) * t_sq
+    )
+    return float(np.min(ratios)), float(np.max(ratios))
 
 
 def _source_prior_scales(
@@ -643,20 +717,21 @@ def _source_prior_scales(
             if _split_stan_name(nm)[:1] == [block]
         }
 
-    def _scale(expr: str) -> tuple[float | None, str | None]:
+    def _scale(expr: str) -> tuple[float | None, str | None, float | None]:
         text = expr.strip()
         if _NUMERIC_LITERAL_RE.match(text):
             val = float(text)
-            return (val, None) if np.isfinite(val) and val > 0.0 else (None, None)
+            return (val, None, None) if np.isfinite(val) and val > 0.0 else (None, None, None)
         if not (_IDENTIFIER_RE.match(text) and text in decls and text in index_of and have_specs):
-            return None, None
+            return None, None, None
         decl = decls[text]
         if decl.type_kw != "real" or decl.array_size or decl.size_expr:
-            return None, None
+            return None, None, None
         prec = _prior_precision_of_scale(index_of[text], mean_vec, marg_sd, constraint_specs)
         if prec is None or not np.isfinite(prec) or prec <= 0.0:
-            return None, None
-        return float(prec ** -0.5), text
+            return None, None, None
+        upper = _scale_upper_quantile(index_of[text], mean_vec, marg_sd, constraint_specs)
+        return float(prec ** -0.5), text, upper
 
     out: dict[str, _SourcePrior] = {}
     for lhs, _, _ in _iter_dist_calls(model_clean, "std_normal"):
@@ -669,9 +744,9 @@ def _source_prior_scales(
             kinds = _block_kinds(lhs)
             if not kinds or not kinds <= allowed:
                 continue
-            val, parent = _scale(args[1])
+            val, parent, upper = _scale(args[1])
             if val is not None:
-                out[lhs] = _SourcePrior(scale=val, parent=parent, distribution=dist)
+                out[lhs] = _SourcePrior(scale=val, parent=parent, distribution=dist, upper_scale=upper)
     return out
 
 
@@ -1853,12 +1928,30 @@ def build_posterior_insights(
         lam_g = float(np.clip(1.0 - float(np.median(ratios_sq)), 0.0, 1.0))
         # 1/cond_sd^2 = 1/sigma_lik^2 + 1/prior_sd^2 for a Gaussian block, so the difference is the
         # likelihood precision of one effect in the block's own units.
-        lik_precision = float(np.median(np.maximum(block_cond ** -2 - prior_vec ** -2, 0.0)))
+        elem_precision = np.maximum(block_cond ** -2 - prior_vec ** -2, 0.0)
+        lik_precision = float(np.median(elem_precision))
+        elem_lam = np.clip(1.0 - ratios_sq, 0.0, 1.0)
+        lam_range = (float(np.min(elem_lam)), float(np.max(elem_lam)))
+        # The median describes a block whose elements carry similar information. Groups of very
+        # different size do not: the well-informed elements want centering and the rest do not.
+        heterogeneous = False
+        if hierarchical and len(bidxs) >= 3 and src_prior.upper_scale is not None:
+            spread_lo, spread_hi = _centering_spread(elem_precision, lik_precision, src_prior.upper_scale)
+            heterogeneous = bool(
+                spread_hi >= CENTERING_SPREAD_LIMIT or spread_lo <= 1.0 / CENTERING_SPREAD_LIMIT
+            )
         lambda_by_block[bname] = lam_g
         coupled = bname in s2z_coupled_groups
         pair_suffix = " + parameterize relative to reference element" if len(bidxs) == 2 else " + add s2z constraint"
         parent_nm = src_prior.parent if hierarchical else None
-        if lam_g < 0.20:
+        if heterogeneous:
+            cls = "partial_centering_recommended"
+            rec = (
+                f"Use per-element partial centering s_i({parent_nm}) = {parent_nm} / sqrt(1 + w_i * {parent_nm}^2): "
+                f"the elements' likelihood precisions w_i run from {float(np.min(elem_precision)):.3g} to "
+                f"{float(np.max(elem_precision)):.3g}, so no single centering choice fits the block"
+            ) + (pair_suffix if coupled else "")
+        elif lam_g < 0.20:
             cls = "non_centered_optimal"
             rec = (
                 (
@@ -1912,6 +2005,9 @@ def build_posterior_insights(
                 scale_parent=parent_nm,
                 likelihood_precision=lik_precision,
                 reliable=centering_reliable,
+                element_likelihood_precisions=tuple(float(v) for v in elem_precision),
+                lambda_range=lam_range,
+                heterogeneous=heterogeneous,
             )
         )
 
