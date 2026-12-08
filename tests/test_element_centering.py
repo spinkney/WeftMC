@@ -184,9 +184,25 @@ model { alpha ~ normal(mu, tau); beta ~ normal(0, 2.5); }
         parsed = [float(v) for v in text[text.index("[", text.index("=")) + 1 : text.rindex("]")].split(",")]
         self.assertEqual(tuple(parsed), weights)
 
-    def test_generated_program_for_a_heterogeneous_block(self):
+    def test_manifest_states_the_weight_and_flags_uncalibrated_rewrites(self):
         source = FIXTURE / "collatz_centered.stan"
-        self.assertNotIn("w_weft", reparameterize_stan(source).stan_code)
+        plain = reparameterize_stan(source)
+        self.assertEqual(len(plain.applied), 2)
+        for item in plain.applied:
+            self.assertIn("centering weight 0 (non-centered and not calibrated", item.description)
+        self.assertNotIn("w_weft", plain.stan_code)
+
+        scalar = reparameterize_stan(
+            source,
+            insights=_insights(
+                _advice("log_mu", None, heterogeneous=False, block_weight=6895.0),
+                _advice("log_v", None, heterogeneous=False, block_weight=96.13),
+            ),
+        )
+        self.assertIn("with centering weight 6895.", scalar.applied[0].description)
+        self.assertIn("with centering weight 96.13.", scalar.applied[1].description)
+        self.assertNotIn("w_weft", scalar.stan_code)
+
         per_element = tuple(float(v) for v in (250, 100, 340, 420, 820, 1200, 1700, 2400, 5500, 12000, 24000, 50000))
         mixed = reparameterize_stan(
             source,
@@ -196,7 +212,7 @@ model { alpha ~ normal(mu, tau); beta ~ normal(0, 2.5); }
             ),
         )
         self.assertIn("one centering weight per element (100 to 5e+04)", mixed.applied[0].description)
-        self.assertNotIn("per element", mixed.applied[1].description)
+        self.assertIn("with centering weight 99.8.", mixed.applied[1].description)
         code = mixed.stan_code
         self.assertEqual(code.count("vector[B] w_weft = ["), 1)
         self.assertIn("vector[B] s_sub_weft = sig_weft * inv_sqrt(1.0 + w_weft * sig_sq_weft);", code)
@@ -205,9 +221,12 @@ model { alpha ~ normal(mu, tau); beta ~ normal(0, 2.5); }
         self.assertIn("sum(log(s_sub_weft)) + log(sum(inv(s_sub_weft)))", code)
         self.assertIn("real s_sub_weft = sig_weft / sqrt(1.0 + 99.8 * sig_sq_weft);", code)
 
-        # Past the size limit the block keeps its median weight.
+        # Past the size limit the block keeps its median weight, and the manifest says why.
         many = tuple(float(i + 1) for i in range(_MAX_ELEMENT_WEIGHTS + 1))
-        capped = reparameterize_stan(source, insights=_insights(_advice("log_mu", many, block_weight=500.0)))
+        capped = reparameterize_stan(
+            source, insights=_insights(_advice("log_mu", many, block_weight=500.0))
+        )
+        self.assertIn(f"written for at most {_MAX_ELEMENT_WEIGHTS}", capped.applied[0].description)
         self.assertNotIn("w_weft", capped.stan_code)
 
 

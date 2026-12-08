@@ -1094,9 +1094,12 @@ def reparameterize_stan(
 
             tau_val = 0.0
             elem_w: tuple[float, ...] | None = None
+            calibrated = False
+            over_limit = 0
             if insights is not None and insights.centering_weights:
                 for cw in insights.centering_weights:
                     if cw.group_name == grp_nm or cw.stan_block == grp_nm:
+                        calibrated = True
                         tau_val = _partial_centering_weight(cw)
                         elem_w = _element_centering_weights(
                             cw,
@@ -1106,11 +1109,24 @@ def reparameterize_stan(
                                 strip_stan_comments(blocks["transformed data"][2]) if "transformed data" in blocks else "",
                             ),
                         )
+                        n_elem = len(getattr(cw, "element_likelihood_precisions", None) or ())
+                        if getattr(cw, "heterogeneous", False) and n_elem > _MAX_ELEMENT_WEIGHTS:
+                            over_limit = n_elem
                         break
             # Scalar weight: one scale for the block. Element weights: one scale per effect.
             if elem_w is None:
                 scale_lines = lambda sq: [f"  real s_sub_weft = sig_weft / sqrt(1.0 + {tau_val} * {sq});"]  # noqa: E731
-                weight_note = ""
+                weight_note = (
+                    f" with centering weight {tau_val:.4g}"
+                    if calibrated
+                    else " with centering weight 0 (non-centered and not calibrated: pass insights, or --guided on"
+                    " the command line, to set the weight from the posterior)"
+                )
+                if over_limit:
+                    weight_note += (
+                        f" (the block median: its {over_limit} elements differ, and per-element weights are"
+                        f" written for at most {_MAX_ELEMENT_WEIGHTS})"
+                    )
             else:
                 scale_lines = lambda sq: [  # noqa: E731
                     *_weight_vector_lines(sz, elem_w),
