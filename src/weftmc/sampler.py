@@ -1176,8 +1176,16 @@ def sample(
                 )
                 best_psis = dict(raw_vi_psis) if isinstance(raw_vi_psis, dict) else {"valid": False, "k_hat": float("inf"), "ess_fraction": 0.0}
                 best_rank = _psis_rank(best_psis)
-                vi_rw = vi_source.raw_log_ratios[np.isfinite(vi_source.raw_log_ratios)]
-                vi_elbo = float(np.mean(vi_rw)) if len(vi_rw) > 0 else -float("inf")
+                primary_elbo = (
+                    vi_source.diagnostics.get("primary_chart_elbo")
+                    if isinstance(getattr(vi_source, "diagnostics", None), Mapping)
+                    else None
+                )
+                if primary_elbo is not None and np.isfinite(primary_elbo):
+                    vi_elbo = float(primary_elbo)
+                else:
+                    vi_rw = vi_source.raw_log_ratios[np.isfinite(vi_source.raw_log_ratios)]
+                    vi_elbo = float(np.mean(vi_rw)) if len(vi_rw) > 0 else -float("inf")
                 best_min_sd = (
                     float(np.nanmin(vi_source.marginal_scales))
                     if len(vi_source.marginal_scales) > 0 and np.any(np.isfinite(vi_source.marginal_scales))
