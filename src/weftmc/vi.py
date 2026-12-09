@@ -68,6 +68,9 @@ class VariationalResult:
     _native_plan: NativePlan | None = None
     _sir_pool_draws: np.ndarray | None = None
     _sir_pool_raw_log_ratios: np.ndarray | None = None
+    _blowup_plan: NativePlan | None = None
+    _blowup_target: object | None = None
+    _blowup_atlas_weights: list[float] | None = None
 
     def constrain(
         self,
@@ -389,6 +392,27 @@ class VariationalResult:
         d = int(self.mean.shape[0])
         s64 = _seed64(np.random.SeedSequence(seed, spawn_key=(0x43485254,)))
         z = _qmc_antithetic_standard_normal(s64, n, d)
+        if (
+            self._blowup_target is not None
+            and self._blowup_plan is not None
+            and getattr(self._blowup_plan, "_ptr", None)
+            and self._blowup_plan._ptr.value
+        ):
+            nc_b = self._blowup_plan.atlas_size
+            if nc_b > 1:
+                raw_wb = self._blowup_atlas_weights
+                if raw_wb is not None and len(raw_wb) == nc_b:
+                    wb = np.asarray(raw_wb, dtype=np.float64)
+                    wb = np.where(np.isfinite(wb) & (wb > 0.0), wb, 1.0 / nc_b)
+                    wb /= float(np.sum(wb))
+                else:
+                    wb = _compute_atlas_prior_weights(self._blowup_plan.atlas_elbos())
+                cids_b, _ = _allocate_chart_ids(s64 ^ 0x9E3779B97F4A7C15, n, wb)
+                xi_draws = self._blowup_plan.atlas_forward(z, cids_b)
+            else:
+                xi_draws = self._blowup_plan.forward(z)
+            q_draws, _ = self._blowup_target.forward_map(xi_draws)  # type: ignore[attr-defined]
+            return q_draws
         if (
             self._native_plan is not None
             and getattr(self._native_plan, "_ptr", None)
@@ -1567,6 +1591,7 @@ def _run_zero_grad_ais_polish(
         if np.isfinite(k_adapt) and ess_adapt >= 250.0 and (
             (k_adapt <= 0.48 and (ess_adapt > best_ess or (k_adapt < k_cur - 0.04 and ess_adapt >= 0.88 * min(best_ess, float(n_adapt)))))
             or (k_adapt <= 0.55 and k_adapt < k_cur - 0.03 and ef_adapt > ef_cur + 0.08)
+            or (k_cur > 0.68 and k_adapt <= 0.65 and k_adapt < k_cur - 0.06 and ess_adapt >= 600.0)
         ):
             best_q_pool = q_adapt
             best_lw_pool = lw_adapt
@@ -1597,7 +1622,11 @@ def _run_zero_grad_ais_polish(
                 _, ps_undil = psis_smooth_weights(lw_undil)
                 ess_undil = _psis_total_ess(ps_undil, len(lw_undil), lw_undil)
                 k_undil = float(ps_undil.get("k_hat", float("inf")))
-                if np.isfinite(k_undil) and (ess_undil > best_ess or (k_undil < k_cur - 0.05 and ess_undil >= 0.80 * best_ess)):
+                if np.isfinite(k_undil) and (
+                    ess_undil > best_ess
+                    or (k_undil < k_cur - 0.05 and ess_undil >= 0.80 * min(best_ess, float(len(q_undil))))
+                    or (k_cur > 0.68 and k_undil <= 0.60 and ess_undil >= max(800.0, 0.35 * float(len(q_undil))))
+                ):
                     best_q_pool = q_undil
                     best_lw_pool = lw_undil
                     best_psis = ps_undil
@@ -2025,6 +2054,7 @@ def fit_vi(
     optimizer: str = "stable_adamw",
     weight_decay: float = 0.01,
     psis_draws: int = 0,
+    psis_mode: str = "auto",
     prior_scales: float | Mapping[str, float] | np.ndarray | None = None,
     param_names: Sequence[str] | None = None,
     groups: Mapping[str, Sequence[int]] | None = None,
@@ -2050,7 +2080,9 @@ def fit_vi(
             chains=chains,
             optimizer=optimizer,
             weight_decay=weight_decay,
+            transport=transport,
             psis_draws=psis_draws,
+            psis_mode=psis_mode,
             seed=seed,
             prior_scales=prior_scales,
             param_names=param_names,
@@ -2281,7 +2313,300 @@ def fit_vi(
         sir_rng = np.random.default_rng(_seed64(sir_seq))
         sir_draws = _systematic_sir(sir_rng, q_sir_pool, lw_sir_pool, draws)
 
+        base_q_prop = q_prop
+        base_rw_fin = raw_lw[np.isfinite(raw_lw)]
+        base_chart_elbo = float(np.mean(base_rw_fin)) if len(base_rw_fin) > 0 else -float("inf")
         k_val = float(psis_info.get("k_hat", float("inf")))
+        ess_frac_val = float(psis_info.get("ess_fraction", 0.0) or 0.0)
+        no_cpp_blowup = str(best_plan.diagnostics.get("selected_kind", "affine")) not in (
+            "projective_blowup",
+            "composed",
+        )
+
+        blowup_diag: dict | None = None
+        saved_blowup_plan: NativePlan | None = None
+        saved_blowup_target: object | None = None
+        saved_blowup_atlas_weights: list[float] | None = None
+        pb_refine_ctx: dict | None = None
+        extra_parent_couplings: list[dict] = []
+
+        if transport == "auto" and (
+            not bool(psis_info.get("valid", False))
+            or not np.isfinite(k_val)
+            or k_val > 0.50
+            or (no_cpp_blowup and (k_val > 0.35 or ess_frac_val < 0.35))
+        ):
+            from .blowup import (
+                MultiParentPulledBackTarget,
+                _trimmed_elbo,
+                discover_perblock_multiparent_blowup,
+            )
+
+            if param_names is not None:
+                unc_for_probe: Sequence[str] | None = param_names
+            elif is_stan:
+                unc_for_probe = backend.model.param_unc_names()
+            elif hasattr(target, "param_names"):
+                unc_for_probe = getattr(target, "param_names")
+            else:
+                unc_for_probe = None
+            groups_for_probe = groups if groups is not None else getattr(target, "groups", None)
+            pc_for_probe = best_plan.diagnostics.get("parent_couplings", ())
+
+            def _eval_probe_rows(X_rows: np.ndarray) -> np.ndarray:
+                if is_stan:
+                    _, G_p = backend.evaluate(X_rows, score=True, strict=False)
+                    return np.asarray(G_p, dtype=np.float64)
+                lp_p, G_p = target.evaluate(X_rows, score=True, strict=False)
+                backend.score_calls += len(X_rows)
+                backend.invalid_pilot += int(
+                    np.count_nonzero(~np.isfinite(np.asarray(lp_p, dtype=np.float64)))
+                )
+                return np.asarray(G_p, dtype=np.float64)
+
+            con_for_probe = (
+                backend.model.param_names(include_tp=False, include_gq=False)
+                if is_stan and param_names is None
+                else None
+            )
+            try:
+                spec = discover_perblock_multiparent_blowup(
+                    _eval_probe_rows,
+                    dim,
+                    unc_names=unc_for_probe,
+                    constrained_names=con_for_probe,
+                    groups=groups_for_probe,
+                    parent_couplings=pc_for_probe,
+                    conditional_scales=stein_arrays["conditional_scales"],
+                    base_point=stein_arrays["mean"],
+                )
+            except FloatingPointError:
+                spec = {"children": []}
+
+            if spec["children"]:
+                for term in spec["parent_terms"]:
+                    extra_parent_couplings.append(
+                        {
+                            "parent_index": int(term["parent"]),
+                            "children": [int(spec["children"][cpos]) for cpos in term["child_positions"]],
+                            "log_scale_slope": float(-0.5 * np.median(term["alpha"])),
+                        }
+                    )
+
+                pb_tgt = MultiParentPulledBackTarget(backend if is_stan else target, spec)
+                pb_adapter = PythonTargetAdapter(pb_tgt, dim)
+                pb_plans: list[NativePlan] = []
+                try:
+                    pb_init_seq, pb_fit_seq, pb_psis_seq, pb_sir_seq, _pb_ref_seq, pb_ais_seq = (
+                        np.random.SeedSequence(seed).spawn(6)
+                    )
+                    if start_rows is None:
+                        xi0_rows = _find_default_start(pb_adapter, False, dim, pb_init_seq)[None, :]
+                    else:
+                        xi_cand = pb_tgt.inverse_map(start_rows)
+                        lp_c, g_c = pb_tgt.evaluate(xi_cand, score=True, strict=False)
+                        if not is_stan:
+                            pb_adapter.score_calls += len(xi_cand)
+                        if np.all(np.isfinite(lp_c)) and np.all(np.isfinite(g_c)):
+                            xi0_rows = xi_cand
+                        else:
+                            xi0_rows = _find_default_start(pb_adapter, False, dim, pb_init_seq)[None, :]
+
+                    pb_fit_subseeds = pb_fit_seq.spawn(len(xi0_rows))
+                    pb_best_plan: NativePlan | None = None
+                    for idx_pb, row_pb in enumerate(xi0_rows):
+                        plan_pb, _ = _fit_stein_plan(
+                            kernel_lib,
+                            pb_adapter,
+                            False,
+                            row_pb,
+                            _seed64(pb_fit_subseeds[idx_pb]),
+                            rank=eff_rank,
+                            threads=threads,
+                            transport_mode=transport_mode,
+                            preserve_basin=preserve_basin,
+                            stein_passes=int(stein_passes),
+                            lbfgs_iterations=lbfgs_iterations,
+                            holdout_pairs=int(holdout_pairs),
+                        )
+                        pb_plans.append(plan_pb)
+                        if pb_best_plan is None:
+                            pb_best_plan = plan_pb
+                        else:
+                            ev_c0 = pb_best_plan.diagnostics.get("selected_audit", {}).get("mean")
+                            ev_c1 = plan_pb.diagnostics.get("selected_audit", {}).get("mean")
+                            if ev_c1 is not None and (ev_c0 is None or ev_c1 > ev_c0):
+                                pb_best_plan = plan_pb
+
+                    assert pb_best_plan is not None
+                    pb_stein_arrays = pb_best_plan.stein_summary()
+                    pb_psis_s64 = _seed64(pb_psis_seq)
+                    z_pb = _qmc_antithetic_mixture_draw(pb_psis_s64, n_eval, dim)
+                    pb_n_charts = pb_best_plan.atlas_size
+                    pb_atlas_weights = [1.0]
+                    pb_cids: np.ndarray | None = None
+                    pb_phys_lp: np.ndarray | None = None
+                    pb_chart_lq: np.ndarray | None = None
+
+                    if pb_n_charts > 1:
+                        pb_pw = _compute_atlas_prior_weights(pb_best_plan.atlas_elbos())
+                        pb_atlas_weights = [float(v) for v in pb_pw]
+                        pb_cids, pb_fracs = _allocate_chart_ids(
+                            pb_psis_s64 ^ 0xD1B54A32D192ED03, n_eval, pb_pw
+                        )
+                        xi_all, pb_phys_lp, pb_chart_lq = _evaluate_atlas_mt(
+                            kernel_lib, pb_adapter, False, pb_best_plan, z_pb, pb_cids, threads
+                        )
+                        pb_lq_mix = logsumexp(
+                            pb_chart_lq + np.log(np.maximum(pb_fracs, 1e-12))[None, :], axis=1
+                        )
+                        pb_strict_lw = pb_phys_lp - pb_lq_mix
+                        pb_lp_latent = pb_strict_lw + latent_mixture_logpdf(z_pb)
+                    else:
+                        xi_all, pb_lp_latent = _evaluate_latent_mt(
+                            kernel_lib, pb_adapter, False, pb_best_plan, z_pb, threads
+                        )
+                        pb_strict_lw = pb_lp_latent - latent_mixture_logpdf(z_pb)
+
+                    pb_lw_all = (
+                        _sanitize_is_log_ratios(xi_all, pb_strict_lw)
+                        if refine_mode == "never"
+                        else pb_strict_lw
+                    )
+                    pb_sm_lw_all, pb_psis_info = psis_smooth_weights(pb_lw_all)
+                    pb_psis_info = dict(pb_psis_info)
+                    pb_psis_info["ess"] = float(_psis_total_ess(pb_psis_info, len(pb_lw_all), pb_lw_all))
+
+                    xi_sir_pool = xi_all
+                    pb_lw_sir_pool = pb_sm_lw_all
+                    pb_raw_lw_sir_pool = pb_lw_all
+                    pb_ais_info: dict = {"enabled": False, "rounds": 0}
+                    pb_skip_ais = (
+                        bool(pb_psis_info.get("valid", False))
+                        and float(pb_psis_info.get("k_hat", float("inf"))) <= 0.35
+                        and float(pb_psis_info.get("ess_fraction", 0.0)) >= 0.40
+                    )
+                    if not pb_skip_ais and (
+                        refine_mode == "never"
+                        or (
+                            refine_mode == "auto"
+                            and float(pb_psis_info.get("k_hat", float("inf"))) > float(refine_k_threshold)
+                        )
+                    ):
+                        ais_batch = min(2048, max(512, draws))
+                        (
+                            xi_sir_pool,
+                            pb_lw_sir_pool,
+                            pb_raw_lw_sir_pool,
+                            pb_psis_info,
+                            pb_ais_info,
+                        ) = _run_zero_grad_ais_polish(
+                            kernel_lib,
+                            pb_adapter,
+                            False,
+                            pb_best_plan,
+                            z_init=z_pb,
+                            q_init=xi_all,
+                            lp_init=pb_lp_latent,
+                            lw_init=pb_lw_all,
+                            psis_init=pb_psis_info,
+                            chart_ids_init=pb_cids,
+                            phys_lp_init=pb_phys_lp,
+                            chart_log_q_init=pb_chart_lq,
+                            threads=threads,
+                            ais_seq=pb_ais_seq,
+                            batch_draws=ais_batch,
+                            max_rounds=2,
+                        )
+
+                    elbo_base = _trimmed_elbo(raw_lw_sir_pool)
+                    elbo_pb = _trimmed_elbo(pb_raw_lw_sir_pool)
+                    k_pb = float(pb_psis_info.get("k_hat", float("inf")))
+                    xi_prop = np.ascontiguousarray(xi_all[:draws], dtype=np.float64)
+                    q_pb_prop, _ = pb_tgt.forward_map(xi_prop)
+                    q_pb_sir_pool, _ = pb_tgt.forward_map(xi_sir_pool)
+
+                    accept_pb = (
+                        bool(pb_psis_info.get("valid", False))
+                        and np.isfinite(elbo_pb)
+                        and np.isfinite(k_pb)
+                        and k_pb <= 0.75
+                        and (
+                            not np.isfinite(elbo_base)
+                            or elbo_pb > elbo_base + 0.25
+                            or k_pb < k_val - 0.08
+                        )
+                        and bool(np.all(np.isfinite(q_pb_prop)))
+                        and bool(np.all(np.isfinite(q_pb_sir_pool)))
+                    )
+                    blowup_diag = {
+                        "enabled": True,
+                        "accepted": bool(accept_pb),
+                        "base_k_hat": k_val,
+                        "pullback_k_hat": k_pb,
+                        "base_elbo": elbo_base,
+                        "pullback_elbo": elbo_pb,
+                        "num_children": len(spec["children"]),
+                        "parents": [
+                            {
+                                "index": int(t["parent"]),
+                                "name": str(t["parent_name"]),
+                                "num_children": len(t["child_positions"]),
+                                "median_alpha": float(np.median(t["alpha"])),
+                            }
+                            for t in spec["parent_terms"]
+                        ],
+                    }
+
+                    if accept_pb:
+                        z_prop = np.ascontiguousarray(z_pb[:draws], dtype=np.float64)
+                        q_prop = np.ascontiguousarray(q_pb_prop, dtype=np.float64)
+                        raw_lw = np.ascontiguousarray(pb_lw_all[:draws], dtype=np.float64)
+                        if draws == n_eval:
+                            prop_log_weights = pb_sm_lw_all
+                        elif draws >= 25:
+                            prop_log_weights, _ = psis_smooth_weights(raw_lw)
+                        else:
+                            fin_sub = np.isfinite(raw_lw)
+                            if np.any(fin_sub):
+                                sh_pb = np.where(fin_sub, raw_lw - float(np.max(raw_lw[fin_sub])), -np.inf)
+                                prop_log_weights = sh_pb - float(logsumexp(sh_pb))
+                            else:
+                                prop_log_weights = np.full(draws, -np.log(max(draws, 1)), dtype=np.float64)
+
+                        q_sir_pool = np.ascontiguousarray(q_pb_sir_pool, dtype=np.float64)
+                        lw_sir_pool = pb_lw_sir_pool
+                        raw_lw_sir_pool = pb_raw_lw_sir_pool
+                        psis_info = pb_psis_info
+                        ais_info = pb_ais_info
+                        pb_sir_rng = np.random.default_rng(_seed64(pb_sir_seq))
+                        xi_sir_draws = _systematic_sir(pb_sir_rng, xi_sir_pool, pb_lw_sir_pool, draws)
+                        q_sir_mapped, _ = pb_tgt.forward_map(xi_sir_draws)
+                        sir_draws = np.ascontiguousarray(q_sir_mapped, dtype=np.float64)
+                        k_val = k_pb
+                        saved_blowup_plan = pb_best_plan.clone()
+                        saved_blowup_target = pb_tgt
+                        saved_blowup_atlas_weights = pb_atlas_weights
+                        pb_refine_ctx = {
+                            "adapter": pb_adapter,
+                            "plan": saved_blowup_plan,
+                            "mean0": pb_stein_arrays["mean"],
+                            "marginal_scales": pb_stein_arrays["marginal_scales"],
+                            "xi_sir_draws": xi_sir_draws,
+                            "xi_prop": xi_prop,
+                            "diag_frame": _refinement_needs_diagonal_frame(pb_best_plan.diagnostics, dim),
+                            "pb_tgt": pb_tgt,
+                        }
+                except FloatingPointError:
+                    pass
+                finally:
+                    if not is_stan:
+                        backend.score_calls += pb_adapter.score_calls
+                        backend.lp_calls += pb_adapter.lp_calls
+                        backend.invalid_pilot += pb_adapter.invalid_pilot
+                    for p_pb in pb_plans:
+                        p_pb.close()
+
         need_refine = refine_mode == "always" or (
             refine_mode == "auto" and (not bool(psis_info.get("valid", False)) or not np.isfinite(k_val) or k_val > float(refine_k_threshold))
         )
@@ -2289,25 +2614,61 @@ def fit_vi(
         ref_info: dict = {"enabled": False}
         final_draws = sir_draws
         if need_refine:
-            ref_draws_2d, ref_3d, ref_info = _stein_chart_nuts_refine(
-                kernel_lib,
-                backend,
-                is_stan,
-                best_plan,
-                mean0=stein_arrays["mean"],
-                marginal_scales=stein_arrays["marginal_scales"],
-                sir_draws=sir_draws,
-                proposal_draws=q_prop,
-                log_weights=prop_log_weights,
-                draws=draws,
-                threads=threads,
-                seed64=_seed64(ref_seq),
-                diagonal_frame=_refinement_needs_diagonal_frame(best_plan.diagnostics, dim),
-            )
-            if ref_info.get("enabled"):
-                final_draws = ref_draws_2d
-                ens_draws_3d = ref_3d
-                ref_info["health"] = trajectory_health(ref_info.get("nuts_chains", ()))
+            if pb_refine_ctx is not None:
+                pb_ref_ad = pb_refine_ctx["adapter"]
+                pb_sc0, pb_lp0, pb_inv0 = pb_ref_ad.score_calls, pb_ref_ad.lp_calls, pb_ref_ad.invalid_pilot
+                try:
+                    xi_ref_2d, xi_ref_3d, ref_info = _stein_chart_nuts_refine(
+                        kernel_lib,
+                        pb_ref_ad,
+                        False,
+                        pb_refine_ctx["plan"],
+                        mean0=pb_refine_ctx["mean0"],
+                        marginal_scales=pb_refine_ctx["marginal_scales"],
+                        sir_draws=pb_refine_ctx["xi_sir_draws"],
+                        proposal_draws=pb_refine_ctx["xi_prop"],
+                        log_weights=prop_log_weights,
+                        draws=draws,
+                        threads=threads,
+                        seed64=_seed64(ref_seq),
+                        diagonal_frame=pb_refine_ctx["diag_frame"],
+                    )
+                    if ref_info.get("enabled"):
+                        pb_map_tgt = pb_refine_ctx["pb_tgt"]
+                        q_ref_2d, _ = pb_map_tgt.forward_map(xi_ref_2d)
+                        n_ch_r, n_st_r, d_r = xi_ref_3d.shape
+                        q_ref_3d_flat, _ = pb_map_tgt.forward_map(xi_ref_3d.reshape(-1, d_r))
+                        final_draws = np.ascontiguousarray(q_ref_2d, dtype=np.float64)
+                        ens_draws_3d = np.ascontiguousarray(
+                            q_ref_3d_flat.reshape(n_ch_r, n_st_r, d_r), dtype=np.float64
+                        )
+                        ref_info["health"] = trajectory_health(ref_info.get("nuts_chains", ()))
+                        ref_info["pullback_space"] = True
+                finally:
+                    if not is_stan:
+                        backend.score_calls += pb_ref_ad.score_calls - pb_sc0
+                        backend.lp_calls += pb_ref_ad.lp_calls - pb_lp0
+                        backend.invalid_pilot += pb_ref_ad.invalid_pilot - pb_inv0
+            else:
+                ref_draws_2d, ref_3d, ref_info = _stein_chart_nuts_refine(
+                    kernel_lib,
+                    backend,
+                    is_stan,
+                    best_plan,
+                    mean0=stein_arrays["mean"],
+                    marginal_scales=stein_arrays["marginal_scales"],
+                    sir_draws=sir_draws,
+                    proposal_draws=q_prop,
+                    log_weights=prop_log_weights,
+                    draws=draws,
+                    threads=threads,
+                    seed64=_seed64(ref_seq),
+                    diagonal_frame=_refinement_needs_diagonal_frame(best_plan.diagnostics, dim),
+                )
+                if ref_info.get("enabled"):
+                    final_draws = ref_draws_2d
+                    ens_draws_3d = ref_3d
+                    ref_info["health"] = trajectory_health(ref_info.get("nuts_chains", ()))
 
         resolved_names: Sequence[str] | None = param_names
         auto_groups: Mapping[str, Sequence[int]] | None = None
@@ -2334,6 +2695,20 @@ def fit_vi(
         )
         stan_src = getattr(backend, "stan_source", None) if is_stan else None
 
+        merged_parent_couplings = list(best_plan.diagnostics.get("parent_couplings", ()))
+        if extra_parent_couplings:
+            seen_parents = {int(pc["parent_index"]) for pc in merged_parent_couplings if "parent_index" in pc}
+            for epc in extra_parent_couplings:
+                if int(epc["parent_index"]) not in seen_parents:
+                    merged_parent_couplings.append(epc)
+                    seen_parents.add(int(epc["parent_index"]))
+
+        eff_transport_kind = (
+            "multiparent_blowup"
+            if (blowup_diag is not None and blowup_diag.get("accepted"))
+            else str(best_plan.diagnostics.get("selected_kind", "affine"))
+        )
+
         insights = build_posterior_insights(
             dimension=dim,
             param_names=resolved_names,
@@ -2345,13 +2720,13 @@ def fit_vi(
             conditional_scales=stein_arrays["conditional_scales"],
             gaussian_score_residual_ms=stein_arrays["gaussian_score_residual_ms"],
             transport_score_residual_ms=stein_arrays["transport_score_residual_ms"],
-            parent_couplings=best_plan.diagnostics.get("parent_couplings", ()),
+            parent_couplings=merged_parent_couplings,
             psis=psis_info,
-            transport_kind=str(best_plan.diagnostics.get("selected_kind", "affine")),
+            transport_kind=eff_transport_kind,
             prior_scales=prior_scales,
             groups=resolved_groups,
             mean=stein_arrays["mean"],
-            proposal_draws=q_prop,
+            proposal_draws=base_q_prop,
             constraint_specs=resolved_constraints,
             stan_source=stan_src,
         )
@@ -2366,6 +2741,7 @@ def fit_vi(
             density_check=density_check,
             psis=psis_info,
             primary_chart_psis=primary_chart_psis,
+            primary_chart_elbo=base_chart_elbo,
             atlas_prior_weights=atlas_prior_weights,
             ais_polish=ais_info,
             ensemble_refinement=ref_info,
@@ -2378,6 +2754,10 @@ def fit_vi(
             wall_seconds=elapsed,
             compile_seconds=compile_elapsed,
         )
+        if blowup_diag is not None:
+            diagnostics["multiparent_blowup"] = blowup_diag
+            if blowup_diag.get("accepted"):
+                diagnostics["selected_kind"] = "multiparent_blowup"
 
         saved_plan = best_plan.clone()
         result = VariationalResult(
@@ -2401,6 +2781,9 @@ def fit_vi(
             _native_plan=saved_plan,
             _sir_pool_draws=q_sir_pool,
             _sir_pool_raw_log_ratios=raw_lw_sir_pool,
+            _blowup_plan=saved_blowup_plan,
+            _blowup_target=saved_blowup_target,
+            _blowup_atlas_weights=saved_blowup_atlas_weights,
         )
         if warn_unreliable:
             _warn_if_unreliable(result)
@@ -2423,8 +2806,16 @@ def fit_sr_vi(
     """Fit Singularity-Resolved WeftVI (SR-WeftVI) with strictly zero MCMC transitions (refine='never').
 
     Accepts a ``StanTarget``, a ``.stan`` file path, a compiled BridgeStan ``_model.so`` path,
-    an inline Stan program string, or a custom Python target.
+    an inline Stan program string, a custom Python target, or a ``MiniBatchTarget``.
     """
+    from .minibatch_vi import MiniBatchTarget
+
+    if isinstance(target, MiniBatchTarget):
+        kwargs = dict(kwargs)
+        kwargs.setdefault("transport", "sr")
+        kwargs.setdefault("optimizer", "slbfgs_adamw")
+        kwargs.setdefault("weight_decay", 0.0)
+        kwargs.setdefault("psis_mode", "control_variate")
     return fit_vi(
         target,
         data=data,

@@ -683,8 +683,8 @@ def _stable_adamw_warmstart_and_scale(
     q = x0.copy()
     m = np.zeros(d, dtype=np.float64)
     v = np.zeros(d, dtype=np.float64)
-    use_rms_clip = optimizer == "stable_adamw"
-    use_wd = optimizer in ("stable_adamw", "adamw") and weight_decay > 0.0
+    use_rms_clip = optimizer in ("stable_adamw", "slbfgs_adamw")
+    use_wd = optimizer in ("stable_adamw", "adamw", "slbfgs_adamw") and weight_decay > 0.0
     b1 = 0.9
     b2 = 0.995
     eps = 1e-8
@@ -822,8 +822,8 @@ def _stein_dane_mode_polish(
     for _ in range(max_outer):
         if not math.isfinite(gn_curr) or gn_curr <= 0.20 * math.sqrt(d):
             break
-        perm_c = rng.choice(n_total_chunks, size=k_sub, replace=False)
-        idx_chunks = np.vstack([np.arange(int(c) * B, (int(c) + 1) * B, dtype=np.int64) for c in perm_c])
+        perm_obs = rng.permutation(N)
+        idx_chunks = np.vstack([perm_obs[c * B : (c + 1) * B] for c in range(k_sub)])
         lp_sub0, s_sub0 = _eval_subsample_chunks(target, q_curr, idx_chunks)
         drift_corr = s_sub0 - s_curr
         prox_gamma = 0.015
@@ -1340,6 +1340,240 @@ def _fit_waives_sgd_core(
     }
 
 
+def _draw_shared_batch_idx(
+    target: MiniBatchTarget,
+    rng: np.random.Generator,
+) -> np.ndarray | None:
+    if target.streaming or target.num_obs is None:
+        return None
+    if target.num_obs <= 65536 and target.batch_size < target.num_obs:
+        return rng.choice(target.num_obs, size=target.batch_size, replace=False)
+    return rng.integers(0, target.num_obs, size=target.batch_size)
+
+
+def _bounded_shared_batch_lbfgs_pilot(
+    target: MiniBatchTarget,
+    x0: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    max_steps: int = 64,
+    history: int = 8,
+    freeze_indices: Sequence[int] | None = None,
+) -> np.ndarray:
+    """Coordinate-bounded monotone shared-batch L-BFGS mode pilot for uncentered mini-batch targets.
+
+    Caps each step to ``|Delta q_i| <= 2.0`` so logit/exp GLM links cannot overflow while
+    still traversing ``|q_*| > 80`` uncentered regression shifts, stopping early once converged.
+    """
+    d = target.dimension
+    q = np.asarray(x0, dtype=np.float64).reshape(d).copy()
+    frz = np.asarray(list(freeze_indices), dtype=np.int64) if freeze_indices else None
+    if frz is not None and len(frz) >= d:
+        return q
+    s_hist: list[np.ndarray] = []
+    y_hist: list[np.ndarray] = []
+    rho_hist: list[float] = []
+    small_streak = 0
+
+    _, s0 = target.eval_batch(q, batch_idx=_draw_shared_batch_idx(target, rng), rng=rng)
+    if not np.all(np.isfinite(s0)):
+        return q
+    if frz is not None and len(frz) > 0:
+        s0 = s0.copy()
+        s0[frz] = 0.0
+    g0 = -s0
+    gn = float(np.linalg.norm(g0))
+    step = np.clip(-0.15 * g0 / max(gn, 1.0), -1.0, 1.0)
+    diag_h = np.maximum(np.abs(g0), 1.0)
+
+    for step_idx in range(max_steps):
+        b_idx = _draw_shared_batch_idx(target, rng)
+        lp_old, s_old = target.eval_batch(q, batch_idx=b_idx, rng=rng)
+        if not np.all(np.isfinite(s_old)):
+            break
+        if frz is not None and len(frz) > 0:
+            s_old = s_old.copy()
+            s_old[frz] = 0.0
+
+        if float(np.dot(s_old, step)) <= 0.0:
+            step = np.clip(
+                0.15 * s_old / (np.maximum(diag_h, 1.0) + float(np.linalg.norm(s_old)) * 0.1),
+                -1.5,
+                1.5,
+            )
+
+        accepted = False
+        q_cand = q
+        s_new = s_old
+        cur_step = np.clip(step, -2.0, 2.0)
+        if frz is not None and len(frz) > 0:
+            cur_step[frz] = 0.0
+        for _bt in range(5):
+            q_try = q + cur_step
+            lp_try, s_try = target.eval_batch(q_try, batch_idx=b_idx, rng=rng)
+            if np.all(np.isfinite(s_try)):
+                if frz is not None and len(frz) > 0:
+                    s_try = s_try.copy()
+                    s_try[frz] = 0.0
+                if lp_old is not None and lp_try is not None:
+                    ok_step = bool(np.isfinite(lp_try) and lp_try >= lp_old)
+                else:
+                    phi0 = float(np.dot(s_old, cur_step))
+                    phi1 = float(np.dot(s_try, cur_step))
+                    ok_step = phi0 > 0.0 and phi1 >= -0.5 * phi0
+                if ok_step:
+                    q_cand = q_try
+                    s_new = s_try
+                    accepted = True
+                    break
+            cur_step *= 0.35
+
+        if not accepted:
+            continue
+
+        sk = q_cand - q
+        if step_idx >= 10 and float(np.max(np.abs(sk))) < 0.02:
+            small_streak += 1
+            if small_streak >= 2:
+                q = q_cand
+                break
+        else:
+            small_streak = 0
+        yk = (-s_new) - (-s_old)
+        sy = float(np.dot(sk, yk))
+        if sy > 1e-9 * float(np.dot(sk, sk)):
+            s_hist.append(sk)
+            y_hist.append(yk)
+            rho_hist.append(1.0 / sy)
+            if len(s_hist) > history:
+                s_hist.pop(0)
+                y_hist.pop(0)
+                rho_hist.pop(0)
+            sec_d = np.abs(yk) / (np.abs(sk) + 1e-6)
+            vd = (np.abs(sk) > 1e-4) & (sec_d > 1e-4)
+            if np.any(vd):
+                diag_h[vd] = 0.7 * diag_h[vd] + 0.3 * np.clip(sec_d[vd], 1e-3, 1e8)
+
+        q = q_cand
+        q_dir = (-s_new).copy()
+        alphas: list[float] = []
+        for s_i, y_i, r_i in zip(reversed(s_hist), reversed(y_hist), reversed(rho_hist)):
+            a_i = r_i * float(np.dot(s_i, q_dir))
+            alphas.append(a_i)
+            q_dir = q_dir - a_i * y_i
+        if s_hist:
+            gk = float(
+                np.clip(
+                    np.dot(s_hist[-1], y_hist[-1]) / max(float(np.dot(y_hist[-1], y_hist[-1])), 1e-12),
+                    1e-5,
+                    25.0,
+                )
+            )
+            r_dir = gk * q_dir
+        else:
+            r_dir = q_dir / np.maximum(diag_h, 1e-2)
+        for s_i, y_i, r_i, a_i in zip(s_hist, y_hist, rho_hist, reversed(alphas)):
+            b_i = r_i * float(np.dot(y_i, r_dir))
+            r_dir = r_dir + s_i * (a_i - b_i)
+        step = np.clip(-0.75 * r_dir, -2.0, 2.0)
+
+    return q
+
+
+def _control_variate_psis_audit(
+    work_mb: MiniBatchTarget,
+    m_xi: np.ndarray,
+    xi_sub: np.ndarray,
+    z_sub: np.ndarray,
+    logdet_B: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]] | None:
+    """Anchor + score linear control-variate subsampled importance log-ratios and PSIS fit."""
+    from .sampler import latent_mixture_logpdf
+
+    if work_mb.streaming or (work_mb.num_obs is None and work_mb._full_fn is None):
+        return None
+    m_pool, d = xi_sub.shape
+    lp_star, g_star = work_mb.eval_full(m_xi)
+    if lp_star is None or not math.isfinite(lp_star) or not np.all(np.isfinite(g_star)):
+        return None
+
+    if work_mb.num_obs is None:
+        # Custom full_logp_grad without indexed observations: fall back to exact full_logp_grad.
+        exact_lps = np.empty(m_pool, dtype=np.float64)
+        for mi in range(m_pool):
+            lpm, _ = work_mb.eval_full(xi_sub[mi])
+            if lpm is None:
+                return None
+            exact_lps[mi] = float(lpm)
+        lw_cv = np.where(
+            np.isfinite(exact_lps),
+            exact_lps + logdet_B - latent_mixture_logpdf(z_sub),
+            -np.inf,
+        )
+        sm_lw, p_diag = psis_smooth_weights(lw_cv)
+        p_diag = dict(p_diag)
+        p_diag["mode"] = "exact_full_pass_subsample"
+        p_diag["evaluated_draws"] = m_pool
+        p_diag["ess"] = float(p_diag.get("ess_fraction", 0.0)) * m_pool
+        return lw_cv, sm_lw, p_diag
+
+    steps_per_ep = max(1.0, float(work_mb.num_obs) / float(work_mb.batch_size))
+    k_cv = min(6, max(3, int(steps_per_ep // 4)))
+    cv_idx = np.vstack([_draw_shared_batch_idx(work_mb, rng) for _ in range(k_cv)])
+    lpb_mean, gb_mean = _eval_subsample_chunks(work_mb, m_xi, cv_idx)
+    if lpb_mean is None or not math.isfinite(lpb_mean) or not np.all(np.isfinite(gb_mean)):
+        return None
+
+    lin_corr = (xi_sub - m_xi[None, :]) @ (g_star - gb_mean)
+    lp_acc = np.zeros(m_pool, dtype=np.float64)
+    valid_mask = np.ones(m_pool, dtype=bool)
+    chunk_sz = 64
+
+    for k in range(k_cv):
+        bi = cv_idx[k]
+        if work_mb._supports_batched is not False:
+            for c0 in range(0, m_pool, chunk_sz):
+                c1 = min(c0 + chunk_sz, m_pool)
+                c_len = c1 - c0
+                idx_rep = np.broadcast_to(bi[None, :], (c_len, len(bi)))
+                lp_vec, _ = work_mb.eval_batches(xi_sub[c0:c1], batch_indices=idx_rep, rng=rng)
+                if lp_vec is None:
+                    return None
+                fin_c = np.isfinite(lp_vec)
+                valid_mask[c0:c1] &= fin_c
+                lp_acc[c0:c1] += np.where(fin_c, lp_vec, 0.0)
+        else:
+            for mi in range(m_pool):
+                if not valid_mask[mi]:
+                    continue
+                lpm, _ = work_mb.eval_batch(xi_sub[mi], batch_idx=bi, rng=rng)
+                if lpm is None:
+                    return None
+                if not math.isfinite(lpm):
+                    valid_mask[mi] = False
+                else:
+                    lp_acc[mi] += float(lpm)
+
+    lp_est = np.where(
+        valid_mask,
+        float(lp_star) - float(lpb_mean) + (lp_acc / float(k_cv)) + lin_corr,
+        -np.inf,
+    )
+    lw_cv = np.where(
+        np.isfinite(lp_est),
+        lp_est + logdet_B - latent_mixture_logpdf(z_sub),
+        -np.inf,
+    )
+    sm_lw, p_diag = psis_smooth_weights(lw_cv)
+    p_diag = dict(p_diag)
+    p_diag["mode"] = "control_variate_subsample"
+    p_diag["evaluated_draws"] = m_pool
+    p_diag["control_variate_batches"] = k_cv
+    p_diag["ess"] = float(p_diag.get("ess_fraction", 0.0)) * m_pool
+    return lw_cv, sm_lw, p_diag
+
+
 def fit_minibatch_vi(
     target: MiniBatchTarget,
     start: np.ndarray | Sequence[float] | None = None,
@@ -1351,7 +1585,9 @@ def fit_minibatch_vi(
     chains: int | None = None,
     optimizer: str = "stable_adamw",
     weight_decay: float = 0.01,
+    transport: str = "auto",
     psis_draws: int = 0,
+    psis_mode: str = "auto",
     seed: int = 911,
     prior_scales: float | Mapping[str, float] | np.ndarray | None = None,
     param_names: Sequence[str] | None = None,
@@ -1364,8 +1600,12 @@ def fit_minibatch_vi(
     t0 = time.perf_counter()
     if method not in ("auto", "svrg", "waives"):
         raise ValueError("method must be 'auto', 'svrg', or 'waives'")
-    if optimizer not in ("stable_adamw", "adamw", "adam"):
-        raise ValueError("optimizer must be 'stable_adamw', 'adamw', or 'adam'")
+    if optimizer not in ("stable_adamw", "adamw", "adam", "slbfgs_adamw"):
+        raise ValueError("optimizer must be 'stable_adamw', 'adamw', 'adam', or 'slbfgs_adamw'")
+    if transport not in ("auto", "affine", "none", "woodbury", "blowup", "sr"):
+        raise ValueError("transport must be 'auto', 'affine', 'blowup', 'sr', 'woodbury', or 'none'")
+    if psis_mode not in ("auto", "exact", "control_variate", "none"):
+        raise ValueError("psis_mode must be 'auto', 'exact', 'control_variate', or 'none'")
     if weight_decay < 0.0 or not math.isfinite(weight_decay):
         raise ValueError("weight_decay must be a nonnegative finite number")
     if epochs <= 0.0 or not math.isfinite(epochs):
@@ -1396,15 +1636,182 @@ def fit_minibatch_vi(
     obs0 = target.obs_evaluated
     full0 = target.full_calls
 
+    resolved_names = param_names if param_names is not None else target.param_names
+    resolved_groups = groups if groups is not None else target.groups
+
+    use_slbfgs_pilot = optimizer == "slbfgs_adamw" or transport == "sr"
+    sr_rng = np.random.default_rng(_seed64(np.random.SeedSequence(seed, spawn_key=(0x53524D42,))))
+
+    # 1. Optional shared-batch multi-parent partial-precision Rao-Blackwell blow-up pull-back
+    #    (discovered BEFORE mode optimization so sL-BFGS optimizes the singularity-free marginal
+    #    pulled-back objective work_mb rather than falling into the centered -J*v -> +inf funnel neck!)
+    want_blowup = transport in ("sr", "blowup") and not target.streaming and target.num_obs is not None
+    spec: dict[str, Any] = {"children": []}
+    pb_helper = None
+    blowup_diag: dict[str, Any] | None = None
+    if want_blowup and (resolved_names is not None or resolved_groups is not None):
+        from .blowup import (
+            MultiParentPulledBackTarget,
+            _resolve_block_partition,
+            discover_perblock_multiparent_blowup,
+        )
+
+        assert target.num_obs is not None
+        cand_large, cand_bidx, _, _, _ = _resolve_block_partition(
+            d,
+            resolved_names,
+            resolved_groups,
+            None,
+            max_large_blocks=10,
+            max_small_candidates=24,
+        )
+        max_child_block = max((len(cand_bidx[b]) for b in cand_large), default=0)
+        density_ok = max_child_block >= 5 and (
+            transport == "blowup"
+            or (
+                target.num_obs >= 16 * max_child_block
+                and target.batch_size >= max_child_block
+            )
+        )
+        if density_ok:
+            b_single = _draw_shared_batch_idx(target, sr_rng)
+            assert b_single is not None
+            single_chunk = b_single[None, :]
+
+            n_total_chunks = max(1, target.num_obs // target.batch_size)
+            k_cov = min(
+                n_total_chunks,
+                max(6, (16 * max_child_block + target.batch_size - 1) // target.batch_size),
+            )
+            perm_obs = sr_rng.permutation(target.num_obs)
+            cov_chunks = np.vstack(
+                [perm_obs[c * target.batch_size : (c + 1) * target.batch_size] for c in range(k_cov)]
+            )
+
+            def _eval_mb_single(X_rows: np.ndarray) -> np.ndarray:
+                G_out = np.zeros_like(X_rows, dtype=np.float64)
+                for r_i in range(len(X_rows)):
+                    _, g_1 = _eval_subsample_chunks(target, X_rows[r_i], single_chunk)
+                    G_out[r_i] = g_1
+                return G_out
+
+            def _eval_mb_cov_p0(X_rows: np.ndarray) -> np.ndarray:
+                G_out = np.zeros_like(X_rows, dtype=np.float64)
+                for r_i in range(len(X_rows)):
+                    _, g_c = _eval_subsample_chunks(target, X_rows[r_i], cov_chunks)
+                    G_out[r_i] = g_c
+                return G_out
+
+            spec = discover_perblock_multiparent_blowup(
+                _eval_mb_single,
+                d,
+                unc_names=resolved_names,
+                eval_p0_rows_fn=_eval_mb_cov_p0,
+                groups=resolved_groups,
+                base_point=x0,
+            )
+
+    has_blowup = len(spec["children"]) > 0
+    if has_blowup:
+        from .blowup import MultiParentPulledBackTarget
+
+        pb_helper = MultiParentPulledBackTarget(None, spec, dim=d)
+        xi_init = pb_helper.inverse_map(x0)
+
+        def _pb_mb_fn(xi_q: np.ndarray, b_idx):
+            q1 = np.asarray(xi_q, dtype=np.float64)
+            if q1.ndim != 1:
+                raise ValueError("1D parameter vector required")
+            q_phys, _ = pb_helper.forward_one(q1)
+            lp_b, g_b = target.eval_batch(q_phys, batch_idx=b_idx, rng=sr_rng)
+            lp_xi, g_xi = pb_helper.pullback_grad_1d(q1, lp_b, g_b)
+            return (lp_xi, g_xi) if lp_xi is not None else g_xi
+
+        _pb_batched_fn = None
+        if target._batched_fn is not None or target._supports_batched is True:
+            def _pb_batched_fn(Xi_mat: np.ndarray, idx_mat: np.ndarray):
+                Xi_2d = np.atleast_2d(np.asarray(Xi_mat, dtype=np.float64))
+                Q_phys, _ = pb_helper.forward_map(Xi_2d)
+                lp_vec, G_phys = target.eval_batches(Q_phys, batch_indices=idx_mat, rng=sr_rng)
+                lp_xi_v, G_xi = pb_helper.pullback_2d(Xi_2d, lp_vec, G_phys)
+                return (lp_xi_v, G_xi) if lp_xi_v is not None else G_xi
+
+        _pb_full_fn = None
+        if not target.streaming and (target.num_obs is not None or target._full_fn is not None):
+            def _pb_full_fn(xi_q: np.ndarray):
+                q1 = np.asarray(xi_q, dtype=np.float64)
+                q_phys, _ = pb_helper.forward_one(q1)
+                lp_f, g_f = target.eval_full(q_phys)
+                lp_xi, g_xi = pb_helper.pullback_grad_1d(q1, lp_f, g_f)
+                return lp_xi, g_xi  # type: ignore[return-value]
+
+        work_mb = MiniBatchTarget(
+            _pb_mb_fn,
+            batched_minibatch_fn=_pb_batched_fn,
+            dimension=d,
+            num_obs=target.num_obs,
+            batch_size=target.batch_size,
+            full_logp_grad=_pb_full_fn,
+            streaming=target.streaming,
+            param_names=resolved_names,
+            groups=resolved_groups,
+        )
+        blowup_diag = {
+            "enabled": True,
+            "accepted": True,
+            "num_children": len(spec["children"]),
+            "parents": [
+                {
+                    "index": int(t["parent"]),
+                    "name": str(t["parent_name"]),
+                    "num_children": len(t["child_positions"]),
+                    "median_alpha": float(np.median(t["alpha"])),
+                }
+                for t in spec["parent_terms"]
+            ],
+        }
+    else:
+        xi_init = x0
+        work_mb = target
+
+    # 2. Bounded shared-batch sL-BFGS mode pilot in singularity-free work_mb coordinates
+    #    (freezing Rao-Blackwellized children at xi_children = 0 -> q_children = mu_post(xi))
+    if use_slbfgs_pilot:
+        xi_start = _bounded_shared_batch_lbfgs_pilot(
+            work_mb,
+            xi_init,
+            sr_rng,
+            max_steps=64,
+            freeze_indices=spec["children"] if has_blowup else None,
+        )
+    else:
+        xi_start = xi_init
+
+    eff_epochs = float(epochs)
+    if transport == "sr" and resolved_method == "waives":
+        steps_per_ep = (
+            max(10.0, float(work_mb.num_obs) / float(work_mb.batch_size))
+            if (work_mb.num_obs and work_mb.num_obs > 0)
+            else 160.0
+        )
+        min_batches_sr = (int(chains) * 85.0) if chains is not None else 480.0
+        eff_epochs = max(eff_epochs, min_batches_sr / steps_per_ep)
+
     if resolved_method == "svrg":
         core = _fit_svrg_stein_core(
-            target, x0, float(epochs), eff_rank, fit_rng, optimizer=optimizer, weight_decay=float(weight_decay)
+            work_mb,
+            xi_start,
+            eff_epochs,
+            eff_rank,
+            fit_rng,
+            optimizer=optimizer,
+            weight_decay=float(weight_decay),
         )
     else:
         core = _fit_waives_sgd_core(
-            target,
-            x0,
-            float(epochs),
+            work_mb,
+            xi_start,
+            eff_epochs,
             eff_rank,
             fit_rng,
             chains=chains,
@@ -1412,11 +1819,17 @@ def fit_minibatch_vi(
             weight_decay=float(weight_decay),
         )
 
-    mean = core["mean"]
-    D_diag = core["D_diag"]
+    m_xi = core["mean"]
+    D_diag = core["D_diag"].copy()
     V_dirs = core["V_dirs"]
     psi_mults = core["psi_mults"]
-    marg_scales, cond_scales = _low_rank_scales(D_diag, V_dirs, psi_mults)
+    if has_blowup:
+        # Rao-Blackwellized children xi_ch are standardized by sqrt(w0 + sum c_p exp(alpha v_p))
+        # to unit conditional precision; shrink noisy mini-batch diagonal estimates toward 1.0
+        # so single under-dispersed child coordinates cannot inflate importance-weight tails.
+        ch_arr = np.asarray(spec["children"], dtype=np.int64)
+        D_diag[ch_arr] = np.clip(0.25 * D_diag[ch_arr] + 0.75, 0.88, 1.30)
+    marg_scales_xi, cond_scales_xi = _low_rank_scales(D_diag, V_dirs, psi_mults)
 
     # Generate latent draws & map forward in O(draws * d * r)
     draw_rng = np.random.default_rng(_seed64(draw_seq))
@@ -1425,16 +1838,11 @@ def fit_minibatch_vi(
         float(np.sum(np.log(np.maximum(psi_mults, 1e-12)))) if len(psi_mults) > 0 else 0.0
     )
     off_prop = _apply_low_rank_basis(D_diag, V_dirs, psi_mults, z_prop)
-    q_prop = mean[None, :] + off_prop
-
-    # Optional exact full-pass PSIS tail check when psis_draws >= 25 is explicitly requested
-    n_psis = min(int(psis_draws), draws) if psis_draws > 0 else 0
-    can_exact_psis = (
-        n_psis >= 25
-        and not target.streaming
-        and (target.num_obs is not None or target._full_fn is not None)
-        and (target._has_logp is not False)
-    )
+    xi_prop = m_xi[None, :] + off_prop
+    if has_blowup and pb_helper is not None:
+        q_prop, _ = pb_helper.forward_map(xi_prop)
+    else:
+        q_prop = xi_prop
 
     raw_lw = np.zeros(draws, dtype=np.float64)
     prop_log_weights = np.full(draws, -math.log(max(draws, 1)), dtype=np.float64)
@@ -1446,11 +1854,103 @@ def fit_minibatch_vi(
     }
     sir_draws = q_prop.copy()
 
-    if can_exact_psis:
+    use_cv_psis = (
+        psis_mode == "control_variate"
+        or (psis_mode == "auto" and transport == "sr")
+    ) and (
+        not work_mb.streaming
+        and (work_mb.num_obs is not None or work_mb._full_fn is not None)
+        and (target._has_logp is not False)
+    )
+
+    n_psis = min(int(psis_draws), draws) if psis_draws > 0 else 0
+    can_exact_psis = (
+        not use_cv_psis
+        and psis_mode in ("auto", "exact")
+        and n_psis >= 25
+        and not work_mb.streaming
+        and (work_mb.num_obs is not None or work_mb._full_fn is not None)
+        and (target._has_logp is not False)
+    )
+
+    if use_cv_psis:
+        m_pool = min(int(psis_draws) if psis_draws >= 25 else max(1024, min(draws, 2048)), draws)
+        if m_pool >= 25:
+            psis_rng = np.random.default_rng(_seed64(psis_seq))
+            cv_res = _control_variate_psis_audit(
+                work_mb,
+                m_xi,
+                xi_prop[:m_pool],
+                z_prop[:m_pool],
+                logdet_B,
+                psis_rng,
+            )
+            if cv_res is not None:
+                lw_cv, sm_lw, p_diag = cv_res
+                k_cv_hat = float(p_diag.get("k_hat", float("inf")))
+                ess_cv = float(p_diag.get("ess", 0.0))
+                if has_blowup and transport == "sr" and (not np.isfinite(k_cv_hat) or k_cv_hat > 0.85):
+                    from .blowup import _trimmed_elbo
+
+                    pb_cv_elbo = _trimmed_elbo(lw_cv)
+                    fb_res = fit_minibatch_vi(
+                        target,
+                        start=start,
+                        draws=draws,
+                        rank=rank,
+                        epochs=epochs,
+                        method=resolved_method,
+                        chains=chains,
+                        optimizer=optimizer,
+                        weight_decay=weight_decay,
+                        transport="affine",
+                        psis_draws=psis_draws,
+                        psis_mode=psis_mode,
+                        seed=seed,
+                        prior_scales=prior_scales,
+                        param_names=param_names,
+                        groups=groups,
+                    )
+                    fb_cv_elbo = _trimmed_elbo(fb_res.raw_log_ratios[:m_pool])
+                    fb_k = float(fb_res.psis.get("k_hat", float("inf")))
+                    if (np.isfinite(fb_k) and fb_k <= 0.75) or (
+                        np.isfinite(fb_cv_elbo) and (not np.isfinite(pb_cv_elbo) or fb_cv_elbo > pb_cv_elbo + 0.5)
+                    ):
+                        if blowup_diag is not None:
+                            blowup_diag = dict(blowup_diag)
+                            blowup_diag["accepted"] = False
+                            blowup_diag["rejected_k_hat"] = k_cv_hat
+                            fb_res.diagnostics["multiparent_blowup"] = blowup_diag
+                        fb_res.diagnostics["minibatch_calls"] = int(target.minibatch_calls - calls0)
+                        fb_res.diagnostics["full_pass_calls"] = int(target.full_calls - full0)
+                        fb_res.diagnostics["obs_evaluated"] = int(target.obs_evaluated - obs0)
+                        fb_res.diagnostics["effective_epochs"] = (
+                            float(target.obs_evaluated - obs0) / float(target.num_obs)
+                            if (target.num_obs and target.num_obs > 0)
+                            else float("nan")
+                        )
+                        fb_res.diagnostics["wall_seconds"] = time.perf_counter() - t0
+                        return fb_res
+
+                psis_info = p_diag
+                raw_lw[:m_pool] = lw_cv
+                if m_pool == draws:
+                    prop_log_weights = sm_lw
+                if bool(p_diag.get("valid", False)) and np.isfinite(k_cv_hat) and k_cv_hat <= 0.70 and ess_cv >= 10.0:
+                    sir_rng = np.random.default_rng(_seed64(sir_seq))
+                    sir_draws = _systematic_sir(sir_rng, q_prop[:m_pool], sm_lw, draws)
+                else:
+                    # Unresampled Student-t(df=5) proposal tails have infinite MGF under exp()
+                    # transforms; emit finite-MGF Gaussian variational chart draws when SIR is rejected.
+                    sir_rng = np.random.default_rng(_seed64(sir_seq))
+                    z_gauss = sir_rng.standard_normal((draws, d))
+                    xi_gauss = m_xi[None, :] + _apply_low_rank_basis(D_diag, V_dirs, psi_mults, z_gauss)
+                    sir_draws = pb_helper.forward_map(xi_gauss)[0] if (has_blowup and pb_helper is not None) else xi_gauss
+    elif can_exact_psis:
         exact_lps = np.zeros(n_psis, dtype=np.float64)
         all_has_lp = True
         for idx_p in range(n_psis):
-            lp_val, _ = target.eval_full(q_prop[idx_p])
+            lp_val, _ = work_mb.eval_full(xi_prop[idx_p])
             if lp_val is None:
                 all_has_lp = False
                 break
@@ -1460,6 +1960,7 @@ def fit_minibatch_vi(
             sm_lw, p_diag = psis_smooth_weights(lw_sub)
             p_diag["mode"] = "exact_full_pass_subsample"
             p_diag["evaluated_draws"] = n_psis
+            p_diag["ess"] = float(p_diag.get("ess_fraction", 0.0)) * n_psis
             psis_info = p_diag
             raw_lw[:n_psis] = lw_sub
             if n_psis == draws:
@@ -1467,8 +1968,27 @@ def fit_minibatch_vi(
                 sir_rng = np.random.default_rng(_seed64(sir_seq))
                 sir_draws = _systematic_sir(sir_rng, q_prop, sm_lw, draws)
 
-    resolved_names = param_names if param_names is not None else target.param_names
-    resolved_groups = groups if groups is not None else target.groups
+    if has_blowup and pb_helper is not None:
+        mean = np.mean(sir_draws, axis=0)
+        marg_scales = np.std(sir_draws, axis=0, ddof=1) if len(sir_draws) > 1 else marg_scales_xi
+        cond_scales = cond_scales_xi.copy()
+        s_at_m, _, _, _ = pb_helper._moments_and_caches(m_xi[None, :], need_caches=False)
+        cond_scales[spec["children"]] = s_at_m[0] * cond_scales_xi[spec["children"]]
+        mb_parent_couplings = tuple(
+            {
+                "parent_index": int(t["parent"]),
+                "children": [int(spec["children"][cpos]) for cpos in t["child_positions"]],
+                "log_scale_slope": float(-0.5 * np.median(t["alpha"])),
+            }
+            for t in spec["parent_terms"]
+        )
+        selected_kind = "multiparent_blowup"
+    else:
+        mean = m_xi
+        marg_scales = marg_scales_xi
+        cond_scales = cond_scales_xi
+        mb_parent_couplings = ()
+        selected_kind = "affine"
 
     insights = build_posterior_insights(
         dimension=d,
@@ -1481,9 +2001,9 @@ def fit_minibatch_vi(
         conditional_scales=cond_scales,
         gaussian_score_residual_ms=core["score_res_ms"],
         transport_score_residual_ms=core["score_res_ms"],
-        parent_couplings=(),
+        parent_couplings=mb_parent_couplings,
         psis=psis_info if np.isfinite(psis_info.get("k_hat", float("nan"))) else {"k_hat": 0.0, "ess_fraction": 1.0},
-        transport_kind="affine",
+        transport_kind=selected_kind,
         prior_scales=prior_scales,
         groups=resolved_groups,
         mean=mean,
@@ -1498,7 +2018,7 @@ def fit_minibatch_vi(
         "fitter": core["fitter"],
         "method": resolved_method,
         "optimizer": core.get("optimizer", optimizer),
-        "selected_kind": "affine",
+        "selected_kind": selected_kind,
         "basis_rank": int(len(psi_mults)),
         "minibatch_calls": int(target.minibatch_calls - calls0),
         "full_pass_calls": int(target.full_calls - full0),
@@ -1507,6 +2027,8 @@ def fit_minibatch_vi(
         "psis": psis_info,
         "wall_seconds": elapsed,
     }
+    if blowup_diag is not None:
+        diagnostics["multiparent_blowup"] = blowup_diag
     if resolved_method == "waives":
         diagnostics["cragg_donald_f"] = core["cragg_donald_f"]
         diagnostics["waives_nlags"] = core["waives_nlags"]
