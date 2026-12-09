@@ -58,10 +58,18 @@ def _trimmed_elbo(lw_raw: np.ndarray | None, min_finite: int = 16) -> float:
 class MultiParentPulledBackTarget:
     """Block lower-triangular O(d) multi-parent Rao-Blackwell blow-up diffeomorphism."""
 
-    def __init__(self, base: Any | None, spec: dict[str, Any], dim: int | None = None) -> None:
+    def __init__(
+        self,
+        base: Any | None,
+        spec: dict[str, Any],
+        dim: int | None = None,
+        *,
+        threads: int | str = 1,
+    ) -> None:
         self.base = base
         self.dimension = int(base.dimension) if base is not None else int(dim or 0)
         self.spec = spec
+        self.threads = threads
 
     def _moments_and_caches(
         self,
@@ -188,6 +196,11 @@ class MultiParentPulledBackTarget:
         )
         return (float(lp_out[0]) if lp_out is not None else None), G_out[0]
 
+    def _eval_base(self, Q: np.ndarray, *, score: bool, strict: bool):
+        if hasattr(self.base, "worker_models"):
+            return self.base.evaluate(Q, score=score, strict=strict, threads=self.threads)
+        return self.base.evaluate(Q, score=score, strict=strict)
+
     def evaluate(self, Xi: np.ndarray, *, score: bool = True, strict: bool = False):
         """Target evaluation protocol matching StanTarget and custom Python targets."""
         if self.base is None:
@@ -195,11 +208,11 @@ class MultiParentPulledBackTarget:
         Xi_2d = np.atleast_2d(np.asarray(Xi, dtype=np.float64))
         ch = self.spec["children"]
         if len(ch) == 0:
-            return self.base.evaluate(Xi_2d, score=score, strict=strict)
+            return self._eval_base(Xi_2d, score=score, strict=strict)
 
         if not score:
             Q, log_jac = self.forward_map(Xi_2d)
-            lp = self.base.evaluate(Q, score=False, strict=strict)
+            lp = self._eval_base(Q, score=False, strict=strict)
             if isinstance(lp, tuple):
                 lp = lp[0]
             return np.ascontiguousarray(np.asarray(lp, dtype=np.float64) + log_jac, dtype=np.float64)
@@ -210,7 +223,7 @@ class MultiParentPulledBackTarget:
         Q[:, ch] = mu_post + s * Xi_2d[:, ch]
         log_jac = np.sum(np.log(s), axis=1)
 
-        lp, G = self.base.evaluate(Q, score=True, strict=strict)
+        lp, G = self._eval_base(Q, score=True, strict=strict)
         lp_arr = np.asarray(lp, dtype=np.float64)
         G_arr = np.asarray(G, dtype=np.float64)
         hm_cols = self.spec["hm_cols"]

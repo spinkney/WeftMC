@@ -1494,9 +1494,9 @@ def _run_zero_grad_ais_polish(
 
     for r_idx in range(max_cap_rounds):
         if r_idx >= max_rounds:
-            # Allow a 3rd cheap round only on fast low-d targets (d <= 48, <16ms/batch) with residual tail mismatch.
+            # Allow a 3rd cheap round only on fast low-d targets (d <= 48, <50ms/batch) with residual tail mismatch.
             cur_k = float(best_psis.get("k_hat", float("inf")))
-            if not (dim <= 48 and last_eval_dt < 0.016 and 0.35 < cur_k < 1.15):
+            if not (dim <= 48 and last_eval_dt < 0.050 and 0.35 < cur_k < 1.15):
                 break
 
         s_fit = _seed64(extra_seeds[2 * r_idx])
@@ -1599,7 +1599,7 @@ def _run_zero_grad_ais_polish(
             best_ess = ess_adapt
 
     # Also check undiluted final adapted proposal alone on fast low-d targets if k_hat remains > 0.42:
-    if dim <= 48 and len(proposals) >= 2 and last_eval_dt < 0.016:
+    if dim <= 48 and len(proposals) >= 2 and last_eval_dt < 0.050:
         k_cur = float(best_psis.get("k_hat", float("inf")))
         if k_cur > 0.42:
             prop_last = proposals[-1]
@@ -2330,11 +2330,15 @@ def fit_vi(
         pb_refine_ctx: dict | None = None
         extra_parent_couplings: list[dict] = []
 
-        if transport == "auto" and (
-            not bool(psis_info.get("valid", False))
-            or not np.isfinite(k_val)
-            or k_val > 0.50
-            or (no_cpp_blowup and (k_val > 0.35 or ess_frac_val < 0.35))
+        if (
+            transport == "auto"
+            and (time.perf_counter() - t0) <= 12.0
+            and (
+                not bool(psis_info.get("valid", False))
+                or not np.isfinite(k_val)
+                or k_val > 0.50
+                or (no_cpp_blowup and (k_val > 0.35 or ess_frac_val < 0.35))
+            )
         ):
             from .blowup import (
                 MultiParentPulledBackTarget,
@@ -2355,7 +2359,7 @@ def fit_vi(
 
             def _eval_probe_rows(X_rows: np.ndarray) -> np.ndarray:
                 if is_stan:
-                    _, G_p = backend.evaluate(X_rows, score=True, strict=False)
+                    _, G_p = backend.evaluate(X_rows, score=True, strict=False, threads=threads)
                     return np.asarray(G_p, dtype=np.float64)
                 lp_p, G_p = target.evaluate(X_rows, score=True, strict=False)
                 backend.score_calls += len(X_rows)
@@ -2393,7 +2397,11 @@ def fit_vi(
                         }
                     )
 
-                pb_tgt = MultiParentPulledBackTarget(backend if is_stan else target, spec)
+                pb_tgt = MultiParentPulledBackTarget(
+                    backend if is_stan else target,
+                    spec,
+                    threads=threads,
+                )
                 pb_adapter = PythonTargetAdapter(pb_tgt, dim)
                 pb_plans: list[NativePlan] = []
                 try:
@@ -2522,15 +2530,28 @@ def fit_vi(
                     elbo_base = _trimmed_elbo(raw_lw_sir_pool)
                     elbo_pb = _trimmed_elbo(pb_raw_lw_sir_pool)
                     k_pb = float(pb_psis_info.get("k_hat", float("inf")))
+                    ess_frac_pb = float(pb_psis_info.get("ess_fraction", 0.0) or 0.0)
                     xi_prop = np.ascontiguousarray(xi_all[:draws], dtype=np.float64)
                     q_pb_prop, _ = pb_tgt.forward_map(xi_prop)
                     q_pb_sir_pool, _ = pb_tgt.forward_map(xi_sir_pool)
+
+                    base_moderate_tail = (
+                        bool(psis_info.get("valid", False))
+                        and np.isfinite(k_val)
+                        and k_val <= 0.60
+                        and ess_frac_val >= 0.02
+                    )
+                    pb_tail_nondegraded = (
+                        not base_moderate_tail
+                        or (k_pb <= k_val + 0.045 and ess_frac_pb >= 0.80 * ess_frac_val)
+                    )
 
                     accept_pb = (
                         bool(pb_psis_info.get("valid", False))
                         and np.isfinite(elbo_pb)
                         and np.isfinite(k_pb)
                         and k_pb <= 0.75
+                        and pb_tail_nondegraded
                         and (
                             not np.isfinite(elbo_base)
                             or elbo_pb > elbo_base + 0.25

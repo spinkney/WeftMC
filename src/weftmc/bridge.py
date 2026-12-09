@@ -780,7 +780,7 @@ class StanTarget:
             nonfinite_value_only_starts=int((~np.isfinite(fast)).sum()),
         )
 
-    def evaluate(self, x, *, score=False, strict=True):
+    def evaluate(self, x, *, score=False, strict=True, threads: int | str = 1):
         x = np.ascontiguousarray(x, dtype=float)
         if x.ndim != 2 or x.shape[1] != self.dimension or not np.isfinite(x).all():
             raise ValueError("Expected a finite batch in unconstrained coordinates")
@@ -789,29 +789,74 @@ class StanTarget:
         lp = np.empty(n)
         need_gradient = score or self.sensitivity_density
         grad = np.empty_like(x) if need_gradient else None
-        error = ct.create_string_buffer(2048)
         if need_gradient:
             self.score_calls += n
         else:
             self.lp_calls += n
-        failure = self.batch.batch_logp(
-            m.model,
-            m.stanlib.bs_log_density,
-            m.stanlib.bs_log_density_gradient,
-            m.stanlib.bs_free_error_msg,
-            n,
-            d,
-            x,
-            lp,
-            grad.ctypes.data if need_gradient else None,
-            strict,
-            error,
-            len(error),
-        )
-        if failure:
-            raise FloatingPointError(
-                f"Stan density at row {failure - 1}: {error.value.decode(errors='replace')}"
+
+        n_req = resolve_threads(threads)
+        if n_req > 1 and n >= 4:
+            eff_t, _ = self.worker_models(n_req, need_grad=need_gradient)
+        else:
+            eff_t = 1
+
+        if eff_t > 1 and n >= 4:
+            from concurrent.futures import ThreadPoolExecutor
+
+            n_chunks = min(eff_t, n)
+            bounds = np.linspace(0, n, n_chunks + 1, dtype=int)
+
+            def _run_slice(c_idx: int) -> tuple[int, int, str]:
+                i0 = int(bounds[c_idx])
+                i1 = int(bounds[c_idx + 1])
+                cnt = i1 - i0
+                if cnt <= 0:
+                    return 0, i0, ""
+                w_mod = self._workers[c_idx].model
+                err_c = ct.create_string_buffer(2048)
+                x_sub = x[i0:i1]
+                lp_sub = lp[i0:i1]
+                g_ptr = grad[i0:i1].ctypes.data if need_gradient else None  # type: ignore[index]
+                fail_c = self.batch.batch_logp(
+                    w_mod,
+                    m.stanlib.bs_log_density,
+                    m.stanlib.bs_log_density_gradient,
+                    m.stanlib.bs_free_error_msg,
+                    cnt,
+                    d,
+                    x_sub,
+                    lp_sub,
+                    g_ptr,
+                    strict,
+                    err_c,
+                    len(err_c),
+                )
+                return int(fail_c), i0, (err_c.value.decode(errors="replace") if fail_c else "")
+
+            with ThreadPoolExecutor(max_workers=n_chunks) as pool:
+                for fail_c, i0, msg_c in pool.map(_run_slice, range(n_chunks)):
+                    if fail_c:
+                        raise FloatingPointError(f"Stan density at row {i0 + fail_c - 1}: {msg_c}")
+        else:
+            error = ct.create_string_buffer(2048)
+            failure = self.batch.batch_logp(
+                m.model,
+                m.stanlib.bs_log_density,
+                m.stanlib.bs_log_density_gradient,
+                m.stanlib.bs_free_error_msg,
+                n,
+                d,
+                x,
+                lp,
+                grad.ctypes.data if need_gradient else None,
+                strict,
+                error,
+                len(error),
             )
+            if failure:
+                raise FloatingPointError(
+                    f"Stan density at row {failure - 1}: {error.value.decode(errors='replace')}"
+                )
         if not strict:
             self.invalid_pilot += int(np.count_nonzero(~np.isfinite(lp)))
         return (lp, grad) if score else lp
