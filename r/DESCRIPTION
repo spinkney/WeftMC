@@ -1,0 +1,25 @@
+Package: weftmc
+Type: Package
+Title: Variational Coordinate Warps and Singularity-Resolved VI for Stan
+Version: 0.1.0
+Authors@R: person("Sean", "Pinkney", role = c("aut", "cre"), email = "sean.pinkney@gmail.com")
+Description: R interface to the WeftMC Python/C++17 engine for Singularity-Resolved
+    WeftVI (SR-WeftVI), Embedded Block-Laplace IS and Block-Diagonal VI, PSIS-gated
+    C++17 NUTS refinement, structural parameterization diagnostics, automatic Stan
+    source reparameterization, and 4-chain or 80-chain ensemble MCMC. Draws are
+    returned as 'posterior' draws objects.
+License: BSD_3_clause + file LICENSE
+Encoding: UTF-8
+URL: https://github.com/spinkney/WeftMC
+BugReports: https://github.com/spinkney/WeftMC/issues
+Depends:
+    R (>= 4.0.0)
+Imports:
+    jsonlite,
+    posterior,
+    tools,
+    utils
+Suggests:
+    cmdstanr,
+    data.table
+RoxygenNote: 7.3.2

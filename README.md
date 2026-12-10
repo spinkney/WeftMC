@@ -134,6 +134,8 @@ Full mathematical and algorithmic details are in [docs/method.md](docs/method.md
   - [src/weftmc/vi.py](src/weftmc/vi.py) and [src/weftmc/minibatch_vi.py](src/weftmc/minibatch_vi.py): `weftmc.fit_vi()`, `VariationalResult`, `MiniBatchTarget`, `StableAdamW`, SVRG-Stein, and multi-chain Panel WAIVES.
   - [src/weftmc/insights.py](src/weftmc/insights.py), [src/weftmc/reparam.py](src/weftmc/reparam.py), and [src/weftmc/cli.py](src/weftmc/cli.py): `weftmc.diagnose()` (`PosteriorInsights`), `weftmc.reparameterize_stan()`, and the `weftmc` command-line entrypoint (`vi`, `sample`, `reparam`).
 
+- **`r/` (R package, `library(weftmc)`):** Thin R interface (`fit_vi`, `fit_sr_vi`, `weftvi_stan`, `diagnose_stan`, `reparameterize_stan`, `sample_stan`, `sample_ensemble`) returning `posterior` draws objects without requiring `reticulate`. Install locally with `R CMD INSTALL r` (or `remotes::install_github("spinkney/WeftMC", subdir = "r")`); see [r/README.md](r/README.md).
+
 ## Benchmarks and tests
 
 The benchmark suite in [benchmarks/README.md](benchmarks/README.md) compares WeftMC against CmdStan 2.40.0 across three baselines: dense-metric NUTS (`stan_dense`), multi-path Pathfinder followed by dense-metric NUTS (`stan_pathfinder_dense`), and diagonal-metric NUTS (`stan_diag`), reporting wall time (`ESS/s`), total evaluations (`ESS/eval`), and kernel-stratified gradient counts (`ESS/grad`). Exposed development regression panels (`panel.json`, `walnutpie.json`) are separated from the six PosteriorDB holdout models (`holdout_panel.json`), whose audited CmdStan 2.40.0 records are stored in `benchmarks/evidence/` (12/12 runs qualified, 4/6 all-seed `ESS/s` wins against `stan_dense`, median `ESS/s` ratio `2.06x`).
