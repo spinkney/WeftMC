@@ -160,6 +160,169 @@ class WeftEnsembleNutsConfig(ct.Structure):
     ]
 
 
+class WeftBlowupSpec(ct.Structure):
+    _fields_ = [
+        ("n_children", I),
+        ("children", ct.POINTER(ct.c_int)),
+        ("w0", ct.POINTER(ct.c_double)),
+        ("a0", ct.POINTER(ct.c_double)),
+        ("n_hm", I),
+        ("hm_cols", ct.POINTER(ct.c_int)),
+        ("hm_q0", ct.POINTER(ct.c_double)),
+        ("n_terms", I),
+        ("term_parents", ct.POINTER(ct.c_int)),
+        ("term_offsets", ct.POINTER(ct.c_int)),
+        ("term_child_pos", ct.POINTER(ct.c_int)),
+        ("term_alpha", ct.POINTER(ct.c_double)),
+        ("term_c_prior", ct.POINTER(ct.c_double)),
+        ("term_mu0", ct.POINTER(ct.c_double)),
+        ("term_has_hm", ct.POINTER(ct.c_int)),
+        ("term_hm_M", ct.POINTER(ct.c_double)),
+    ]
+
+
+class PackedBlowupSpec:
+    """Pins contiguous NumPy buffers backing a WeftBlowupSpec C struct."""
+
+    def __init__(self, spec: dict):
+        self._children = np.ascontiguousarray(spec["children"], dtype=np.int32)
+        self._w0 = np.ascontiguousarray(spec["w0"], dtype=np.float64)
+        self._a0 = np.ascontiguousarray(spec["a0"], dtype=np.float64)
+        self._hm_cols = np.ascontiguousarray(spec["hm_cols"], dtype=np.int32)
+        self._hm_q0 = np.ascontiguousarray(spec["hm_q0"], dtype=np.float64)
+        n_ch = int(len(self._children))
+        n_hm = int(len(self._hm_cols))
+        terms = list(spec.get("parent_terms", ()))
+        n_terms = len(terms)
+
+        self._term_parents = np.array([int(t["parent"]) for t in terms], dtype=np.int32)
+        offsets = [0]
+        cpos_parts: list[np.ndarray] = []
+        alpha_parts: list[np.ndarray] = []
+        cp_parts: list[np.ndarray] = []
+        mu0_parts: list[np.ndarray] = []
+        has_hm = np.zeros(n_terms, dtype=np.int32)
+        hm_parts: list[np.ndarray] = []
+        for idx, t in enumerate(terms):
+            cp_idx = np.ascontiguousarray(t["child_positions"], dtype=np.int32).ravel()
+            mt = int(len(cp_idx))
+            offsets.append(offsets[-1] + mt)
+            cpos_parts.append(cp_idx)
+            alpha_parts.append(np.ascontiguousarray(t["alpha"], dtype=np.float64).ravel())
+            cp_parts.append(np.ascontiguousarray(t["c_prior"], dtype=np.float64).ravel())
+            mu0_parts.append(np.ascontiguousarray(t["mu0"], dtype=np.float64).ravel())
+            if n_hm > 0:
+                hm_mat = np.ascontiguousarray(t["hm_M"], dtype=np.float64)
+                if hm_mat.ndim == 2 and hm_mat.shape == (mt, n_hm):
+                    has_hm[idx] = 1
+                    hm_parts.append(hm_mat.ravel())
+                else:
+                    hm_parts.append(np.zeros(mt * n_hm, dtype=np.float64))
+
+        self._term_offsets = np.ascontiguousarray(offsets, dtype=np.int32)
+        self._term_child_pos = (
+            np.ascontiguousarray(np.concatenate(cpos_parts), dtype=np.int32)
+            if cpos_parts
+            else np.empty(0, dtype=np.int32)
+        )
+        self._term_alpha = (
+            np.ascontiguousarray(np.concatenate(alpha_parts), dtype=np.float64)
+            if alpha_parts
+            else np.empty(0, dtype=np.float64)
+        )
+        self._term_c_prior = (
+            np.ascontiguousarray(np.concatenate(cp_parts), dtype=np.float64)
+            if cp_parts
+            else np.empty(0, dtype=np.float64)
+        )
+        self._term_mu0 = (
+            np.ascontiguousarray(np.concatenate(mu0_parts), dtype=np.float64)
+            if mu0_parts
+            else np.empty(0, dtype=np.float64)
+        )
+        self._term_has_hm = np.ascontiguousarray(has_hm, dtype=np.int32)
+        self._term_hm_M = (
+            np.ascontiguousarray(np.concatenate(hm_parts), dtype=np.float64)
+            if hm_parts
+            else np.empty(0, dtype=np.float64)
+        )
+
+        i_ptr = ct.POINTER(ct.c_int)
+        d_ptr = ct.POINTER(ct.c_double)
+        self.struct = WeftBlowupSpec(
+            n_children=n_ch,
+            children=self._children.ctypes.data_as(i_ptr) if n_ch > 0 else None,
+            w0=self._w0.ctypes.data_as(d_ptr) if n_ch > 0 else None,
+            a0=self._a0.ctypes.data_as(d_ptr) if n_ch > 0 else None,
+            n_hm=n_hm,
+            hm_cols=self._hm_cols.ctypes.data_as(i_ptr) if n_hm > 0 else None,
+            hm_q0=self._hm_q0.ctypes.data_as(d_ptr) if n_hm > 0 else None,
+            n_terms=n_terms,
+            term_parents=self._term_parents.ctypes.data_as(i_ptr) if n_terms > 0 else None,
+            term_offsets=self._term_offsets.ctypes.data_as(i_ptr) if n_terms > 0 else None,
+            term_child_pos=self._term_child_pos.ctypes.data_as(i_ptr) if len(self._term_child_pos) > 0 else None,
+            term_alpha=self._term_alpha.ctypes.data_as(d_ptr) if len(self._term_alpha) > 0 else None,
+            term_c_prior=self._term_c_prior.ctypes.data_as(d_ptr) if len(self._term_c_prior) > 0 else None,
+            term_mu0=self._term_mu0.ctypes.data_as(d_ptr) if len(self._term_mu0) > 0 else None,
+            term_has_hm=self._term_has_hm.ctypes.data_as(i_ptr) if n_terms > 0 else None,
+            term_hm_M=self._term_hm_M.ctypes.data_as(d_ptr) if len(self._term_hm_M) > 0 else None,
+        )
+
+    def byref(self):
+        return ct.byref(self.struct)
+
+
+class WeftEblSpec(ct.Structure):
+    _fields_ = [
+        ("dim", I),
+        ("g_dim", I),
+        ("globals", ct.POINTER(ct.c_int)),
+        ("n_blocks", I),
+        ("block_offsets", ct.POINTER(ct.c_int)),
+        ("block_indices", ct.POINTER(ct.c_int)),
+    ]
+
+
+class PackedEblSpec:
+    """Pins contiguous NumPy buffers backing a WeftEblSpec C struct."""
+
+    def __init__(self, dim: int, globals_list, blocks):
+        self.dim = int(dim)
+        self._globals = np.ascontiguousarray(globals_list, dtype=np.int32).ravel()
+        self.g_dim = int(len(self._globals))
+        offsets = [0]
+        idx_parts: list[np.ndarray] = []
+        l_offsets = [0]
+        for b in blocks:
+            arr = np.ascontiguousarray(b, dtype=np.int32).ravel()
+            m = int(len(arr))
+            offsets.append(offsets[-1] + m)
+            l_offsets.append(l_offsets[-1] + m * m)
+            idx_parts.append(arr)
+        self.n_blocks = len(blocks)
+        self.d_local = offsets[-1]
+        self.L_offsets = l_offsets
+        self.total_L_elems = l_offsets[-1]
+        self._block_offsets = np.ascontiguousarray(offsets, dtype=np.int32)
+        self._block_indices = (
+            np.ascontiguousarray(np.concatenate(idx_parts), dtype=np.int32)
+            if idx_parts
+            else np.empty(0, dtype=np.int32)
+        )
+        i_ptr = ct.POINTER(ct.c_int)
+        self.struct = WeftEblSpec(
+            dim=self.dim,
+            g_dim=self.g_dim,
+            globals=self._globals.ctypes.data_as(i_ptr) if self.g_dim > 0 else None,
+            n_blocks=self.n_blocks,
+            block_offsets=self._block_offsets.ctypes.data_as(i_ptr),
+            block_indices=self._block_indices.ctypes.data_as(i_ptr),
+        )
+
+    def byref(self):
+        return ct.byref(self.struct)
+
+
 def resolve_threads(threads: int | str = "auto") -> int:
     """Resolve thread count from 'auto', 'max', or an explicit positive integer."""
     if isinstance(threads, str):
@@ -452,6 +615,48 @@ def _cached_kernel(resolved: str):
     ]
     lib.weft_create_composed_plan.restype = I
 
+    lib.weft_eval_blowup_map.argtypes = [
+        I, ct.POINTER(WeftBlowupSpec), I, DOUBLE, P, P, P, P, P, ct.c_size_t,
+    ]
+    lib.weft_eval_blowup_map.restype = I
+
+    lib.weft_fit_stein_vi_stan_blowup.argtypes = [
+        I, ct.POINTER(P), P, P, P, I, I, ct.POINTER(WeftBlowupSpec), DOUBLE, P,
+        ct.POINTER(WeftSteinViConfig), ct.POINTER(P), ct.POINTER(WeftEvalCounts),
+        P, ct.c_size_t, P, ct.c_size_t,
+    ]
+    lib.weft_fit_stein_vi_stan_blowup.restype = I
+
+    lib.weft_eval_latent_stan_blowup_mt.argtypes = [
+        P, I, ct.POINTER(P), P, P, P, I, ct.POINTER(WeftBlowupSpec), I, I,
+        DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_eval_latent_stan_blowup_mt.restype = I
+
+    lib.weft_eval_atlas_stan_blowup_mt.argtypes = [
+        P, I, ct.POINTER(P), P, P, P, I, ct.POINTER(WeftBlowupSpec), I, I, I,
+        DOUBLE, INT32, DOUBLE, DOUBLE, DOUBLE,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_eval_atlas_stan_blowup_mt.restype = I
+
+    lib.weft_ebl_eval_marginal_batch_stan.argtypes = [
+        I, ct.POINTER(P), P, P, P, I, ct.POINTER(WeftEblSpec),
+        I, P, DOUBLE, I, I, ct.c_double, ct.c_double,
+        P, P, P, P, P, P, P,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_ebl_eval_marginal_batch_stan.restype = I
+
+    lib.weft_ebl_eval_cond_draws_stan.argtypes = [
+        I, ct.POINTER(P), P, P, P, I, ct.POINTER(WeftEblSpec),
+        I, I, DOUBLE, DOUBLE, DOUBLE, I,
+        DOUBLE, DOUBLE, P,
+        ct.POINTER(WeftEvalCounts), P, ct.c_size_t,
+    ]
+    lib.weft_ebl_eval_cond_draws_stan.restype = I
+
     return lib
 
 
@@ -687,6 +892,8 @@ class StanTarget:
         self._data = data_arg
         self._seed = seed
         self._workers = [self.model]
+        self._thread_pool = None
+        self._thread_pool_size = 0
         self.supports_threads = "STAN_THREADS=true" in self.model.model_info()
         self.dimension = self.model.param_unc_num()
         if self.dimension < 1:
@@ -833,10 +1040,14 @@ class StanTarget:
                 )
                 return int(fail_c), i0, (err_c.value.decode(errors="replace") if fail_c else "")
 
-            with ThreadPoolExecutor(max_workers=n_chunks) as pool:
-                for fail_c, i0, msg_c in pool.map(_run_slice, range(n_chunks)):
-                    if fail_c:
-                        raise FloatingPointError(f"Stan density at row {i0 + fail_c - 1}: {msg_c}")
+            if self._thread_pool is None or self._thread_pool_size < eff_t:
+                if self._thread_pool is not None:
+                    self._thread_pool.shutdown(wait=False)
+                self._thread_pool = ThreadPoolExecutor(max_workers=eff_t)
+                self._thread_pool_size = eff_t
+            for fail_c, i0, msg_c in self._thread_pool.map(_run_slice, range(n_chunks)):
+                if fail_c:
+                    raise FloatingPointError(f"Stan density at row {i0 + fail_c - 1}: {msg_c}")
         else:
             error = ct.create_string_buffer(2048)
             failure = self.batch.batch_logp(
@@ -924,6 +1135,15 @@ class StanTarget:
                 f"Stan transform at row {failure - 1}: {error.value.decode(errors='replace')}"
             )
         return result
+
+    def __del__(self):
+        pool = getattr(self, "_thread_pool", None)
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False)
+            except Exception:
+                pass
+            self._thread_pool = None
 
 
 class PythonTargetAdapter:

@@ -1,4 +1,6 @@
 #include "weftmc/adaptation.hpp"
+#include "weftmc/blowup_map.hpp"
+#include "weftmc/ebl.hpp"
 #include "weftmc/gist_split.hpp"
 #include "weftmc/stein_vi.hpp"
 #include "weftmc/transport.hpp"
@@ -217,6 +219,34 @@ struct WeftEnsembleNutsConfig {
   double target_fidelity;    // default 0.90
   int start_policy;          // 0 = original, 1 = draw
   int step_guard;            // default 1 (single shared Lanczos guard)
+};
+
+struct WeftBlowupSpec {
+  int n_children;
+  const int* children;
+  const double* w0;
+  const double* a0;
+  int n_hm;
+  const int* hm_cols;
+  const double* hm_q0;
+  int n_terms;
+  const int* term_parents;
+  const int* term_offsets;
+  const int* term_child_pos;
+  const double* term_alpha;
+  const double* term_c_prior;
+  const double* term_mu0;
+  const int* term_has_hm;
+  const double* term_hm_M;
+};
+
+struct WeftEblSpec {
+  int dim;
+  int g_dim;
+  const int* globals;
+  int n_blocks;
+  const int* block_offsets;
+  const int* block_indices;
 };
 
 } // extern "C"
@@ -806,8 +836,10 @@ std::unique_ptr<WeftPlan> fit_stein_vi_plan_impl(const weftmc::BatchTarget& targ
         const std::uint64_t wb_seed = weftmc::stein_detail::splitmix64_seed(cfg.seed, 0x5742ULL);
         const std::size_t hold_p = std::clamp<std::size_t>(opts.holdout_pairs, 16, 32);
         weftmc::stein_detail::BudgetBatchTarget wb_work(target, 4 * hold_p + 16);
-        const auto cur_ev = weftmc::stein_detail::batch_transport_evidence(wb_work, *sv.map, hold_p, wb_seed);
-        const auto wb_ev = weftmc::stein_detail::batch_transport_evidence(wb_work, *wb_map, hold_p, wb_seed);
+        const auto cur_ev = weftmc::stein_detail::batch_transport_evidence(
+            wb_work, *sv.map, hold_p, wb_seed, nullptr, nullptr, false);
+        const auto wb_ev = weftmc::stein_detail::batch_transport_evidence(
+            wb_work, *wb_map, hold_p, wb_seed, nullptr, nullptr, false);
         sv.fit_evaluations += wb_work.used;
         const double max_sd = std::max(2.40, 1.55 * std::max(1.0, cur_ev.log_ratio_sd));
         if (wb_ev.invalid == 0 && std::isfinite(wb_ev.mean) &&
@@ -4200,6 +4232,687 @@ int weft_sample_ensemble_nuts_callback(const void* raw_plan,
     return 1;
   } catch (...) {
     write_err(err, err_len, "unhandled C++ exception in weft_sample_ensemble_nuts_callback");
+    return 1;
+  }
+}
+
+} // extern "C"
+
+namespace {
+
+weftmc::MultiParentBlowupMap unpack_blowup_map(int dim, const WeftBlowupSpec& sp) {
+  weftmc::require(dim > 0 && sp.n_children >= 0 && sp.n_hm >= 0 && sp.n_terms >= 0,
+                  "invalid WeftBlowupSpec dimensions");
+  const std::size_t n_ch = static_cast<std::size_t>(sp.n_children);
+  const std::size_t n_hm = static_cast<std::size_t>(sp.n_hm);
+  const std::size_t n_terms = static_cast<std::size_t>(sp.n_terms);
+
+  std::vector<std::size_t> children(n_ch);
+  std::vector<double> w0(n_ch), a0(n_ch);
+  if (n_ch > 0) {
+    weftmc::require(sp.children != nullptr && sp.w0 != nullptr && sp.a0 != nullptr,
+                    "null children/w0/a0 in WeftBlowupSpec");
+    for (std::size_t i = 0; i < n_ch; ++i) {
+      weftmc::require(sp.children[i] >= 0 && sp.children[i] < dim, "child index out of range");
+      children[i] = static_cast<std::size_t>(sp.children[i]);
+      w0[i] = sp.w0[i];
+      a0[i] = sp.a0[i];
+    }
+  }
+
+  std::vector<std::size_t> hm_cols(n_hm);
+  std::vector<double> hm_q0(n_hm);
+  if (n_hm > 0) {
+    weftmc::require(sp.hm_cols != nullptr && sp.hm_q0 != nullptr,
+                    "null hm_cols/hm_q0 in WeftBlowupSpec");
+    for (std::size_t h = 0; h < n_hm; ++h) {
+      weftmc::require(sp.hm_cols[h] >= 0 && sp.hm_cols[h] < dim, "hm_col index out of range");
+      hm_cols[h] = static_cast<std::size_t>(sp.hm_cols[h]);
+      hm_q0[h] = sp.hm_q0[h];
+    }
+  }
+
+  std::vector<weftmc::MultiParentBlowupMap::ParentTerm> terms;
+  terms.reserve(n_terms);
+  if (n_terms > 0) {
+    weftmc::require(sp.term_parents != nullptr && sp.term_offsets != nullptr,
+                    "null term_parents/term_offsets in WeftBlowupSpec");
+    for (std::size_t ti = 0; ti < n_terms; ++ti) {
+      const int off0 = sp.term_offsets[ti];
+      const int off1 = sp.term_offsets[ti + 1];
+      weftmc::require(off0 >= 0 && off1 >= off0, "invalid term CSR offsets in WeftBlowupSpec");
+      const std::size_t mt = static_cast<std::size_t>(off1 - off0);
+      weftmc::require(sp.term_parents[ti] >= 0 && sp.term_parents[ti] < dim,
+                      "parent index out of range in WeftBlowupSpec");
+      weftmc::MultiParentBlowupMap::ParentTerm term;
+      term.parent = static_cast<std::size_t>(sp.term_parents[ti]);
+      if (mt > 0) {
+        weftmc::require(sp.term_child_pos != nullptr && sp.term_alpha != nullptr &&
+                            sp.term_c_prior != nullptr && sp.term_mu0 != nullptr,
+                        "null term arrays in WeftBlowupSpec");
+        term.child_positions.resize(mt);
+        term.alpha.resize(mt);
+        term.c_prior.resize(mt);
+        term.mu0.resize(mt);
+        for (std::size_t k = 0; k < mt; ++k) {
+          const std::size_t src = static_cast<std::size_t>(off0) + k;
+          weftmc::require(sp.term_child_pos[src] >= 0 && sp.term_child_pos[src] < sp.n_children,
+                          "child_pos out of range in WeftBlowupSpec");
+          term.child_positions[k] = static_cast<std::size_t>(sp.term_child_pos[src]);
+          term.alpha[k] = sp.term_alpha[src];
+          term.c_prior[k] = sp.term_c_prior[src];
+          term.mu0[k] = sp.term_mu0[src];
+        }
+        if (n_hm > 0 && sp.term_has_hm != nullptr && sp.term_has_hm[ti] != 0 &&
+            sp.term_hm_M != nullptr) {
+          term.hm_M.assign(sp.term_hm_M + static_cast<std::size_t>(off0) * n_hm,
+                           sp.term_hm_M + static_cast<std::size_t>(off1) * n_hm);
+        }
+      }
+      terms.push_back(std::move(term));
+    }
+  }
+
+  return weftmc::MultiParentBlowupMap(static_cast<std::size_t>(dim),
+                                      std::move(children), std::move(w0), std::move(a0),
+                                      std::move(hm_cols), std::move(hm_q0), std::move(terms));
+}
+
+} // namespace
+
+extern "C" {
+
+int weft_eval_blowup_map(int dim, const WeftBlowupSpec* spec,
+                         int n, const double* xi, const double* g_u_q,
+                         double* out_q, double* out_log_jac, double* out_g_u_xi,
+                         char* err, std::size_t err_len) {
+  try {
+    weftmc::require(dim > 0 && spec != nullptr && n >= 0 && xi != nullptr,
+                    "invalid arguments to weft_eval_blowup_map");
+    const auto map = unpack_blowup_map(dim, *spec);
+    const std::size_t d = static_cast<std::size_t>(dim);
+    std::vector<double> prec_buf, num_buf;
+    for (int i = 0; i < n; ++i) {
+      const double* xi_row = xi + static_cast<std::size_t>(i) * d;
+      if (out_q) {
+        const double lj = map.forward_row(xi_row, out_q + static_cast<std::size_t>(i) * d,
+                                          prec_buf, num_buf);
+        if (out_log_jac) out_log_jac[i] = lj;
+      }
+      if (g_u_q && out_g_u_xi) {
+        double lj = 0.0;
+        map.forward_and_pullback_potential(xi_row, g_u_q + static_cast<std::size_t>(i) * d,
+                                           out_g_u_xi + static_cast<std::size_t>(i) * d, lj);
+        if (out_log_jac && !out_q) out_log_jac[i] = lj;
+      }
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_fit_stein_vi_stan_blowup(int n_threads, const void* const* models,
+                                  void* density, void* score, void* release,
+                                  int dim, int sensitivity_density,
+                                  const WeftBlowupSpec* spec,
+                                  const double* initial, const double* units,
+                                  const WeftSteinViConfig* cfg,
+                                  void** out_plan, WeftEvalCounts* out_counts,
+                                  char* diag_json, std::size_t diag_cap,
+                                  char* err, std::size_t err_len) {
+  try {
+    weftmc::require(spec != nullptr && cfg != nullptr && out_plan != nullptr,
+                    "null arguments in weft_fit_stein_vi_stan_blowup");
+    BridgeStanBatchTarget base_target(n_threads, models, density, score, release,
+                                      dim, sensitivity_density != 0);
+    const auto blowup = unpack_blowup_map(dim, *spec);
+    weftmc::BlowupBatchTarget pb_target(base_target, blowup);
+    auto plan = fit_stein_vi_plan_impl(pb_target, base_target.counts, dim, initial, units, *cfg);
+    if (out_counts) *out_counts = plan->counts;
+    copy_json_out(plan->diagnostics_json, diag_json, diag_cap);
+    *out_plan = plan.release();
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  } catch (...) {
+    write_err(err, err_len, "unhandled C++ exception in weft_fit_stein_vi_stan_blowup");
+    return 1;
+  }
+}
+
+int weft_eval_latent_stan_blowup_mt(const void* raw_plan,
+                                    int n_threads, const void* const* models,
+                                    void* density, void* score, void* release,
+                                    int sensitivity_density,
+                                    const WeftBlowupSpec* spec,
+                                    int n, int dim,
+                                    const double* z, double* out_xi, double* out_lp,
+                                    WeftEvalCounts* out_counts,
+                                    char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && plan->map && spec != nullptr && n >= 0 && n_threads >= 1 &&
+                        models != nullptr && static_cast<std::size_t>(dim) == plan->dimension,
+                    "invalid arguments to weft_eval_latent_stan_blowup_mt");
+    if (n == 0) {
+      if (out_counts) *out_counts = WeftEvalCounts{0, 0, 0};
+      return 0;
+    }
+    const auto blowup = unpack_blowup_map(dim, *spec);
+    const std::size_t d = plan->dimension;
+    const std::size_t nt = static_cast<std::size_t>(n_threads);
+    const auto density_fn = reinterpret_cast<bs_density_fn>(density);
+    const auto score_fn = reinterpret_cast<bs_score_fn>(score);
+    const auto release_fn = reinterpret_cast<bs_free_fn>(release);
+    const bool use_score = sensitivity_density != 0;
+
+    for (std::size_t t = 0; t < nt; ++t) {
+      weftmc::require(models[t] != nullptr, "null worker model pointer in weft_eval_latent_stan_blowup_mt");
+    }
+
+    weftmc::WorkerPool pool(nt);
+    std::vector<WeftEvalCounts> worker_counts(nt, WeftEvalCounts{0, 0, 0});
+
+    pool.parallel_rows(static_cast<std::size_t>(n),
+                       [&](std::size_t tid, std::size_t begin, std::size_t end) {
+      const void* mod = models[tid];
+      auto& wc = worker_counts[tid];
+      weftmc::Vec zi(d);
+      std::vector<double> q_buf(d, NAN);
+      std::vector<double> prec_buf, num_buf;
+      std::vector<double> score_buf(use_score ? d : 0, NAN);
+
+      for (std::size_t i = begin; i < end; ++i) {
+        std::memcpy(zi.data(), z + i * d, d * sizeof(double));
+        double* xi_row = out_xi + i * d;
+        try {
+          weftmc::Vec xi_v = plan->map->forward(zi);
+          const double logdet_plan = plan->map->log_abs_det_jacobian(zi);
+          std::memcpy(xi_row, xi_v.data(), d * sizeof(double));
+          bool finite_xi = std::isfinite(logdet_plan);
+          for (std::size_t j = 0; j < d && finite_xi; ++j) {
+            if (!std::isfinite(xi_row[j])) finite_xi = false;
+          }
+          if (!finite_xi) {
+            ++wc.invalid_calls;
+            out_lp[i] = NAN;
+            continue;
+          }
+          const double logdet_bu = blowup.forward_row(xi_row, q_buf.data(), prec_buf, num_buf);
+          bool finite_q = std::isfinite(logdet_bu);
+          for (std::size_t j = 0; j < d && finite_q; ++j) {
+            if (!std::isfinite(q_buf[j])) finite_q = false;
+          }
+          if (!finite_q) {
+            ++wc.invalid_calls;
+            out_lp[i] = NAN;
+            continue;
+          }
+          char* bs_err = nullptr;
+          double phys_lp = NAN;
+          int rc = 0;
+          bool ok = false;
+          if (use_score) {
+            ++wc.grad_calls;
+            rc = score_fn(mod, false, true, q_buf.data(), &phys_lp, score_buf.data(), &bs_err);
+            ok = (rc == 0) && std::isfinite(phys_lp);
+            if (ok) {
+              for (std::size_t j = 0; j < d; ++j) {
+                if (!std::isfinite(score_buf[j])) { ok = false; break; }
+              }
+            }
+          } else {
+            ++wc.lp_calls;
+            rc = density_fn(mod, false, true, q_buf.data(), &phys_lp, &bs_err);
+            ok = (rc == 0) && std::isfinite(phys_lp);
+          }
+          if (bs_err && release_fn) release_fn(bs_err);
+          if (!ok) {
+            ++wc.invalid_calls;
+            out_lp[i] = latent_failure_value(rc == 0, phys_lp, logdet_plan + logdet_bu);
+          } else {
+            const double total = phys_lp + logdet_bu + logdet_plan;
+            out_lp[i] = std::isfinite(total) ? total : NAN;
+          }
+        } catch (const weftmc::NumericalError&) {
+          for (std::size_t j = 0; j < d; ++j) xi_row[j] = NAN;
+          out_lp[i] = NAN;
+          ++wc.invalid_calls;
+        }
+      }
+    });
+
+    WeftEvalCounts total_counts{0, 0, 0};
+    for (const auto& wc : worker_counts) {
+      total_counts.grad_calls += wc.grad_calls;
+      total_counts.lp_calls += wc.lp_calls;
+      total_counts.invalid_calls += wc.invalid_calls;
+    }
+    if (out_counts) *out_counts = total_counts;
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_eval_atlas_stan_blowup_mt(const void* raw_plan,
+                                   int n_threads, const void* const* models,
+                                   void* density, void* score, void* release,
+                                   int sensitivity_density,
+                                   const WeftBlowupSpec* spec,
+                                   int n, int dim, int n_charts,
+                                   const double* z, const int* chart_ids,
+                                   double* out_xi, double* out_phys_lp, double* out_chart_log_q,
+                                   WeftEvalCounts* out_counts,
+                                   char* err, std::size_t err_len) {
+  try {
+    const auto* plan = static_cast<const WeftPlan*>(raw_plan);
+    weftmc::require(plan != nullptr && plan->map && spec != nullptr && n >= 0 && n_threads >= 1 &&
+                        models != nullptr && static_cast<std::size_t>(dim) == plan->dimension,
+                    "invalid arguments to weft_eval_atlas_stan_blowup_mt");
+    std::vector<const weftmc::TransportMap*> charts;
+    if (plan->atlas_maps.empty()) {
+      charts.push_back(plan->map.get());
+    } else {
+      for (const auto& mp : plan->atlas_maps) charts.push_back(mp.get());
+    }
+    weftmc::require(n_charts == static_cast<int>(charts.size()),
+                    "n_charts mismatch in weft_eval_atlas_stan_blowup_mt");
+    if (n == 0) {
+      if (out_counts) *out_counts = WeftEvalCounts{0, 0, 0};
+      return 0;
+    }
+    const auto blowup = unpack_blowup_map(dim, *spec);
+    const std::size_t d = plan->dimension;
+    const std::size_t nc = charts.size();
+    const std::size_t nt = static_cast<std::size_t>(n_threads);
+    const auto density_fn = reinterpret_cast<bs_density_fn>(density);
+    const auto score_fn = reinterpret_cast<bs_score_fn>(score);
+    const auto release_fn = reinterpret_cast<bs_free_fn>(release);
+    const bool use_score = sensitivity_density != 0;
+
+    for (std::size_t t = 0; t < nt; ++t) {
+      weftmc::require(models[t] != nullptr, "null worker model pointer in weft_eval_atlas_stan_blowup_mt");
+    }
+
+    weftmc::WorkerPool pool(nt);
+    std::vector<WeftEvalCounts> worker_counts(nt, WeftEvalCounts{0, 0, 0});
+
+    pool.parallel_rows(static_cast<std::size_t>(n),
+                       [&](std::size_t tid, std::size_t begin, std::size_t end) {
+      const void* mod = models[tid];
+      auto& wc = worker_counts[tid];
+      weftmc::Vec zi(d);
+      std::vector<double> q_buf(d, NAN);
+      std::vector<double> prec_buf, num_buf;
+      std::vector<double> score_buf(use_score ? d : 0, NAN);
+
+      for (std::size_t i = begin; i < end; ++i) {
+        std::memcpy(zi.data(), z + i * d, d * sizeof(double));
+        double* xi_row = out_xi + i * d;
+        double* logq_row = out_chart_log_q + i * nc;
+        for (std::size_t c = 0; c < nc; ++c) logq_row[c] = -INFINITY;
+        const int cid = chart_ids[i];
+        if (cid < 0 || static_cast<std::size_t>(cid) >= nc || !charts[static_cast<std::size_t>(cid)]) {
+          for (std::size_t j = 0; j < d; ++j) xi_row[j] = NAN;
+          out_phys_lp[i] = NAN;
+          ++wc.invalid_calls;
+          continue;
+        }
+        const std::size_t alpha = static_cast<std::size_t>(cid);
+        try {
+          weftmc::Vec xi_v = charts[alpha]->forward(zi);
+          const double logdet_alpha = charts[alpha]->log_abs_det_jacobian(zi);
+          std::memcpy(xi_row, xi_v.data(), d * sizeof(double));
+          bool finite_xi = std::isfinite(logdet_alpha);
+          for (std::size_t j = 0; j < d && finite_xi; ++j) {
+            if (!std::isfinite(xi_row[j])) finite_xi = false;
+          }
+          if (!finite_xi) {
+            ++wc.invalid_calls;
+            out_phys_lp[i] = NAN;
+            continue;
+          }
+          logq_row[alpha] = latent_mixture_logpdf_vec(zi) - logdet_alpha;
+          for (std::size_t beta = 0; beta < nc; ++beta) {
+            if (beta == alpha || !charts[beta]) continue;
+            try {
+              const weftmc::Vec z_beta = charts[beta]->inverse(xi_v);
+              const double ld_beta = charts[beta]->log_abs_det_jacobian(z_beta);
+              const double lq_b = latent_mixture_logpdf_vec(z_beta) - ld_beta;
+              if (std::isfinite(lq_b)) logq_row[beta] = lq_b;
+            } catch (const weftmc::NumericalError&) {
+              logq_row[beta] = -INFINITY;
+            }
+          }
+
+          const double logdet_bu = blowup.forward_row(xi_row, q_buf.data(), prec_buf, num_buf);
+          bool finite_q = std::isfinite(logdet_bu);
+          for (std::size_t j = 0; j < d && finite_q; ++j) {
+            if (!std::isfinite(q_buf[j])) finite_q = false;
+          }
+          if (!finite_q) {
+            ++wc.invalid_calls;
+            out_phys_lp[i] = NAN;
+            continue;
+          }
+
+          char* bs_err = nullptr;
+          double phys_lp = NAN;
+          int rc = 0;
+          bool ok = false;
+          if (use_score) {
+            ++wc.grad_calls;
+            rc = score_fn(mod, false, true, q_buf.data(), &phys_lp, score_buf.data(), &bs_err);
+            ok = (rc == 0) && std::isfinite(phys_lp);
+            if (ok) {
+              for (std::size_t j = 0; j < d; ++j) {
+                if (!std::isfinite(score_buf[j])) { ok = false; break; }
+              }
+            }
+          } else {
+            ++wc.lp_calls;
+            rc = density_fn(mod, false, true, q_buf.data(), &phys_lp, &bs_err);
+            ok = (rc == 0) && std::isfinite(phys_lp);
+          }
+          if (bs_err && release_fn) release_fn(bs_err);
+          if (!ok) {
+            ++wc.invalid_calls;
+            out_phys_lp[i] = NAN;
+          } else {
+            const double total = phys_lp + logdet_bu;
+            out_phys_lp[i] = std::isfinite(total) ? total : NAN;
+          }
+        } catch (const weftmc::NumericalError&) {
+          for (std::size_t j = 0; j < d; ++j) xi_row[j] = NAN;
+          out_phys_lp[i] = NAN;
+          ++wc.invalid_calls;
+        }
+      }
+    });
+
+    WeftEvalCounts total_counts{0, 0, 0};
+    for (const auto& wc : worker_counts) {
+      total_counts.grad_calls += wc.grad_calls;
+      total_counts.lp_calls += wc.lp_calls;
+      total_counts.invalid_calls += wc.invalid_calls;
+    }
+    if (out_counts) *out_counts = total_counts;
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+} // extern "C"
+
+namespace {
+
+weftmc::ebl::BlockSpec unpack_ebl_spec(const WeftEblSpec& sp) {
+  weftmc::require(sp.dim > 0 && sp.g_dim >= 0 && sp.n_blocks > 0 &&
+                      sp.block_offsets != nullptr && sp.block_indices != nullptr,
+                  "invalid WeftEblSpec");
+  weftmc::ebl::BlockSpec out;
+  out.dim = static_cast<std::size_t>(sp.dim);
+  out.globals.resize(static_cast<std::size_t>(sp.g_dim));
+  if (sp.g_dim > 0) {
+    weftmc::require(sp.globals != nullptr, "null globals in WeftEblSpec");
+    for (int i = 0; i < sp.g_dim; ++i) {
+      weftmc::require(sp.globals[i] >= 0 && sp.globals[i] < sp.dim, "global index out of range");
+      out.globals[static_cast<std::size_t>(i)] = static_cast<std::size_t>(sp.globals[i]);
+    }
+  }
+  const std::size_t K = static_cast<std::size_t>(sp.n_blocks);
+  out.blocks.resize(K);
+  out.L_offsets.resize(K + 1, 0);
+  out.b_max = 0;
+  out.d_local = 0;
+  for (std::size_t k = 0; k < K; ++k) {
+    const int o0 = sp.block_offsets[k];
+    const int o1 = sp.block_offsets[k + 1];
+    weftmc::require(o0 >= 0 && o1 > o0, "invalid block_offsets in WeftEblSpec");
+    const std::size_t m = static_cast<std::size_t>(o1 - o0);
+    out.blocks[k].resize(m);
+    for (std::size_t r = 0; r < m; ++r) {
+      const int idx = sp.block_indices[static_cast<std::size_t>(o0) + r];
+      weftmc::require(idx >= 0 && idx < sp.dim, "block index out of range in WeftEblSpec");
+      out.blocks[k][r] = static_cast<std::size_t>(idx);
+    }
+    if (m > out.b_max) out.b_max = m;
+    out.d_local += m;
+    out.L_offsets[k + 1] = out.L_offsets[k] + m * m;
+  }
+  out.total_L_elems = out.L_offsets[K];
+  return out;
+}
+
+} // namespace
+
+extern "C" {
+
+int weft_ebl_eval_marginal_batch_stan(int n_threads, const void* const* models,
+                                      void* density, void* score, void* release,
+                                      int sensitivity_density,
+                                      const WeftEblSpec* raw_spec,
+                                      int n_g, const double* xg_batch,
+                                      const double* q_init, int per_row_init,
+                                      int max_newton, double tol, double fd_eps,
+                                      int* out_valid, int* out_floored,
+                                      double* out_marg, double* out_lp, double* out_logdet,
+                                      double* out_q_mode, double* out_L_blocks,
+                                      WeftEvalCounts* out_counts,
+                                      char* err, std::size_t err_len) {
+  try {
+    (void)density;
+    (void)sensitivity_density;
+    weftmc::require(n_threads >= 1 && models != nullptr && score != nullptr &&
+                        raw_spec != nullptr && n_g >= 0 && q_init != nullptr,
+                    "invalid arguments to weft_ebl_eval_marginal_batch_stan");
+    if (n_g == 0) {
+      if (out_counts) *out_counts = WeftEvalCounts{0, 0, 0};
+      return 0;
+    }
+    const auto spec = unpack_ebl_spec(*raw_spec);
+    const std::size_t d = spec.dim;
+    const std::size_t g_dim = spec.globals.size();
+    const std::size_t nt = std::min<std::size_t>(
+        static_cast<std::size_t>(n_threads), static_cast<std::size_t>(n_g));
+    const auto score_fn = reinterpret_cast<bs_score_fn>(score);
+    const auto release_fn = reinterpret_cast<bs_free_fn>(release);
+    for (std::size_t t = 0; t < nt; ++t) {
+      weftmc::require(models[t] != nullptr, "null worker model in weft_ebl_eval_marginal_batch_stan");
+    }
+
+    weftmc::WorkerPool pool(nt);
+    std::vector<WeftEvalCounts> worker_counts(nt, WeftEvalCounts{0, 0, 0});
+
+    pool.parallel_rows(static_cast<std::size_t>(n_g),
+                       [&](std::size_t tid, std::size_t begin, std::size_t end) {
+      const void* mod = models[tid];
+      auto& wc = worker_counts[tid];
+      auto eval_score = [&](const double* q_in, double& lp_out, double* g_out) -> bool {
+        ++wc.grad_calls;
+        char* bs_err = nullptr;
+        const int rc = score_fn(mod, false, true, q_in, &lp_out, g_out, &bs_err);
+        if (bs_err && release_fn) release_fn(bs_err);
+        bool ok = (rc == 0) && std::isfinite(lp_out);
+        if (ok) {
+          for (std::size_t j = 0; j < d; ++j) {
+            if (!std::isfinite(g_out[j])) { ok = false; break; }
+          }
+        }
+        if (!ok) ++wc.invalid_calls;
+        return ok;
+      };
+
+      for (std::size_t m = begin; m < end; ++m) {
+        const double* xg_m = (g_dim > 0 && xg_batch) ? (xg_batch + m * g_dim) : nullptr;
+        const double* qi_m = (per_row_init != 0) ? (q_init + m * d) : q_init;
+        auto sol = weftmc::ebl::solve_conditional_blocks_one(
+            spec, xg_m, qi_m, max_newton, tol, fd_eps, eval_score);
+        if (out_valid) out_valid[m] = sol.valid ? 1 : 0;
+        if (out_floored) out_floored[m] = sol.was_floored ? 1 : 0;
+        if (out_marg) out_marg[m] = sol.valid ? sol.marg_val : NAN;
+        if (out_lp) out_lp[m] = sol.valid ? sol.lp : NAN;
+        if (out_logdet) out_logdet[m] = sol.valid ? sol.logdet_L : NAN;
+        if (out_q_mode) {
+          if (sol.valid) {
+            std::memcpy(out_q_mode + m * d, sol.q_mode.data(), d * sizeof(double));
+          } else {
+            for (std::size_t j = 0; j < d; ++j) out_q_mode[m * d + j] = NAN;
+          }
+        }
+        if (out_L_blocks) {
+          if (sol.valid) {
+            std::memcpy(out_L_blocks + m * spec.total_L_elems,
+                        sol.L_blocks.data(), spec.total_L_elems * sizeof(double));
+          } else {
+            for (std::size_t j = 0; j < spec.total_L_elems; ++j) {
+              out_L_blocks[m * spec.total_L_elems + j] = NAN;
+            }
+          }
+        }
+      }
+    });
+
+    WeftEvalCounts total{0, 0, 0};
+    for (const auto& wc : worker_counts) {
+      total.grad_calls += wc.grad_calls;
+      total.lp_calls += wc.lp_calls;
+      total.invalid_calls += wc.invalid_calls;
+    }
+    if (out_counts) *out_counts = total;
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
+int weft_ebl_eval_cond_draws_stan(int n_threads, const void* const* models,
+                                  void* density, void* score, void* release,
+                                  int sensitivity_density,
+                                  const WeftEblSpec* raw_spec,
+                                  int n_g, int n_per_g,
+                                  const double* q_modes, const double* L_blocks,
+                                  const double* z_local, int need_grad,
+                                  double* out_q, double* out_lp, double* out_grad,
+                                  WeftEvalCounts* out_counts,
+                                  char* err, std::size_t err_len) {
+  try {
+    weftmc::require(n_threads >= 1 && models != nullptr && density != nullptr &&
+                        score != nullptr && raw_spec != nullptr && n_g >= 0 && n_per_g >= 0 &&
+                        q_modes != nullptr && L_blocks != nullptr && z_local != nullptr &&
+                        out_q != nullptr && out_lp != nullptr,
+                    "invalid arguments to weft_ebl_eval_cond_draws_stan");
+    const std::size_t total_rows = static_cast<std::size_t>(n_g) * static_cast<std::size_t>(n_per_g);
+    if (total_rows == 0) {
+      if (out_counts) *out_counts = WeftEvalCounts{0, 0, 0};
+      return 0;
+    }
+    const auto spec = unpack_ebl_spec(*raw_spec);
+    const std::size_t d = spec.dim;
+    const std::size_t K = spec.blocks.size();
+    const std::size_t R = static_cast<std::size_t>(n_per_g);
+    const std::size_t nt = std::min<std::size_t>(static_cast<std::size_t>(n_threads), total_rows);
+    const auto density_fn = reinterpret_cast<bs_density_fn>(density);
+    const auto score_fn = reinterpret_cast<bs_score_fn>(score);
+    const auto release_fn = reinterpret_cast<bs_free_fn>(release);
+    const bool use_score = (need_grad != 0) || (sensitivity_density != 0);
+
+    for (std::size_t t = 0; t < nt; ++t) {
+      weftmc::require(models[t] != nullptr, "null worker model in weft_ebl_eval_cond_draws_stan");
+    }
+
+    weftmc::WorkerPool pool(nt);
+    std::vector<WeftEvalCounts> worker_counts(nt, WeftEvalCounts{0, 0, 0});
+
+    pool.parallel_rows(total_rows, [&](std::size_t tid, std::size_t begin, std::size_t end) {
+      const void* mod = models[tid];
+      auto& wc = worker_counts[tid];
+      std::vector<double> dx_b(spec.b_max, 0.0);
+      std::vector<double> score_buf(use_score ? d : 0, NAN);
+
+      for (std::size_t row = begin; row < end; ++row) {
+        const std::size_t m = row / R;
+        const double* qm = q_modes + m * d;
+        const double* Lm_base = L_blocks + m * spec.total_L_elems;
+        const double* z_row = z_local + row * spec.d_local;
+        double* q_dst = out_q + row * d;
+        std::memcpy(q_dst, qm, d * sizeof(double));
+
+        std::size_t z_off = 0;
+        for (std::size_t k = 0; k < K; ++k) {
+          const auto& blk = spec.blocks[k];
+          const std::size_t mb = blk.size();
+          const double* Lk = Lm_base + spec.L_offsets[k];
+          weftmc::ebl::solve_upper_transpose(mb, Lk, z_row + z_off, dx_b.data());
+          for (std::size_t r = 0; r < mb; ++r) q_dst[blk[r]] += dx_b[r];
+          z_off += mb;
+        }
+
+        bool fin_q = true;
+        for (std::size_t j = 0; j < d; ++j) {
+          if (!std::isfinite(q_dst[j])) { fin_q = false; break; }
+        }
+        if (!fin_q) {
+          ++wc.invalid_calls;
+          out_lp[row] = NAN;
+          if (need_grad && out_grad) {
+            for (std::size_t j = 0; j < d; ++j) out_grad[row * d + j] = NAN;
+          }
+          continue;
+        }
+
+        char* bs_err = nullptr;
+        double lp = NAN;
+        int rc = 0;
+        bool ok = false;
+        if (use_score) {
+          ++wc.grad_calls;
+          rc = score_fn(mod, false, true, q_dst, &lp, score_buf.data(), &bs_err);
+          ok = (rc == 0) && std::isfinite(lp);
+          if (ok) {
+            for (std::size_t j = 0; j < d; ++j) {
+              if (!std::isfinite(score_buf[j])) { ok = false; break; }
+            }
+          }
+        } else {
+          ++wc.lp_calls;
+          rc = density_fn(mod, false, true, q_dst, &lp, &bs_err);
+          ok = (rc == 0) && std::isfinite(lp);
+        }
+        if (bs_err && release_fn) release_fn(bs_err);
+        if (!ok) {
+          ++wc.invalid_calls;
+          out_lp[row] = NAN;
+          if (need_grad && out_grad) {
+            for (std::size_t j = 0; j < d; ++j) out_grad[row * d + j] = NAN;
+          }
+        } else {
+          out_lp[row] = lp;
+          if (need_grad && out_grad) {
+            std::memcpy(out_grad + row * d, score_buf.data(), d * sizeof(double));
+          }
+        }
+      }
+    });
+
+    WeftEvalCounts total{0, 0, 0};
+    for (const auto& wc : worker_counts) {
+      total.grad_calls += wc.grad_calls;
+      total.lp_calls += wc.lp_calls;
+      total.invalid_calls += wc.invalid_calls;
+    }
+    if (out_counts) *out_counts = total;
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err, err_len, e.what());
     return 1;
   }
 }

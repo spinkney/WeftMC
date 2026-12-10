@@ -14,6 +14,7 @@ from scipy.stats import qmc
 
 from .bridge import (
     NativePlan,
+    PackedBlowupSpec,
     PythonTargetAdapter,
     StanTarget,
     WeftEvalCounts,
@@ -882,6 +883,8 @@ def _evaluate_atlas_mt(
     z: np.ndarray,
     chart_ids: np.ndarray,
     threads: int | str,
+    *,
+    blowup_spec: PackedBlowupSpec | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate multi-chart atlas forward map, physical logp, and per-chart log proposal densities."""
     z_c = np.ascontiguousarray(z, dtype=np.float64)
@@ -898,26 +901,49 @@ def _evaluate_atlas_mt(
         need_grad = bool(backend.sensitivity_density)
         eff_threads, model_arr = backend.worker_models(threads, need_grad=need_grad)
         m = backend.model
-        rc = kernel_lib.weft_eval_atlas_stan_mt(
-            plan.ptr,
-            eff_threads,
-            model_arr,
-            m.stanlib.bs_log_density,
-            m.stanlib.bs_log_density_gradient,
-            m.stanlib.bs_free_error_msg,
-            int(need_grad),
-            n,
-            d,
-            n_charts,
-            z_c,
-            cid_c,
-            out_q,
-            out_phys_lp,
-            out_chart_log_q,
-            ct.byref(counts),
-            err_buf,
-            len(err_buf),
-        )
+        if blowup_spec is not None:
+            rc = kernel_lib.weft_eval_atlas_stan_blowup_mt(
+                plan.ptr,
+                eff_threads,
+                model_arr,
+                m.stanlib.bs_log_density,
+                m.stanlib.bs_log_density_gradient,
+                m.stanlib.bs_free_error_msg,
+                int(need_grad),
+                blowup_spec.byref(),
+                n,
+                d,
+                n_charts,
+                z_c,
+                cid_c,
+                out_q,
+                out_phys_lp,
+                out_chart_log_q,
+                ct.byref(counts),
+                err_buf,
+                len(err_buf),
+            )
+        else:
+            rc = kernel_lib.weft_eval_atlas_stan_mt(
+                plan.ptr,
+                eff_threads,
+                model_arr,
+                m.stanlib.bs_log_density,
+                m.stanlib.bs_log_density_gradient,
+                m.stanlib.bs_free_error_msg,
+                int(need_grad),
+                n,
+                d,
+                n_charts,
+                z_c,
+                cid_c,
+                out_q,
+                out_phys_lp,
+                out_chart_log_q,
+                ct.byref(counts),
+                err_buf,
+                len(err_buf),
+            )
         backend.record_native_counts(counts)
     else:
         eff_threads = resolve_threads(threads)
@@ -1057,7 +1083,18 @@ class _LatentNCProposal:
     def sample(self, seed64: int, n: int) -> np.ndarray:
         dim = len(self.mean)
         xi = _custom_mixture_draw(seed64, n, dim, self.t_weight, self.t_df, self.t_scale)
-        eta = _split_sas_forward(xi, self.sas_g, self.sas_tau) - self.sas_mean[None, :]
+        active = (np.abs(self.sas_g) > 1e-12) | (np.abs(self.sas_tau) > 1e-12)
+        if np.any(active):
+            if np.all(active):
+                eta = _split_sas_forward(xi, self.sas_g, self.sas_tau) - self.sas_mean[None, :]
+            else:
+                eta = xi.copy()
+                eta[:, active] = (
+                    _split_sas_forward(xi[:, active], self.sas_g[active], self.sas_tau[active])
+                    - self.sas_mean[None, active]
+                )
+        else:
+            eta = xi
         if self.Q_full is not None and self.eig_mults is not None:
             u = (eta * self.eig_mults[None, :]) @ self.Q_full.T
         elif self.V.shape[1] > 0:
@@ -1076,8 +1113,21 @@ class _LatentNCProposal:
             eta = u + (proj * (1.0 / self.mults - 1.0)[None, :]) @ self.V.T
         else:
             eta = u
-        w = eta + self.sas_mean[None, :]
-        xi, log_sas_jac = _split_sas_inverse_and_logjac(w, self.sas_g, self.sas_tau)
+        active = (np.abs(self.sas_g) > 1e-12) | (np.abs(self.sas_tau) > 1e-12)
+        if np.any(active):
+            if np.all(active):
+                w = eta + self.sas_mean[None, :]
+                xi, log_sas_jac = _split_sas_inverse_and_logjac(w, self.sas_g, self.sas_tau)
+            else:
+                xi = eta.copy()
+                w_act = eta[:, active] + self.sas_mean[None, active]
+                xi_act, log_sas_jac = _split_sas_inverse_and_logjac(
+                    w_act, self.sas_g[active], self.sas_tau[active]
+                )
+                xi[:, active] = xi_act
+        else:
+            xi = eta
+            log_sas_jac = 0.0
         log_q0 = _custom_mixture_logpdf(xi, self.t_weight, self.t_df, self.t_scale)
         return log_q0 - (self.log_det_affine + log_sas_jac)
 
@@ -1150,7 +1200,7 @@ def _fit_latent_nc_proposal(z_pool: np.ndarray, lw_pool: np.ndarray, seed64: int
     """Fit an O(d*r) latent Split-Tail Normal-Crossing + eigen/low-rank + diagonal proposal."""
     n, d = z_pool.shape
     fin = np.isfinite(lw_pool) & np.all(np.isfinite(z_pool), axis=1)
-    if int(np.count_nonzero(fin)) < 24:
+    if int(np.count_nonzero(fin)) < 25:
         return _LatentNCProposal.identity(d)
 
     z_f = z_pool[fin]
@@ -1370,6 +1420,7 @@ def _run_zero_grad_ais_polish(
     ais_seq: np.random.SeedSequence,
     batch_draws: int,
     max_rounds: int = 2,
+    blowup_spec: PackedBlowupSpec | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict, dict]:
     """Run up to ``max_rounds`` batched score=False latent AIS rounds with DMIS balance pooling."""
     n0, dim = z_init.shape
@@ -1429,6 +1480,7 @@ def _run_zero_grad_ais_polish(
                         ais_seq=ais_seq,
                         batch_draws=batch_draws,
                         max_rounds=max_rounds - r_idx,
+                        blowup_spec=blowup_spec,
                     )
                     if _psis_total_ess(sub_ps, len(sub_raw_lw), sub_raw_lw) > best_ess:
                         return sub_q, sub_lw, sub_raw_lw, sub_ps, sub_info
@@ -1439,7 +1491,7 @@ def _run_zero_grad_ais_polish(
             z_r = _qmc_antithetic_mixture_draw(s_draw, batch_draws, dim)
             cid_r, _ = _allocate_chart_ids(s_cid, batch_draws, post_chart_w)
             q_r, phys_lp_r, chart_lq_r = _evaluate_atlas_mt(
-                kernel_lib, backend, is_stan, best_plan, z_r, cid_r, threads
+                kernel_lib, backend, is_stan, best_plan, z_r, cid_r, threads, blowup_spec=blowup_spec
             )
             all_q.append(q_r)
             all_phys_lp.append(phys_lp_r)
@@ -1508,7 +1560,9 @@ def _run_zero_grad_ais_polish(
         s_draw = _seed64(extra_seeds[2 * r_idx + 1])
         prop_r = _fit_latent_nc_proposal(cur_z_pool, cur_lw_pool, s_fit)
         z_r = prop_r.sample(s_draw, batch_draws)
-        q_r, lp_r = _evaluate_latent_mt(kernel_lib, backend, is_stan, best_plan, z_r, threads)
+        q_r, lp_r = _evaluate_latent_mt(
+            kernel_lib, backend, is_stan, best_plan, z_r, threads, blowup_spec=blowup_spec
+        )
 
         for s_prev in range(len(proposals)):
             log_g_rows[s_prev] = np.concatenate([log_g_rows[s_prev], proposals[s_prev].logpdf(z_r)])
@@ -1623,7 +1677,9 @@ def _run_zero_grad_ais_polish(
                 # Top up prop_last with one fresh QMC batch so the undiluted pool has >= 2 * batch_draws (~4,096) draws.
                 s_top = _seed64(extra_seeds[-1])
                 z_top = prop_last.sample(s_top, max(batch_draws, n0 - len(q_last)))
-                q_top, lp_top = _evaluate_latent_mt(kernel_lib, backend, is_stan, best_plan, z_top, threads)
+                q_top, lp_top = _evaluate_latent_mt(
+                    kernel_lib, backend, is_stan, best_plan, z_top, threads, blowup_spec=blowup_spec
+                )
                 q_undil = np.vstack([q_last, q_top])
                 lp_undil = np.concatenate([lp_last, lp_top])
                 z_undil = np.vstack([z_last, z_top])
@@ -1780,6 +1836,7 @@ def _fit_stein_plan(
     lbfgs_iterations: int | None = None,
     holdout_pairs: int = 32,
     enable_hierarchical: bool | None = None,
+    blowup_spec: PackedBlowupSpec | None = None,
 ) -> tuple[NativePlan, int]:
     dim = backend.dimension
     eff_lbfgs = (
@@ -1826,24 +1883,45 @@ def _fit_stein_plan(
     if is_stan:
         eff_threads, model_arr = backend.worker_models(threads, need_grad=True)
         m = backend.model
-        rc = kernel_lib.weft_fit_stein_vi_stan(
-            eff_threads,
-            model_arr,
-            m.stanlib.bs_log_density,
-            m.stanlib.bs_log_density_gradient,
-            m.stanlib.bs_free_error_msg,
-            dim,
-            int(bool(backend.sensitivity_density)),
-            x0_c,
-            None,
-            ct.byref(cfg),
-            ct.byref(plan_ptr),
-            ct.byref(counts),
-            diag_buf,
-            len(diag_buf),
-            err_buf,
-            len(err_buf),
-        )
+        if blowup_spec is not None:
+            rc = kernel_lib.weft_fit_stein_vi_stan_blowup(
+                eff_threads,
+                model_arr,
+                m.stanlib.bs_log_density,
+                m.stanlib.bs_log_density_gradient,
+                m.stanlib.bs_free_error_msg,
+                dim,
+                int(bool(backend.sensitivity_density)),
+                blowup_spec.byref(),
+                x0_c,
+                None,
+                ct.byref(cfg),
+                ct.byref(plan_ptr),
+                ct.byref(counts),
+                diag_buf,
+                len(diag_buf),
+                err_buf,
+                len(err_buf),
+            )
+        else:
+            rc = kernel_lib.weft_fit_stein_vi_stan(
+                eff_threads,
+                model_arr,
+                m.stanlib.bs_log_density,
+                m.stanlib.bs_log_density_gradient,
+                m.stanlib.bs_free_error_msg,
+                dim,
+                int(bool(backend.sensitivity_density)),
+                x0_c,
+                None,
+                ct.byref(cfg),
+                ct.byref(plan_ptr),
+                ct.byref(counts),
+                diag_buf,
+                len(diag_buf),
+                err_buf,
+                len(err_buf),
+            )
         backend.record_native_counts(counts)
     else:
         eff_threads = resolve_threads(threads)
@@ -1879,6 +1957,8 @@ def _evaluate_latent_mt(
     plan: NativePlan,
     z: np.ndarray,
     threads: int | str,
+    *,
+    blowup_spec: PackedBlowupSpec | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     z_c = np.ascontiguousarray(z, dtype=np.float64)
     n, d = z_c.shape
@@ -1891,23 +1971,43 @@ def _evaluate_latent_mt(
         need_grad = bool(backend.sensitivity_density)
         eff_threads, model_arr = backend.worker_models(threads, need_grad=need_grad)
         m = backend.model
-        rc = kernel_lib.weft_eval_latent_stan_mt(
-            plan.ptr,
-            eff_threads,
-            model_arr,
-            m.stanlib.bs_log_density,
-            m.stanlib.bs_log_density_gradient,
-            m.stanlib.bs_free_error_msg,
-            int(need_grad),
-            n,
-            d,
-            z_c,
-            out_q,
-            out_lp,
-            ct.byref(counts),
-            err_buf,
-            len(err_buf),
-        )
+        if blowup_spec is not None:
+            rc = kernel_lib.weft_eval_latent_stan_blowup_mt(
+                plan.ptr,
+                eff_threads,
+                model_arr,
+                m.stanlib.bs_log_density,
+                m.stanlib.bs_log_density_gradient,
+                m.stanlib.bs_free_error_msg,
+                int(need_grad),
+                blowup_spec.byref(),
+                n,
+                d,
+                z_c,
+                out_q,
+                out_lp,
+                ct.byref(counts),
+                err_buf,
+                len(err_buf),
+            )
+        else:
+            rc = kernel_lib.weft_eval_latent_stan_mt(
+                plan.ptr,
+                eff_threads,
+                model_arr,
+                m.stanlib.bs_log_density,
+                m.stanlib.bs_log_density_gradient,
+                m.stanlib.bs_free_error_msg,
+                int(need_grad),
+                n,
+                d,
+                z_c,
+                out_q,
+                out_lp,
+                ct.byref(counts),
+                err_buf,
+                len(err_buf),
+            )
         backend.record_native_counts(counts)
     else:
         rc = kernel_lib.weft_evaluate_latent_callback(
@@ -1933,6 +2033,200 @@ def _evaluate_latent_mt(
     # (the PSIS gate above all) reads any evaluation without a finite density as NaN, as before.
     out_lp[np.isinf(out_lp)] = np.nan
     return out_q, out_lp
+
+
+def _apply_verified_symmetry(
+    draws_arr: np.ndarray,
+    backend,
+    is_stan: bool,
+    *,
+    unc_names: Sequence[str] | None,
+    con_names: Sequence[str] | None,
+    seed64: int,
+) -> tuple[np.ndarray, dict | None]:
+    """Machine-verified exact volume-preserving O(D)/SO(D) and Z2 sign-flip orbit symmetrization.
+
+    Tests candidate unconstrained matrix blocks (M x D, M >= 4, D in {2,3,4}) and vector blocks
+    (len >= 4) at 3 distinct posterior draws using value-only logp probes; applies uniform Haar
+    orbit symmetrization ONLY when |lp(g.x) - lp(x)| / max(1, |lp(x)|) < 1e-8 across all probes.
+    """
+    import re
+    from collections import Counter
+
+    n_draws, dim = draws_arr.shape
+    if n_draws < 16 or dim < 4 or unc_names is None or len(unc_names) != dim:
+        return draws_arr, None
+
+    con_counts: Counter[str] | None = None
+    if con_names is not None:
+        con_counts = Counter(str(nm).replace("[", ".").split(".")[0] for nm in con_names)
+
+    pat = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\.(\d+)(?:\.(\d+))?|\[(\d+)(?:,(\d+))?\])$")
+    parsed_2d: dict[str, list[tuple[int, int, int]]] = {}
+    parsed_1d: dict[str, list[tuple[int, int]]] = {}
+    base_totals: Counter[str] = Counter()
+    for idx, nm in enumerate(unc_names):
+        s = str(nm)
+        base = s.replace("[", ".").split(".")[0]
+        base_totals[base] += 1
+        m = pat.match(s)
+        if not m:
+            continue
+        b = m.group(1)
+        if m.group(3) is not None or m.group(5) is not None:
+            i1 = int(m.group(2) if m.group(2) is not None else m.group(4))
+            i2 = int(m.group(3) if m.group(3) is not None else m.group(5))
+            parsed_2d.setdefault(b, []).append((i1, i2, idx))
+        else:
+            i1 = int(m.group(2) if m.group(2) is not None else m.group(4))
+            parsed_1d.setdefault(b, []).append((i1, idx))
+
+    cand_mats: list[tuple[str, np.ndarray]] = []
+    for b, entries in sorted(parsed_2d.items()):
+        if len(entries) != base_totals[b]:
+            continue
+        if con_counts is not None and b in con_counts and con_counts[b] != len(entries):
+            continue
+        r_vals = sorted({e[0] for e in entries})
+        c_vals = sorted({e[1] for e in entries})
+        nr, nc = len(r_vals), len(c_vals)
+        if nr * nc != len(entries):
+            continue
+        r_map = {v: i for i, v in enumerate(r_vals)}
+        c_map = {v: i for i, v in enumerate(c_vals)}
+        grid = np.full((nr, nc), -1, dtype=np.int64)
+        for rv, cv, idx in entries:
+            grid[r_map[rv], c_map[cv]] = idx
+        if np.any(grid < 0):
+            continue
+        if nr >= 4 and nc in (2, 3, 4):
+            cand_mats.append((b, grid))
+        elif nc >= 4 and nr in (2, 3, 4):
+            cand_mats.append((b, grid.T.copy()))
+
+    cand_vecs: list[tuple[str, np.ndarray]] = []
+    for b, entries in sorted(parsed_1d.items()):
+        if len(entries) != base_totals[b] or len(entries) < 4:
+            continue
+        if con_counts is not None and b in con_counts and con_counts[b] != len(entries):
+            continue
+        entries_s = sorted(entries, key=lambda e: e[0])
+        cand_vecs.append((b, np.array([e[1] for e in entries_s], dtype=np.int64)))
+
+    if not cand_mats and not cand_vecs:
+        return draws_arr, None
+
+    # Select 3 distinct finite probe rows.
+    probe_rows: list[np.ndarray] = []
+    seen_b: set[bytes] = set()
+    for p_idx in (0, n_draws // 3, (2 * n_draws) // 3, n_draws // 2, n_draws - 1):
+        row = draws_arr[p_idx]
+        if np.all(np.isfinite(row)):
+            kb = row.tobytes()
+            if kb not in seen_b:
+                seen_b.add(kb)
+                probe_rows.append(row.copy())
+                if len(probe_rows) == 3:
+                    break
+    if len(probe_rows) < 2:
+        return draws_arr, None
+    X0 = np.stack(probe_rows)
+    n_p = len(X0)
+
+    def _eval_lp_sym(X: np.ndarray) -> np.ndarray:
+        X_c = np.ascontiguousarray(X, dtype=np.float64)
+        if is_stan:
+            return np.asarray(backend.evaluate(X_c, score=False, strict=False, threads=1), dtype=np.float64)
+        lp_p = np.asarray(backend.target.evaluate(X_c, score=False, strict=False), dtype=np.float64)
+        backend.lp_calls += len(X_c)
+        return lp_p
+
+    lp0 = _eval_lp_sym(X0)
+    if not np.all(np.isfinite(lp0)):
+        return draws_arr, None
+    denom = np.maximum(1.0, np.abs(lp0))
+
+    rng = np.random.default_rng((int(seed64) ^ 0x57310B172026) & 0xFFFFFFFFFFFFFFFF)
+    out = draws_arr.copy()
+    applied: list[dict] = []
+
+    for b, grid in cand_mats:
+        M, D = grid.shape
+        K0 = X0[:, grid]  # (n_p, M, D)
+        if float(np.max(np.abs(K0))) < 1e-4:
+            continue
+        # Deterministic nontrivial SO(D) rotation (det=+1) and O(D)\SO(D) reflection (det=-1)
+        A = rng.normal(size=(D, D))
+        Q_pos, R_pos = np.linalg.qr(A)
+        sgn = np.sign(np.diag(R_pos))
+        sgn[sgn == 0.0] = 1.0
+        Q_pos = Q_pos * sgn[None, :]
+        if float(np.linalg.det(Q_pos)) < 0.0:
+            Q_pos[:, 0] *= -1.0
+        Q_neg = Q_pos.copy()
+        Q_neg[:, 0] *= -1.0
+
+        X_pos = X0.copy()
+        X_pos[:, grid] = np.einsum("nmd,dk->nmk", K0, Q_pos)
+        X_neg = X0.copy()
+        X_neg[:, grid] = np.einsum("nmd,dk->nmk", K0, Q_neg)
+        if float(np.max(np.abs(X_pos - X0))) < 1e-4 or float(np.max(np.abs(X_neg - X0))) < 1e-4:
+            continue
+
+        lp_test = _eval_lp_sym(np.vstack([X_pos, X_neg]))
+        if not np.all(np.isfinite(lp_test)):
+            continue
+        rel_pos = float(np.max(np.abs(lp_test[:n_p] - lp0) / denom))
+        rel_neg = float(np.max(np.abs(lp_test[n_p:] - lp0) / denom))
+        if rel_pos < 1e-8:
+            full_od = rel_neg < 1e-8
+            # Uniform Haar matrices via Mezzadri's QR correction.
+            G_h = rng.normal(size=(n_draws, D, D))
+            Q_h, R_h = np.linalg.qr(G_h)
+            d_r = np.sign(np.diagonal(R_h, axis1=-2, axis2=-1))
+            d_r[d_r == 0.0] = 1.0
+            Q_h = Q_h * d_r[:, None, :]
+            if not full_od:
+                dets = np.linalg.det(Q_h)
+                neg_m = dets < 0.0
+                if np.any(neg_m):
+                    Q_h[neg_m, :, 0] *= -1.0
+            out[:, grid] = np.einsum("nmd,ndk->nmk", out[:, grid], Q_h)
+            applied.append(
+                {
+                    "block": b,
+                    "group": f"O({D})" if full_od else f"SO({D})",
+                    "shape": [int(M), int(D)],
+                    "max_rel_diff": float(max(rel_pos, rel_neg) if full_od else rel_pos),
+                }
+            )
+
+    for b, idxs in cand_vecs:
+        if float(np.max(np.abs(X0[:, idxs]))) < 1e-4:
+            continue
+        X_flip = X0.copy()
+        X_flip[:, idxs] *= -1.0
+        lp_flip = _eval_lp_sym(X_flip)
+        if not np.all(np.isfinite(lp_flip)):
+            continue
+        rel_flip = float(np.max(np.abs(lp_flip - lp0) / denom))
+        if rel_flip < 1e-8:
+            signs = np.ones(n_draws, dtype=np.float64)
+            signs[n_draws // 2 :] = -1.0
+            rng.shuffle(signs)
+            out[:, idxs] *= signs[:, None]
+            applied.append(
+                {
+                    "block": b,
+                    "group": "Z2_sign",
+                    "len": int(len(idxs)),
+                    "max_rel_diff": rel_flip,
+                }
+            )
+
+    if not applied:
+        return draws_arr, None
+    return np.ascontiguousarray(out, dtype=np.float64), {"enabled": True, "orbits": applied}
 
 
 def _count_distinct_rows(draws: np.ndarray) -> int:
@@ -2406,10 +2700,8 @@ def fit_vi(
         base_chart_elbo = float(np.mean(base_rw_fin)) if len(base_rw_fin) > 0 else -float("inf")
         k_init_val = float(psis_info.get("k_hat", float("inf")))
         ess_init_frac = float(psis_info.get("ess_fraction", 0.0) or 0.0)
-        no_cpp_blowup = str(best_plan.diagnostics.get("selected_kind", "affine")) not in (
-            "projective_blowup",
-            "composed",
-        )
+        sel_kind_str = str(best_plan.diagnostics.get("selected_kind", "affine"))
+        no_cpp_blowup = ("projective_blowup" not in sel_kind_str) and (sel_kind_str != "composed")
 
         # If initial base chart has moderate tail (k <= 0.85), run base AIS first so k_val reflects
         # polished base tails; if severe funnel collapse (k > 0.85), probe multi-parent blowup BEFORE
@@ -2501,6 +2793,9 @@ def fit_vi(
                     threads=threads,
                 )
                 pb_adapter = PythonTargetAdapter(pb_tgt, dim)
+                pb_packed = PackedBlowupSpec(spec) if is_stan else None
+                pb_eval_backend = backend if is_stan else pb_adapter
+                pb_eval_is_stan = bool(is_stan)
                 pb_plans: list[NativePlan] = []
                 try:
                     pb_init_seq, pb_fit_seq, pb_psis_seq, pb_sir_seq, _pb_ref_seq, pb_ais_seq = (
@@ -2523,8 +2818,8 @@ def fit_vi(
                     for idx_pb, row_pb in enumerate(xi0_rows):
                         plan_pb, _ = _fit_stein_plan(
                             kernel_lib,
-                            pb_adapter,
-                            False,
+                            pb_eval_backend,
+                            pb_eval_is_stan,
                             row_pb,
                             _seed64(pb_fit_subseeds[idx_pb]),
                             rank=eff_rank,
@@ -2535,6 +2830,7 @@ def fit_vi(
                             lbfgs_iterations=lbfgs_iterations,
                             holdout_pairs=int(holdout_pairs),
                             enable_hierarchical=False,
+                            blowup_spec=pb_packed,
                         )
                         pb_plans.append(plan_pb)
                         if pb_best_plan is None:
@@ -2554,6 +2850,7 @@ def fit_vi(
                     pb_cids: np.ndarray | None = None
                     pb_phys_lp: np.ndarray | None = None
                     pb_chart_lq: np.ndarray | None = None
+                    pb_screen_rejected = False
 
                     if pb_n_charts > 1:
                         pb_pw = _compute_atlas_prior_weights(pb_best_plan.atlas_elbos())
@@ -2562,7 +2859,14 @@ def fit_vi(
                             pb_psis_s64 ^ 0xD1B54A32D192ED03, n_eval, pb_pw
                         )
                         xi_all, pb_phys_lp, pb_chart_lq = _evaluate_atlas_mt(
-                            kernel_lib, pb_adapter, False, pb_best_plan, z_pb, pb_cids, threads
+                            kernel_lib,
+                            pb_eval_backend,
+                            pb_eval_is_stan,
+                            pb_best_plan,
+                            z_pb,
+                            pb_cids,
+                            threads,
+                            blowup_spec=pb_packed,
                         )
                         pb_lq_mix = logsumexp(
                             pb_chart_lq + np.log(np.maximum(pb_fracs, 1e-12))[None, :], axis=1
@@ -2570,10 +2874,70 @@ def fit_vi(
                         pb_strict_lw = pb_phys_lp - pb_lq_mix
                         pb_lp_latent = pb_strict_lw + latent_mixture_logpdf(z_pb)
                     else:
-                        xi_all, pb_lp_latent = _evaluate_latent_mt(
-                            kernel_lib, pb_adapter, False, pb_best_plan, z_pb, threads
-                        )
-                        pb_strict_lw = pb_lp_latent - latent_mixture_logpdf(z_pb)
+                        # Fast 512-draw QMC screen in refine="never" mode to avoid evaluating 4,000+ draws
+                        # on a collapsed pullback; accepted pullbacks reuse the first 512 draws identically.
+                        n_scr = 512
+                        if refine_mode == "never" and n_eval > n_scr + 256:
+                            xi_scr, lp_scr = _evaluate_latent_mt(
+                                kernel_lib,
+                                pb_eval_backend,
+                                pb_eval_is_stan,
+                                pb_best_plan,
+                                z_pb[:n_scr],
+                                threads,
+                                blowup_spec=pb_packed,
+                            )
+                            lw_scr = _sanitize_is_log_ratios(
+                                xi_scr, lp_scr - latent_mixture_logpdf(z_pb[:n_scr])
+                            )
+                            _, ps_scr = psis_smooth_weights(lw_scr)
+                            k_scr = float(ps_scr.get("k_hat", float("inf")))
+                            ess_scr = float(_psis_total_ess(ps_scr, len(lw_scr), lw_scr))
+                            elbo_scr = _trimmed_elbo(lw_scr)
+                            if (
+                                not np.isfinite(elbo_scr)
+                                or (
+                                    (not np.isfinite(k_scr) or k_scr > 1.35)
+                                    and ess_scr < 12.0
+                                    and np.isfinite(base_chart_elbo)
+                                    and elbo_scr < base_chart_elbo - 5.0
+                                )
+                                or (
+                                    dim >= 64
+                                    and (not np.isfinite(k_scr) or k_scr > 1.50)
+                                    and ess_scr < 8.0
+                                    and np.isfinite(k_init_val)
+                                    and k_init_val <= 0.85
+                                )
+                            ):
+                                pb_screen_rejected = True
+                                xi_all = xi_scr
+                                pb_lp_latent = lp_scr
+                                pb_strict_lw = lp_scr - latent_mixture_logpdf(z_pb[:n_scr])
+                            else:
+                                xi_rest, lp_rest = _evaluate_latent_mt(
+                                    kernel_lib,
+                                    pb_eval_backend,
+                                    pb_eval_is_stan,
+                                    pb_best_plan,
+                                    z_pb[n_scr:],
+                                    threads,
+                                    blowup_spec=pb_packed,
+                                )
+                                xi_all = np.vstack([xi_scr, xi_rest])
+                                pb_lp_latent = np.concatenate([lp_scr, lp_rest])
+                                pb_strict_lw = pb_lp_latent - latent_mixture_logpdf(z_pb)
+                        else:
+                            xi_all, pb_lp_latent = _evaluate_latent_mt(
+                                kernel_lib,
+                                pb_eval_backend,
+                                pb_eval_is_stan,
+                                pb_best_plan,
+                                z_pb,
+                                threads,
+                                blowup_spec=pb_packed,
+                            )
+                            pb_strict_lw = pb_lp_latent - latent_mixture_logpdf(z_pb)
 
                     pb_lw_all = (
                         _sanitize_is_log_ratios(xi_all, pb_strict_lw)
@@ -2592,7 +2956,8 @@ def fit_vi(
                     ef_pb0 = float(pb_psis_info.get("ess_fraction", 0.0))
                     ess_pb0 = float(pb_psis_info.get("ess", 0.0))
                     pb_skip_ais = (
-                        (bool(pb_psis_info.get("valid", False)) and k_pb0 <= 0.35 and ef_pb0 >= 0.40)
+                        pb_screen_rejected
+                        or (bool(pb_psis_info.get("valid", False)) and k_pb0 <= 0.35 and ef_pb0 >= 0.40)
                         or (dim >= 128 and (not np.isfinite(k_pb0) or k_pb0 > 1.35) and ess_pb0 < 24.0)
                     )
                     if not pb_skip_ais and (
@@ -2610,8 +2975,8 @@ def fit_vi(
                             pb_ais_info,
                         ) = _run_zero_grad_ais_polish(
                             kernel_lib,
-                            pb_adapter,
-                            False,
+                            pb_eval_backend,
+                            pb_eval_is_stan,
                             pb_best_plan,
                             z_init=z_pb,
                             q_init=xi_all,
@@ -2625,57 +2990,64 @@ def fit_vi(
                             ais_seq=pb_ais_seq,
                             batch_draws=ais_batch,
                             max_rounds=2,
+                            blowup_spec=pb_packed,
                         )
 
                     k_pb = float(pb_psis_info.get("k_hat", float("inf")))
                     ess_frac_pb = float(pb_psis_info.get("ess_fraction", 0.0) or 0.0)
                     if not ais_info.get("enabled") and (
-                        not np.isfinite(k_pb) or k_pb > 0.60 or ess_frac_pb < 0.05
+                        pb_screen_rejected or not np.isfinite(k_pb) or k_pb > 0.60 or ess_frac_pb < 0.05
                     ):
                         _maybe_run_base_ais()
                         k_val = float(psis_info.get("k_hat", float("inf")))
                         ess_frac_val = float(psis_info.get("ess_fraction", 0.0) or 0.0)
                     elbo_base = _trimmed_elbo(raw_lw_sir_pool)
                     elbo_pb = _trimmed_elbo(pb_raw_lw_sir_pool)
-                    xi_prop = np.ascontiguousarray(xi_all[:draws], dtype=np.float64)
-                    q_pb_prop, _ = pb_tgt.forward_map(xi_prop)
-                    q_pb_sir_pool, _ = pb_tgt.forward_map(xi_sir_pool)
+                    if pb_screen_rejected:
+                        accept_pb = False
+                        q_pb_prop = base_q_prop
+                        q_pb_sir_pool = q_sir_pool
+                        xi_prop = np.ascontiguousarray(xi_all, dtype=np.float64)
+                    else:
+                        xi_prop = np.ascontiguousarray(xi_all[:draws], dtype=np.float64)
+                        q_pb_prop, _ = pb_tgt.forward_map(xi_prop)
+                        q_pb_sir_pool, _ = pb_tgt.forward_map(xi_sir_pool)
 
-                    base_moderate_tail = (
-                        bool(psis_info.get("valid", False))
-                        and np.isfinite(k_val)
-                        and k_val <= 0.60
-                        and ess_frac_val >= 0.02
-                    )
-                    pb_tail_nondegraded = (
-                        not base_moderate_tail
-                        or (k_pb <= k_val + 0.045 and ess_frac_pb >= 0.80 * ess_frac_val)
-                    )
-                    pb_k_acceptable = (
-                        k_pb <= 0.75
-                        or (
-                            refine_mode == "never"
-                            and (not np.isfinite(k_val) or k_val > 1.0)
-                            and k_pb <= min(1.05, (k_val - 0.25) if np.isfinite(k_val) else 1.05)
-                            and np.isfinite(elbo_base)
-                            and elbo_pb > elbo_base + 2.0
+                        base_moderate_tail = (
+                            bool(psis_info.get("valid", False))
+                            and np.isfinite(k_val)
+                            and k_val <= 0.60
+                            and ess_frac_val >= 0.02
                         )
-                    )
+                        pb_tail_nondegraded = (
+                            not base_moderate_tail
+                            or (k_pb <= k_val + 0.045 and ess_frac_pb >= 0.80 * ess_frac_val)
+                        )
+                        pb_k_acceptable = (
+                            k_pb <= 0.75
+                            or (
+                                refine_mode == "never"
+                                and (not np.isfinite(k_val) or k_val > 1.0)
+                                and k_pb <= min(1.05, (k_val - 0.25) if np.isfinite(k_val) else 1.05)
+                                and np.isfinite(elbo_base)
+                                and elbo_pb > elbo_base + 2.0
+                            )
+                        )
 
-                    accept_pb = (
-                        bool(pb_psis_info.get("valid", False))
-                        and np.isfinite(elbo_pb)
-                        and np.isfinite(k_pb)
-                        and pb_k_acceptable
-                        and pb_tail_nondegraded
-                        and (
-                            not np.isfinite(elbo_base)
-                            or elbo_pb > elbo_base + 0.25
-                            or k_pb < k_val - 0.08
+                        accept_pb = (
+                            bool(pb_psis_info.get("valid", False))
+                            and np.isfinite(elbo_pb)
+                            and np.isfinite(k_pb)
+                            and pb_k_acceptable
+                            and pb_tail_nondegraded
+                            and (
+                                not np.isfinite(elbo_base)
+                                or elbo_pb > elbo_base + 0.25
+                                or k_pb < k_val - 0.08
+                            )
+                            and bool(np.all(np.isfinite(q_pb_prop)))
+                            and bool(np.all(np.isfinite(q_pb_sir_pool)))
                         )
-                        and bool(np.all(np.isfinite(q_pb_prop)))
-                        and bool(np.all(np.isfinite(q_pb_sir_pool)))
-                    )
                     blowup_diag = {
                         "enabled": True,
                         "accepted": bool(accept_pb),
@@ -2781,6 +3153,146 @@ def fit_vi(
                 pb_tgt=None,
             )
 
+        ebl_diag: dict | None = None
+        ebl_accepted_kind: str | None = None
+        sym_diag: dict | None = None
+
+        if refine_mode == "never" and transport == "auto" and 4 <= dim <= 1500:
+            k_pre_ebl = float(psis_info.get("k_hat", float("inf")))
+            ef_pre_ebl = float(psis_info.get("ess_fraction", 0.0) or 0.0)
+            valid_pre_ebl = bool(psis_info.get("valid", False))
+            pre_ebl_has_blowup = (not no_cpp_blowup) or bool(blowup_diag is not None and blowup_diag.get("accepted"))
+            if (
+                not valid_pre_ebl
+                or not np.isfinite(k_pre_ebl)
+                or k_pre_ebl > 0.50
+                or (not pre_ebl_has_blowup and ef_pre_ebl < 0.15)
+            ):
+                from .blowup import _trimmed_elbo as _ebl_trimmed_elbo
+                from .ebl import fit_ebl_vi
+
+                unc_ebl = (
+                    param_names
+                    if param_names is not None
+                    else (
+                        backend.model.param_unc_names()
+                        if is_stan
+                        else getattr(target, "param_names", None)
+                    )
+                )
+                con_ebl = (
+                    backend.model.param_names(include_tp=False, include_gq=False)
+                    if is_stan and param_names is None
+                    else None
+                )
+                try:
+                    ebl_res = fit_ebl_vi(
+                        backend,
+                        is_stan,
+                        dim,
+                        x0=x0_rows[0],
+                        base_mean=stein_arrays["mean"],
+                        draws=draws,
+                        n_eval=n_eval,
+                        threads=threads,
+                        seed64=_seed64(ais_seq) ^ 0xEB1001,
+                        unc_names=unc_ebl,
+                        constrained_names=con_ebl,
+                        kernel_lib=kernel_lib,
+                        fit_nc_proposal_fn=_fit_latent_nc_proposal,
+                    )
+                except FloatingPointError:
+                    ebl_res = None
+
+                if ebl_res is not None:
+                    ebl_dg = dict(ebl_res["diagnostics"])
+                    ebl_mode = str(ebl_dg.get("mode", ""))
+                    ebl_ps = ebl_res["psis"]
+                    k_ebl = float(ebl_ps.get("k_hat", float("inf")))
+                    ef_ebl = float(ebl_ps.get("ess_fraction", 0.0) or 0.0)
+                    ess_ebl = float(ebl_ps.get("ess", 0.0) or 0.0)
+                    elbo_cur = _ebl_trimmed_elbo(raw_lw_sir_pool)
+                    elbo_ebl = float(ebl_res.get("joint_elbo", -float("inf")))
+                    k_lap = float(ebl_dg.get("laplace_g_k_hat", float("inf")))
+                    ef_lap = float(ebl_dg.get("laplace_g_ess_fraction", 0.0) or 0.0)
+
+                    accept_ebl = False
+                    if ebl_mode in ("joint_IS", "cond_dmis_joint_IS", "cond_stein_joint_IS", "block_diag_psis_sir"):
+                        if bool(ebl_ps.get("valid", False)) and np.isfinite(k_ebl) and ess_ebl >= 120.0:
+                            if (
+                                (not valid_pre_ebl or not np.isfinite(k_pre_ebl) or k_pre_ebl > 0.70)
+                                and (k_ebl < k_pre_ebl - 0.10 or (np.isfinite(elbo_ebl) and (not np.isfinite(elbo_cur) or elbo_ebl > elbo_cur + 0.5)))
+                            ) or (
+                                k_ebl < k_pre_ebl - 0.08
+                                and (not np.isfinite(elbo_cur) or (np.isfinite(elbo_ebl) and elbo_ebl >= elbo_cur - 0.25))
+                            ) or (
+                                k_ebl <= 0.35
+                                and ef_ebl > ef_pre_ebl + 0.10
+                                and (not np.isfinite(elbo_cur) or (np.isfinite(elbo_ebl) and elbo_ebl >= elbo_cur - 0.10))
+                            ):
+                                accept_ebl = True
+                    elif ebl_mode == "block_diag_stein_qmc":
+                        if (
+                            (not valid_pre_ebl or not np.isfinite(k_pre_ebl) or k_pre_ebl > 0.75)
+                            and np.isfinite(elbo_ebl)
+                            and (not np.isfinite(elbo_cur) or elbo_ebl > elbo_cur + 1.0)
+                        ):
+                            accept_ebl = True
+                    elif ebl_mode in ("cond_stein_laplace_G", "laplace_G"):
+                        if (
+                            (not valid_pre_ebl or not np.isfinite(k_pre_ebl) or k_pre_ebl > 0.75)
+                            and np.isfinite(k_lap)
+                            and k_lap <= 0.55
+                            and ef_lap >= 0.25
+                            and (
+                                not np.isfinite(elbo_cur)
+                                or (np.isfinite(elbo_ebl) and elbo_ebl > elbo_cur + 0.25)
+                                or (np.isfinite(k_ebl) and k_ebl < k_pre_ebl - 0.10)
+                            )
+                        ):
+                            accept_ebl = True
+
+                    ebl_dg["accepted"] = bool(accept_ebl)
+                    ebl_dg["base_k_hat"] = k_pre_ebl
+                    ebl_dg["base_elbo"] = elbo_cur
+                    ebl_dg["ebl_elbo"] = elbo_ebl
+                    ebl_diag = ebl_dg
+                    if accept_ebl and bool(np.all(np.isfinite(ebl_res["draws"]))):
+                        sir_draws = np.ascontiguousarray(ebl_res["draws"], dtype=np.float64)
+                        q_prop = np.ascontiguousarray(ebl_res["proposal_draws"], dtype=np.float64)
+                        prop_log_weights = np.ascontiguousarray(ebl_res["log_weights"], dtype=np.float64)
+                        raw_lw = np.ascontiguousarray(ebl_res["raw_log_ratios"], dtype=np.float64)
+                        q_sir_pool = q_prop
+                        lw_sir_pool = prop_log_weights
+                        raw_lw_sir_pool = raw_lw
+                        psis_info = dict(ebl_ps)
+                        k_val = k_ebl
+                        ebl_accepted_kind = str(ebl_res["ebl_kind"])
+
+        if refine_mode == "never" and transport == "auto":
+            unc_sym = (
+                param_names
+                if param_names is not None
+                else (
+                    backend.model.param_unc_names()
+                    if is_stan
+                    else getattr(target, "param_names", None)
+                )
+            )
+            con_sym = (
+                backend.model.param_names(include_tp=False, include_gq=False)
+                if is_stan and param_names is None
+                else None
+            )
+            sir_draws, sym_diag = _apply_verified_symmetry(
+                sir_draws,
+                backend,
+                is_stan,
+                unc_names=unc_sym,
+                con_names=con_sym,
+                seed64=_seed64(sir_seq) ^ 0x5731,
+            )
+
         need_refine = refine_mode == "always" or (
             refine_mode == "auto" and (not bool(psis_info.get("valid", False)) or not np.isfinite(k_val) or k_val > float(refine_k_threshold))
         )
@@ -2878,9 +3390,13 @@ def fit_vi(
                     seen_parents.add(int(epc["parent_index"]))
 
         eff_transport_kind = (
-            "multiparent_blowup"
-            if (blowup_diag is not None and blowup_diag.get("accepted"))
-            else str(best_plan.diagnostics.get("selected_kind", "affine"))
+            ebl_accepted_kind
+            if ebl_accepted_kind is not None
+            else (
+                "multiparent_blowup"
+                if (blowup_diag is not None and blowup_diag.get("accepted"))
+                else str(best_plan.diagnostics.get("selected_kind", "affine"))
+            )
         )
 
         insights = build_posterior_insights(
@@ -2932,6 +3448,12 @@ def fit_vi(
             diagnostics["multiparent_blowup"] = blowup_diag
             if blowup_diag.get("accepted"):
                 diagnostics["selected_kind"] = "multiparent_blowup"
+        if ebl_diag is not None:
+            diagnostics["ebl"] = ebl_diag
+            if ebl_accepted_kind is not None:
+                diagnostics["selected_kind"] = ebl_accepted_kind
+        if sym_diag is not None:
+            diagnostics["symmetry_orbit"] = sym_diag
 
         saved_plan = best_plan.clone()
         result = VariationalResult(

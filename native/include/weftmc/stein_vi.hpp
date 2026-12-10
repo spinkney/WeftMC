@@ -547,11 +547,15 @@ inline TransportEvidence batch_transport_evidence(
     const BatchTarget& target, const TransportMap& map,
     std::size_t pairs, std::uint64_t seed,
     std::vector<double>* pair_values = nullptr,
-    Vec* out_coord_score_res_ms = nullptr) {
+    Vec* out_coord_score_res_ms = nullptr,
+    bool need_grad = true) {
   const std::size_t d = map.dimension();
   require(target.dimension() == d && pairs > 0, "invalid batch transport evidence request");
   if (pair_values) { pair_values->clear(); pair_values->reserve(pairs); }
-  if (out_coord_score_res_ms) out_coord_score_res_ms->assign(d, 0.0);
+  if (out_coord_score_res_ms) {
+    out_coord_score_res_ms->assign(d, 0.0);
+    need_grad = true;
+  }
 
   const std::size_t m_total = 2 * pairs;
   std::vector<Vec> z_rows(m_total, Vec(d));
@@ -579,14 +583,15 @@ inline TransportEvidence batch_transport_evidence(
   }
 
   std::vector<double> u_out(m_total, NAN);
-  std::vector<double> g_out(m_total * d, NAN);
+  std::vector<double> g_out(need_grad ? m_total * d : 0, NAN);
   std::vector<std::uint8_t> eval_valid(m_total, 0);
-  target.evaluate_batch(m_total, q_flat.data(), true, u_out.data(), g_out.data(), eval_valid.data());
+  target.evaluate_batch(m_total, q_flat.data(), need_grad, u_out.data(),
+                        need_grad ? g_out.data() : nullptr, eval_valid.data());
 
   TransportEvidence out;
   double average = 0.0, m2 = 0.0, raw_mean = 0.0, raw_m2 = 0.0, residual_sum = 0.0;
   std::size_t raw_count = 0, residual_count = 0;
-  Vec grad_row(d);
+  Vec grad_row(need_grad ? d : 0);
 
   for (std::size_t k = 0; k < pairs; ++k) {
     double pair_value = 0.0;
@@ -598,7 +603,6 @@ inline TransportEvidence batch_transport_evidence(
         pair_valid = false;
         continue;
       }
-      std::memcpy(grad_row.data(), g_out.data() + row * d, d * sizeof(double));
       try {
         const double log_jac = logdets[row];
         const double ratio = 0.5 * dot(z_rows[row], z_rows[row]) + log_jac - u_out[row];
@@ -610,18 +614,21 @@ inline TransportEvidence batch_transport_evidence(
         out.log_jacobian_min = std::min(out.log_jacobian_min, log_jac);
         out.log_jacobian_max = std::max(out.log_jacobian_max, log_jac);
 
-        Vec residual = map.pullback(z_rows[row], grad_row);
-        const Vec det_grad = map.log_abs_det_gradient(z_rows[row]);
-        double squared = 0.0;
-        for (std::size_t j = 0; j < d; ++j) {
-          residual[j] -= det_grad[j] + z_rows[row][j];
-          const double rsq = residual[j] * residual[j];
-          squared += rsq;
-          if (out_coord_score_res_ms) (*out_coord_score_res_ms)[j] += rsq;
-          out.score_residual_max = std::max(out.score_residual_max, std::abs(residual[j]));
+        if (need_grad) {
+          std::memcpy(grad_row.data(), g_out.data() + row * d, d * sizeof(double));
+          Vec residual = map.pullback(z_rows[row], grad_row);
+          const Vec det_grad = map.log_abs_det_gradient(z_rows[row]);
+          double squared = 0.0;
+          for (std::size_t j = 0; j < d; ++j) {
+            residual[j] -= det_grad[j] + z_rows[row][j];
+            const double rsq = residual[j] * residual[j];
+            squared += rsq;
+            if (out_coord_score_res_ms) (*out_coord_score_res_ms)[j] += rsq;
+            out.score_residual_max = std::max(out.score_residual_max, std::abs(residual[j]));
+          }
+          residual_sum += squared;
+          ++residual_count;
         }
-        residual_sum += squared;
-        ++residual_count;
       } catch (const NumericalError&) {
         ++out.invalid;
         pair_valid = false;
@@ -653,16 +660,18 @@ inline TransportEvidence batch_transport_evidence(
 
 inline TransportEvidence batch_gaussian_evidence(
     const BatchTarget& target, const Vec& mean, const std::shared_ptr<const LowRankBasis>& basis,
-    std::size_t pairs, std::uint64_t seed, Vec* out_coord_score_res_ms = nullptr) {
+    std::size_t pairs, std::uint64_t seed, Vec* out_coord_score_res_ms = nullptr,
+    bool need_grad = true) {
   LowRankTransport affine(mean, basis, std::vector<Vec>{}, transport_detail::identity_parameters(0));
-  return batch_transport_evidence(target, affine, pairs, seed, nullptr, out_coord_score_res_ms);
+  return batch_transport_evidence(target, affine, pairs, seed, nullptr, out_coord_score_res_ms, need_grad);
 }
 
 // Parallel boundary backoff when an initial or fitted Gaussian crosses hard domain walls.
 inline TransportEvidence ensure_valid_batch_gaussian(
     const BatchTarget& target, const Vec& mean, std::shared_ptr<const LowRankBasis>& basis,
-    std::size_t pairs, std::uint64_t seed, Vec* out_coord_score_res_ms = nullptr) {
-  auto ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms);
+    std::size_t pairs, std::uint64_t seed, Vec* out_coord_score_res_ms = nullptr,
+    bool need_grad = true) {
+  auto ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms, need_grad);
   if (!ev.invalid) return ev;
 
   const std::size_t d = mean.size();
@@ -688,9 +697,8 @@ inline TransportEvidence ensure_valid_batch_gaussian(
         probes[(2 * idx + 1) * d + j] += 4.25 * msd[j];
       }
       std::vector<double> u_p(2 * na, NAN);
-      std::vector<double> g_p(2 * na * d, NAN);
       std::vector<std::uint8_t> ok_p(2 * na, 0);
-      target.evaluate_batch(2 * na, probes.data(), true, u_p.data(), g_p.data(), ok_p.data());
+      target.evaluate_batch(2 * na, probes.data(), false, u_p.data(), nullptr, ok_p.data());
       std::vector<std::size_t> still_bad;
       for (std::size_t idx = 0; idx < na; ++idx) {
         if (!ok_p[2 * idx] || !ok_p[2 * idx + 1]) {
@@ -703,7 +711,7 @@ inline TransportEvidence ensure_valid_batch_gaussian(
     }
     if (coord_shrunk) {
       basis = std::make_shared<LowRankBasis>(std::move(msd), std::vector<Vec>{}, Vec{});
-      ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms);
+      ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms, need_grad);
     }
   }
 
@@ -711,7 +719,7 @@ inline TransportEvidence ensure_valid_batch_gaussian(
     Vec shrunk_D = basis->diagonal;
     for (double& x : shrunk_D) x *= 0.5;
     basis = std::make_shared<LowRankBasis>(std::move(shrunk_D), basis->directions, basis->multipliers);
-    ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms);
+    ev = batch_gaussian_evidence(target, mean, basis, pairs, seed, out_coord_score_res_ms, need_grad);
   }
   return ev;
 }
@@ -724,6 +732,7 @@ struct ParallelDirectionAnalysis {
   Vec coord_skew_init;
   std::vector<Vec> whitened_u_rows;
   std::vector<Vec> whitened_gamma_rows;
+  double score_residual_rms = std::numeric_limits<double>::quiet_NaN();
 };
 
 // Parallel batch version of odd log-curvature parent detection + score-residual subspace extraction,
@@ -808,6 +817,12 @@ inline ParallelDirectionAnalysis analyze_residuals_parallel(
   }
 
   if (residuals.empty()) return result;
+  {
+    double res_sq_sum = 0.0;
+    for (const auto& r : residuals) res_sq_sum += dot(r, r);
+    result.score_residual_rms =
+        std::sqrt(res_sq_sum / static_cast<double>(residuals.size() * d));
+  }
   const std::size_t valid_pairs = bases.size();
 
   if (detect_parents && d >= 2 && valid_pairs >= 8) {
@@ -2409,7 +2424,7 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
         cand_starts.push_back(std::move(pt));
       }
     }
-    const std::size_t n_pairs_pool = 2 * want_scouts;
+    const std::size_t n_pairs_pool = (want_scouts >= 4) ? (want_scouts + 2) : (2 * want_scouts);
     const double radii[3] = {0.90, 2.20, 3.50};
     for (std::size_t m = 0; m < n_pairs_pool; ++m) {
       const double rad = radii[m % 3];
@@ -2748,7 +2763,28 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
           ? (start_used + std::max<std::size_t>(lbfgs_eval_cap, max_iterations * 6))
           : std::numeric_limits<std::size_t>::max();
   const std::size_t post_lbfgs_reserve = 4 * val_pairs + 2 * std::min<std::size_t>(d, 24) + 32;
+  std::size_t lockstep_round = 0;
   while (true) {
+    ++lockstep_round;
+    if (M > 1 && lockstep_round >= 14 && (lockstep_round % 12 == 0)) {
+      // Mid-flight deduplication: retire secondary scouts that have merged into an earlier scout's valley.
+      const double merge_tol = 0.08 * std::sqrt(static_cast<double>(d));
+      for (std::size_t m = 1; m < M; ++m) {
+        if (scouts[m].finished || scouts[m].iterations < 6) continue;
+        for (std::size_t k = 0; k < m; ++k) {
+          if (scouts[k].iterations < 6) continue;
+          double sq = 0.0;
+          for (std::size_t j = 0; j < d; ++j) {
+            const double du = (scouts[m].current.q[j] - scouts[k].current.q[j]) / units[j];
+            sq += du * du;
+          }
+          if (std::sqrt(sq) < merge_tol && scouts[m].current.U >= scouts[k].current.U - 0.5) {
+            scouts[m].finished = true;
+            break;
+          }
+        }
+      }
+    }
     if (M > 1 && work.used >= sec_used_cap) {
       for (std::size_t m = 1; m < M; ++m) {
         if (!scouts[m].finished) {
@@ -3006,9 +3042,8 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
           Vec mid(d);
           for (std::size_t j = 0; j < d; ++j) mid[j] = 0.5 * (cand.q[j] + kept.q[j]);
           double u_mid = NAN;
-          Vec g_mid(d, NAN);
           std::uint8_t ok_mid = 0;
-          work.evaluate_batch(1, mid.data(), true, &u_mid, g_mid.data(), &ok_mid);
+          work.evaluate_batch(1, mid.data(), false, &u_mid, nullptr, &ok_mid);
           if (ok_mid && std::isfinite(u_mid) && u_mid <= std::max(cand.U, kept.U) + 0.75) {
             if (cand.approx_elbo > kept.approx_elbo + 1.0 && cand.U < kept.U - 0.5) {
               raw_basins[kept_i].q = cand.q;
@@ -3089,7 +3124,7 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
     for (auto& c_pair : cands) {
       if (!work.available(2 * val_pairs)) break;
       try {
-        auto ev = batch_gaussian_evidence(work, c_pair.first, c_pair.second, val_pairs, val_seed);
+        auto ev = batch_gaussian_evidence(work, c_pair.first, c_pair.second, val_pairs, val_seed, nullptr, false);
         if (!ev.invalid && (!loc.valid || ev.mean > loc.ev.mean)) {
           loc.mean = std::move(c_pair.first);
           loc.basis = std::move(c_pair.second);
@@ -3107,10 +3142,10 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
       try {
         if (rb.scout_id == 0 && !work.available(2 * val_pairs + 4)) {
           BudgetBatchTarget emerg_work(work.underlying(), 18 * 2 * val_pairs + 64);
-          loc.ev = ensure_valid_batch_gaussian(emerg_work, loc.mean, loc.basis, val_pairs, val_seed);
+          loc.ev = ensure_valid_batch_gaussian(emerg_work, loc.mean, loc.basis, val_pairs, val_seed, nullptr, false);
           work.used += emerg_work.used;
         } else if (work.available(2 * val_pairs + 4)) {
-          loc.ev = ensure_valid_batch_gaussian(work, loc.mean, loc.basis, val_pairs, val_seed);
+          loc.ev = ensure_valid_batch_gaussian(work, loc.mean, loc.basis, val_pairs, val_seed, nullptr, false);
         }
         loc.valid = !loc.ev.invalid;
         if (!loc.valid && rb.scout_id == 0) {
@@ -3118,7 +3153,7 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
           for (int sh = 0; sh < 12 && !loc.valid; ++sh) {
             for (double& x : iso_d) x *= 0.25;
             auto iso_B = std::make_shared<LowRankBasis>(iso_d, std::vector<Vec>{}, Vec{});
-            auto ev_iso = batch_gaussian_evidence(work.underlying(), rb.q, iso_B, val_pairs, val_seed);
+            auto ev_iso = batch_gaussian_evidence(work.underlying(), rb.q, iso_B, val_pairs, val_seed, nullptr, false);
             work.used += 2 * val_pairs;
             if (!ev_iso.invalid) {
               loc.mean = rb.q;
@@ -3204,7 +3239,7 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
       }
       if (any_pol_moved && work.available(2 * val_pairs)) {
         try {
-          auto pol_ev = batch_gaussian_evidence(work, pol_q, hvp_B, val_pairs, val_seed);
+          auto pol_ev = batch_gaussian_evidence(work, pol_q, hvp_B, val_pairs, val_seed, nullptr, false);
           if (!pol_ev.invalid && pol_ev.mean > loc.ev.mean) {
             loc.mean = std::move(pol_q);
             loc.basis = std::move(hvp_B);
@@ -3236,7 +3271,7 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
         if (run_batch_gaussian_free_energy(
                 fe_work, fe_mean, fe_B, 22, 16, splitmix64_seed(scout_seed, 300 + rb.scout_id), max_rank)) {
           try {
-            auto fe_ev = batch_gaussian_evidence(work, fe_mean, fe_B, val_pairs, val_seed);
+            auto fe_ev = batch_gaussian_evidence(work, fe_mean, fe_B, val_pairs, val_seed, nullptr, false);
             if (!fe_ev.invalid && fe_ev.mean > loc.ev.mean + 0.5) {
               loc.mean = std::move(fe_mean);
               loc.basis = std::move(fe_B);
@@ -3334,9 +3369,9 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
   out.basis = std::move(loc_basins[0].basis);
   out.lbfgs_iterations = loc_basins[0].iterations;
 
-  // Evaluate initial validation evidence on full val_pairs.
+  // Evaluate initial validation evidence on full val_pairs (ELBO-only; gradients not needed during Stein passes).
   TransportEvidence curr_val = stein_detail::ensure_valid_batch_gaussian(
-      target, out.mean, out.basis, val_pairs, val_seed);
+      target, out.mean, out.basis, val_pairs, val_seed, nullptr, false);
   if (curr_val.invalid) {
     throw NumericalError("stein_vi initial Gaussian failed held-out validation");
   }
@@ -3347,8 +3382,7 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
   constexpr double kBeta = 0.6;
 
   for (std::size_t pass = 0; pass < options.stein_passes; ++pass) {
-    if (curr_val.log_ratio_sd < 1e-4 && curr_val.score_residual_rms < 1e-3 &&
-        std::abs(curr_val.mean) < 1e9) {
+    if (curr_val.log_ratio_sd < 3e-3 && std::abs(curr_val.mean) < 1e9) {
       break;
     }
 
@@ -3802,7 +3836,7 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
 
         auto cand_basis = stein_detail::compose_low_rank_bases(*out.basis, d_c, Q_p, psi_c, rank);
         const auto cand_val = stein_detail::batch_gaussian_evidence(
-            work, cand_mean, cand_basis, val_pairs, val_seed);
+            work, cand_mean, cand_basis, val_pairs, val_seed, nullptr, false);
         if (!cand_val.invalid && cand_val.mean > curr_val.mean + 1e-6) {
           out.mean = std::move(cand_mean);
           out.basis = std::move(cand_basis);
@@ -3845,6 +3879,12 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
   }
   out.parent_couplings = analysis.couplings;
   out.detected_parents = analysis.parents;
+  const double gauss_res_rms = std::isfinite(analysis.score_residual_rms)
+      ? analysis.score_residual_rms
+      : curr_val.score_residual_rms;
+  const bool gaussian_already_tight =
+      std::isfinite(curr_val.log_ratio_sd) && curr_val.log_ratio_sd < 0.14 &&
+      std::isfinite(gauss_res_rms) && gauss_res_rms < 0.12;
 
   auto affine = std::make_shared<LowRankTransport>(
       out.mean, out.basis, std::vector<Vec>{}, transport_detail::identity_parameters(0));
@@ -3864,7 +3904,8 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
     t_opts.tau = options.tau;
     t_opts.enable_hierarchical = options.enable_hierarchical;
 
-    if (!analysis.parents.empty() && !analysis.fibers.empty() && d <= 128) {
+    if (!analysis.parents.empty() && !analysis.fibers.empty() && d <= 64 &&
+        !(curr_val.log_ratio_sd < 0.06 && gauss_res_rms < 0.06)) {
       // Two-Chart Projective Blow-Up + Parent Normal-Crossing SAS Warp (d <= 128; high-d block funnels
       // are resolved deterministically in O(1) batched 3-point probes by MultiParentPulledBackTarget).
       fitted_rank = analysis.parents.size();
@@ -3905,8 +3946,9 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
       out.transport_steps = fit_tracker.steps;
       out.transport_iterations = fit_tracker.iterations;
       out.termination_reason = fit_tracker.termination_reason;
-    } else if (!analysis.residual_directions.empty() &&
-               !(d >= 80 && curr_val.log_ratio_sd > 1.40)) {
+    } else if (gaussian_already_tight) {
+      out.termination_reason = "gaussian_already_tight";
+    } else if (!analysis.residual_directions.empty() && d <= 64) {
       fitted_rank = analysis.residual_directions.size();
       Vec values(transport_detail::parameter_count(fitted_rank), 0.0);
       fit_tracker.termination_reason = "maximum_outer_steps";
@@ -3935,7 +3977,7 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
           (d <= 48) ? std::max<std::size_t>(24, t_opts.objective_pairs)
                     : std::max<std::size_t>(20, t_opts.objective_pairs);
       const std::size_t nc_need = (d <= 48) ? 32 : 22;
-      if (!out.fitting_budget_exhausted && d <= 80 && curr_val.score_residual_rms > 0.12 &&
+      if (!out.fitting_budget_exhausted && d <= 64 && gauss_res_rms > 0.12 &&
           work.available(2 * nc_obj_pairs * nc_need)) {
         auto init_nc = transport_detail::identity_normal_crossing_parameters(d);
         if (analysis.coord_skew_init.size() == d) init_nc.sas_skew = analysis.coord_skew_init;
@@ -3958,7 +4000,7 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
           out.fitting_budget_exhausted = true;
         } catch (const NumericalError&) {}
       }
-    } else if (d <= 80 && curr_val.score_residual_rms > 0.12 &&
+    } else if (d <= 64 && gauss_res_rms > 0.12 &&
                work.available(2 * std::max<std::size_t>(20, t_opts.objective_pairs) * 24)) {
       const std::size_t nc_obj_pairs =
           (d <= 48) ? std::max<std::size_t>(24, t_opts.objective_pairs)
@@ -3999,18 +4041,25 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
 
   // 4. Held-out comparison & final untouched audit (with relative variance guard).
   std::vector<double> aff_pairs, cand_pairs;
-  out.gaussian_holdout = stein_detail::batch_transport_evidence(
-      target, *affine, val_pairs, trans_val_seed, &aff_pairs, &out.gaussian_score_residual_ms);
+  TransportEvidence cached_cand_hold;
+  bool have_cached_cand_hold = false;
+  if (fitted_rank > 0) {
+    out.gaussian_holdout = stein_detail::batch_transport_evidence(
+        target, *affine, val_pairs, trans_val_seed, &aff_pairs, &out.gaussian_score_residual_ms);
+  } else {
+    out.gaussian_holdout = stein_detail::batch_transport_evidence(
+        target, *affine, val_pairs, audit_seed, nullptr, &out.gaussian_score_residual_ms);
+  }
 
   if (alt_nc_candidate) {
     std::vector<double> nc_pairs;
     const auto nc_hold = stein_detail::batch_transport_evidence(
-        target, *alt_nc_candidate, val_pairs, trans_val_seed, &nc_pairs);
+        target, *alt_nc_candidate, val_pairs, trans_val_seed, &nc_pairs, nullptr, false);
     if (!nc_hold.invalid) {
       std::vector<double> lr_pairs;
       const auto lr_hold = (fitted_rank > 0)
           ? stein_detail::batch_transport_evidence(
-                target, *candidate, val_pairs, trans_val_seed, &lr_pairs)
+                target, *candidate, val_pairs, trans_val_seed, &lr_pairs, nullptr, false)
           : TransportEvidence{};
       if (lr_hold.invalid || nc_hold.mean > lr_hold.mean) {
         candidate = std::move(alt_nc_candidate);
@@ -4025,7 +4074,9 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
       std::string(candidate->kind()) != "normal_crossing" &&
       work.available(2 * options.objective_pairs * 28 + 2 * val_pairs)) {
     const auto base_hold = stein_detail::batch_transport_evidence(
-        target, *candidate, val_pairs, trans_val_seed);
+        target, *candidate, val_pairs, trans_val_seed, &cand_pairs);
+    cached_cand_hold = base_hold;
+    have_cached_cand_hold = true;
     if (!base_hold.invalid && base_hold.score_residual_rms > 0.25) {
       class BatchTransportedWrapper final : public BatchTarget {
         const BatchTarget& inner_;
@@ -4105,10 +4156,11 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
         auto inner_nc = std::make_shared<NormalCrossingWarp>(zero_mean, id_basis, lat_nc_vals);
         auto comp_cand = std::make_shared<ComposedTransport>(candidate, inner_nc);
         const auto comp_hold = stein_detail::batch_transport_evidence(
-            target, *comp_cand, val_pairs, trans_val_seed);
+            target, *comp_cand, val_pairs, trans_val_seed, nullptr, nullptr, false);
         if (!comp_hold.invalid && comp_hold.mean > base_hold.mean + 0.08 &&
             comp_hold.log_ratio_sd <= 1.08 * std::max(0.4, base_hold.log_ratio_sd)) {
           candidate = std::move(comp_cand);
+          have_cached_cand_hold = false;
         }
       } catch (const variational_detail::BudgetExhausted&) {
         out.fitting_budget_exhausted = true;
@@ -4119,8 +4171,10 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
   out.fit_evaluations = work.used;
 
   if (fitted_rank > 0) {
-    out.transport_holdout = stein_detail::batch_transport_evidence(
-        target, *candidate, val_pairs, trans_val_seed, &cand_pairs);
+    out.transport_holdout = have_cached_cand_hold
+        ? cached_cand_hold
+        : stein_detail::batch_transport_evidence(
+              target, *candidate, val_pairs, trans_val_seed, &cand_pairs);
     out.holdout_comparison = paired_transport_comparison(aff_pairs, cand_pairs);
 
     const std::string ckind = candidate->kind();
@@ -4191,10 +4245,15 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
   if (!out.transport_accepted) {
     out.map = affine;
     out.selected_kind = "affine";
-    out.selected_audit = stein_detail::batch_transport_evidence(
-        target, *affine, val_pairs, audit_seed, nullptr, &out.transport_score_residual_ms);
-    if (out.gaussian_score_residual_ms.empty()) {
-      out.gaussian_score_residual_ms = out.transport_score_residual_ms;
+    if (fitted_rank == 0) {
+      out.selected_audit = out.gaussian_holdout;
+      out.transport_score_residual_ms = out.gaussian_score_residual_ms;
+    } else {
+      out.selected_audit = stein_detail::batch_transport_evidence(
+          target, *affine, val_pairs, audit_seed, nullptr, &out.transport_score_residual_ms);
+      if (out.gaussian_score_residual_ms.empty()) {
+        out.gaussian_score_residual_ms = out.transport_score_residual_ms;
+      }
     }
   }
 
@@ -4206,9 +4265,8 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
     const double primary_init_elbo = loc_basins[0].ev.mean;
     double u_primary_center = NAN;
     {
-      Vec g_tmp(d, NAN);
       std::uint8_t ok_tmp = 0;
-      target.evaluate_batch(1, out.mean.data(), true, &u_primary_center, g_tmp.data(), &ok_tmp);
+      target.evaluate_batch(1, out.mean.data(), false, &u_primary_center, nullptr, &ok_tmp);
       if (!ok_tmp) u_primary_center = NAN;
     }
     for (std::size_t b_idx = 1; b_idx < loc_basins.size(); ++b_idx) {
@@ -4238,9 +4296,9 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
                 (1.0 - ts[s_i]) * out.mean[j] + ts[s_i] * sec_mean[j];
           }
         }
-        std::vector<double> chord_u(4, NAN), chord_g(4 * d, NAN);
+        std::vector<double> chord_u(4, NAN);
         std::vector<std::uint8_t> chord_ok(4, 0);
-        target.evaluate_batch(4, chord_q.data(), true, chord_u.data(), chord_g.data(), chord_ok.data());
+        target.evaluate_batch(4, chord_q.data(), false, chord_u.data(), nullptr, chord_ok.data());
         if (chord_ok[3] && std::isfinite(chord_u[3])) {
           const double endpoint_max = std::max(u_primary_center, chord_u[3]);
           for (int s_i = 0; s_i < 3; ++s_i) {
@@ -4297,9 +4355,9 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
               s_nc, s_opts, s_tr);
           auto s_cand = std::make_shared<NormalCrossingWarp>(sec_mean, sec_basis, s_nc);
           const auto s_hold = stein_detail::batch_transport_evidence(
-              target, *s_cand, val_pairs, trans_val_seed);
+              target, *s_cand, val_pairs, trans_val_seed, nullptr, nullptr, false);
           const auto a_hold = stein_detail::batch_transport_evidence(
-              target, *sec_aff, val_pairs, trans_val_seed);
+              target, *sec_aff, val_pairs, trans_val_seed, nullptr, nullptr, false);
           if (!s_hold.invalid && (a_hold.invalid || (s_hold.mean > a_hold.mean + 0.05 &&
                                                      s_hold.log_ratio_sd <= 1.20 * std::max(0.8, a_hold.log_ratio_sd)))) {
             sec_map = std::move(s_cand);
