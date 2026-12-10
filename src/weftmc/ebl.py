@@ -136,7 +136,9 @@ class _EblEvaluator:
         X_c = np.ascontiguousarray(X, dtype=np.float64)
         self.lp_calls += len(X_c)
         if self.is_stan:
-            lp = self.backend.evaluate(X_c, score=False, strict=False, threads=self.threads)
+            lp = self.backend.evaluate(
+                X_c, score=False, strict=False, threads=self.threads, use_vi_density=True
+            )
             return np.asarray(lp, dtype=np.float64)
         lp = self.backend.target.evaluate(X_c, score=False, strict=False)
         lp_a = np.asarray(lp, dtype=np.float64)
@@ -180,13 +182,16 @@ class _EblEvaluator:
             )
             counts = WeftEvalCounts()
             err_buf = ct.create_string_buffer(4096)
+            vi_sens = int(
+                bool(getattr(self.backend, "vi_sensitivity_density", self.backend.sensitivity_density))
+            )
             rc = self.kernel_lib.weft_ebl_eval_marginal_batch_stan(
                 eff_t,
                 model_arr,
                 m.stanlib.bs_log_density,
                 m.stanlib.bs_log_density_gradient,
                 m.stanlib.bs_free_error_msg,
-                int(bool(self.backend.sensitivity_density)),
+                vi_sens,
                 self.packed.byref(),
                 n_g,
                 xg_c.ctypes.data if (xg_c is not None and self.g_dim > 0) else None,
@@ -350,7 +355,10 @@ class _EblEvaluator:
         n_per_g = total_rows // max(n_g, 1)
 
         if self.is_stan:
-            use_grad = bool(need_grad) or bool(self.backend.sensitivity_density)
+            vi_sens_b = bool(
+                getattr(self.backend, "vi_sensitivity_density", self.backend.sensitivity_density)
+            )
+            use_grad = bool(need_grad) or vi_sens_b
             eff_t, model_arr = self.backend.worker_models(self.threads, need_grad=use_grad)
             m = self.backend.model
             out_q = np.empty((total_rows, self.dim), dtype=np.float64)
@@ -364,7 +372,7 @@ class _EblEvaluator:
                 m.stanlib.bs_log_density,
                 m.stanlib.bs_log_density_gradient,
                 m.stanlib.bs_free_error_msg,
-                int(bool(self.backend.sensitivity_density)),
+                int(vi_sens_b),
                 self.packed.byref(),
                 n_g,
                 n_per_g,
@@ -470,6 +478,7 @@ def discover_ebl_structure(
     *,
     unc_names: Sequence[str] | None = None,
     constrained_names: Sequence[str] | None = None,
+    constrain_fn=None,
     seed64: int = 12345,
 ) -> dict[str, Any] | None:
     """Discover exact block-diagonal/arrowhead (K >= 2) or dense conditional latent field (K = 1)."""
@@ -639,24 +648,47 @@ def discover_ebl_structure(
                                         "verify_rel_err": max_rel_err,
                                     }
 
-    # Path B: Dense conditional latent field (K = 1, GP / HSGP / spatial latent block modulated by <= 10 hyperparams).
+    # Path B: Dense conditional latent field (K = 1, GP / HSGP / spatial / sum-to-zero latent block modulated by <= 10 hyperparams).
     if base_blocks:
-        coupled_manifold: set[str] = set()
+        nonlinear_large_manifold: set[str] = set()
         if constrained_names is not None and unc_names is not None and len(unc_names) == dim:
             con_counts = Counter(str(nm).replace("[", ".").split(".")[0] for nm in constrained_names)
+            c0_probe: np.ndarray | None = None
             for b, idxs in base_blocks.items():
-                if b in con_counts and con_counts[b] != len(idxs):
-                    coupled_manifold.add(b)
+                if len(idxs) >= 8 and b in con_counts and con_counts[b] != len(idxs):
+                    is_linear_constraint = False
+                    if constrain_fn is not None:
+                        try:
+                            if c0_probe is None:
+                                c0_probe = np.asarray(constrain_fn(q_probe), dtype=np.float64)
+                            v_lin = np.zeros(dim, dtype=np.float64)
+                            v_lin[idxs] = rng.normal(0.0, 0.35, size=len(idxs))
+                            cp = np.asarray(constrain_fn(q_probe + v_lin), dtype=np.float64)
+                            cm = np.asarray(constrain_fn(q_probe - v_lin), dtype=np.float64)
+                            if (
+                                np.all(np.isfinite(c0_probe))
+                                and np.all(np.isfinite(cp))
+                                and np.all(np.isfinite(cm))
+                            ):
+                                scale_c = max(1.0, float(np.max(np.abs(c0_probe))))
+                                lin_err = float(np.max(np.abs(cp + cm - 2.0 * c0_probe))) / scale_c
+                                is_linear_constraint = lin_err < 1e-10
+                        except Exception:
+                            is_linear_constraint = False
+                    if not is_linear_constraint:
+                        nonlinear_large_manifold.add(b)
+        # Small globals (<= 4 unc params) are integrated via Student-t / Split-Tail NC DMIS, so
+        # constrained blocks like cholesky_factor_corr[2..3] or small simplices are valid globals.
         small_idx = sorted(
             i
             for b, idxs in base_blocks.items()
-            if len(idxs) <= 4 and b not in coupled_manifold
+            if len(idxs) <= 4
             for i in idxs
         )
         large_idx = sorted(
             i
             for b, idxs in base_blocks.items()
-            if len(idxs) >= 8 and b not in coupled_manifold
+            if len(idxs) >= 8 and b not in nonlinear_large_manifold
             for i in idxs
         )
         if (
@@ -940,12 +972,18 @@ def fit_ebl_vi(
         backend.invalid_pilot += int(np.count_nonzero(~np.isfinite(lp_a)))
         return lp_a, G_a
 
+    constrain_probe = (
+        (lambda q_vec: backend.model.param_constrain(np.asarray(q_vec, dtype=np.float64), include_tp=False, include_gq=False))
+        if is_stan
+        else None
+    )
     part = discover_ebl_structure(
         _eval_score_probe,
         dim,
         x0,
         unc_names=unc_names,
         constrained_names=constrained_names,
+        constrain_fn=constrain_probe,
         seed64=seed64,
     )
     if part is None:
@@ -1286,7 +1324,11 @@ def fit_ebl_vi(
         n_g_final = 160 if use_nc_g else 128
     elif K >= 10 and b_max >= 20:
         n_g_final = 64
-    elif low_g_fast or (g_dim >= 10 and b_max <= 8):
+    elif low_g_fast:
+        n_g_final = 384 if use_nc_g else 512
+    elif K == 1 and b_max <= 24 and g_dim <= 6:
+        n_g_final = 256
+    elif g_dim >= 10 and b_max <= 8:
         n_g_final = 256
     elif use_nc_g:
         n_g_final = 160
@@ -1356,6 +1398,7 @@ def fit_ebl_vi(
             xg_pts, q_mode, max_newton=22, tol=1e-7, need_q=True, need_L=True
         )
         n_g_total_eval = n_g_final
+        xg_f_all = xg_pts
 
     valid_mask = ok_f & np.isfinite(marg_f) & np.isfinite(ld_f)
     n_valid_g = int(np.count_nonzero(valid_mask))
@@ -1414,9 +1457,35 @@ def fit_ebl_vi(
     log_ql = log_z_dens + np.repeat(ld_v, R)
     log_q_all = np.repeat(lqg_v, R) + log_ql
     lw_joint = np.where(np.isfinite(lp_all), lp_all - log_q_all, -np.inf)
-    sm_joint, ps_joint = psis_smooth_weights(lw_joint)
-    ps_joint = dict(ps_joint)
-    ps_joint["ess"] = float(_psis_ess_total(ps_joint, len(lw_joint), lw_joint))
+
+    def _joint_psis_from_cond(
+        lw_vec: np.ndarray,
+        sm_lap_vec: np.ndarray,
+        ps_lap_dict: dict[str, Any],
+        n_g_v: int,
+        r_mult: int,
+    ) -> tuple[np.ndarray, dict[str, Any], bool]:
+        """Compute joint PSIS weights, guarding against R-fold tie artifacts on exact Gaussian conditionals."""
+        sm_j, ps_j = psis_smooth_weights(lw_vec)
+        ps_j = dict(ps_j)
+        ps_j["ess"] = float(_psis_ess_total(ps_j, len(lw_vec), lw_vec))
+        exact_cond = False
+        if r_mult > 1 and n_g_v >= 25 and len(lw_vec) == n_g_v * r_mult:
+            lw_mat = lw_vec.reshape(n_g_v, r_mult)
+            fin_rows = np.all(np.isfinite(lw_mat), axis=1)
+            if int(np.count_nonzero(fin_rows)) >= max(20, int(0.95 * n_g_v)):
+                row_ptp = np.ptp(lw_mat[fin_rows], axis=1)
+                if float(np.max(row_ptp)) < 1e-4:
+                    exact_cond = True
+                    sm_j = np.repeat(sm_lap_vec - math.log(float(r_mult)), r_mult)
+                    ps_j["valid"] = bool(ps_lap_dict.get("valid", False))
+                    ps_j["k_hat"] = float(ps_lap_dict.get("k_hat", float("inf")))
+                    ps_j["ess_fraction"] = float(ps_lap_dict.get("ess_fraction", 0.0))
+                    ps_j["psis_ess_fraction"] = float(ps_lap_dict.get("psis_ess_fraction", 0.0))
+                    ps_j["ess"] = float(ps_lap_dict.get("ess_fraction", 0.0)) * float(len(lw_vec))
+        return sm_j, ps_j, exact_cond
+
+    sm_joint, ps_joint, exact_cond_flag = _joint_psis_from_cond(lw_joint, sm_lap, ps_lap, n_valid_g, R)
 
     k_joint = float(ps_joint.get("k_hat", float("inf")))
     ess_joint = float(ps_joint.get("ess", 0.0))
@@ -1429,6 +1498,102 @@ def fit_ebl_vi(
     use_sm_lw = sm_joint
     use_psis = ps_joint
     resample_lw = sm_joint
+
+    # If Student-t g-space joint_IS narrowly missed the k_hat gate (e.g. a single tail outlier or mild
+    # skew in g-space while the Laplace marginal itself is healthy), run one exact DMIS boost round in g-space.
+    if (
+        not use_nc_g
+        and fit_nc_proposal_fn is not None
+        and g_dim <= 10
+        and n_valid_g >= 32
+        and ef_lap >= 0.12
+        and not (bool(ps_joint.get("valid", False)) and np.isfinite(k_joint) and k_joint <= 0.65 and ess_joint >= 120.0)
+    ):
+        u_v0 = np.linalg.solve(C_g, (xg_f_all[valid_mask] - mu_g[None, :]).T).T
+        prop_g_b = fit_nc_proposal_fn(u_v0, lap_lw, seed64 ^ 0xB005)
+        n_g_b = min(256, n_g_final)
+        u_b = prop_g_b.sample(seed64 ^ 0xB006, n_g_b)
+        xg_b = mu_g[None, :] + u_b @ C_g.T
+        ok_b, _, marg_b, lp_b, ld_b, qm_b, L_b = ev.eval_marginal_batch(
+            xg_b, q_mode, max_newton=22, tol=1e-7, need_q=True, need_L=True
+        )
+        valid_b = ok_b & np.isfinite(marg_b) & np.isfinite(ld_b)
+        n_valid_b = int(np.count_nonzero(valid_b))
+        if n_valid_b >= max(16, n_g_b // 4) and qm_b is not None and L_b is not None:
+            qm_bv = np.ascontiguousarray(qm_b[valid_b], dtype=np.float64)
+            L_bv = np.ascontiguousarray(L_b[valid_b], dtype=np.float64)
+            ld_bv = np.ascontiguousarray(ld_b[valid_b], dtype=np.float64)
+            marg_bv = np.ascontiguousarray(marg_b[valid_b], dtype=np.float64)
+            u_bv = u_b[valid_b]
+
+            z_raw_b = rng.normal(size=(n_valid_b, half_r, d_local))
+            if use_def_cond:
+                is_t_b = rng.random(size=(n_valid_b, half_r)) < tw_c
+                if np.any(is_t_b):
+                    chi2_b = rng.chisquare(tdf_c, size=int(np.count_nonzero(is_t_b)))
+                    z_raw_b[is_t_b] *= (tsc_c * np.sqrt(tdf_c / np.maximum(chi2_b, 1e-12)))[:, None]
+            z_cond_b = np.empty((n_valid_b, R, d_local), dtype=np.float64)
+            z_cond_b[:, 0::2, :] = z_raw_b
+            z_cond_b[:, 1::2, :] = -z_raw_b
+            z_cond_b_flat = np.ascontiguousarray(z_cond_b.reshape(n_valid_b * R, d_local), dtype=np.float64)
+            Q_b, lp_b_c, _ = ev.eval_cond_draws(qm_bv, L_bv, z_cond_b_flat, need_grad=False)
+            log_ql_b = _cond_base_logpdf(z_cond_b_flat) + np.repeat(ld_bv, R)
+
+            # Exact balance-heuristic DMIS mixture density across Batch 0 (Student-t) and Batch 1 (prop_g_b).
+            u_comb = np.vstack([u_v0, u_bv])
+            z_comb_0 = u_comb / s_f
+            r2_0 = np.sum(z_comb_0 * z_comb_0, axis=1)
+            c_tf = float(
+                gammaln(0.5 * (g_df_final + g_dim))
+                - gammaln(0.5 * g_df_final)
+                - 0.5 * g_dim * math.log(g_df_final * math.pi)
+            )
+            lq0_comb = (
+                c_tf
+                - 0.5 * (g_df_final + g_dim) * np.log1p(r2_0 / g_df_final)
+                - (ld_Cg + g_dim * math.log(s_f))
+            )
+            lq1_comb = prop_g_b.logpdf(u_comb) - ld_Cg
+            n_tot_g = float(n_g_final + n_g_b)
+            lqg_comb = np.logaddexp(
+                math.log(float(n_g_final) / n_tot_g) + lq0_comb,
+                math.log(float(n_g_b) / n_tot_g) + lq1_comb,
+            )
+            marg_comb = np.concatenate([marg_v, marg_bv])
+            lap_lw_c = marg_comb - lqg_comb
+            sm_lap_c, ps_lap_c = psis_smooth_weights(lap_lw_c)
+            ps_lap_c = dict(ps_lap_c)
+            ps_lap_c["ess"] = float(_psis_ess_total(ps_lap_c, len(lap_lw_c), lap_lw_c))
+
+            Q_comb = np.vstack([Q_all, Q_b])
+            lp_comb = np.concatenate([lp_all, lp_b_c])
+            log_ql_comb = np.concatenate([log_ql, log_ql_b])
+            lw_comb = np.where(
+                np.isfinite(lp_comb), lp_comb - (np.repeat(lqg_comb, R) + log_ql_comb), -np.inf
+            )
+            sm_comb, ps_comb, _ = _joint_psis_from_cond(lw_comb, sm_lap_c, ps_lap_c, len(marg_comb), R)
+            k_comb = float(ps_comb.get("k_hat", float("inf")))
+            ess_comb = float(ps_comb.get("ess", 0.0))
+
+            if np.isfinite(k_comb) and (k_comb < k_joint or ess_comb > ess_joint):
+                Q_all, lp_all, log_ql = Q_comb, lp_comb, log_ql_comb
+                qm_v = np.vstack([qm_v, qm_bv])
+                L_v = np.vstack([L_v, L_bv])
+                ld_v = np.concatenate([ld_v, ld_bv])
+                marg_v = marg_comb
+                lqg_v = lqg_comb
+                n_valid_g = len(marg_v)
+                z_cond_flat = np.vstack([z_cond_flat, z_cond_b_flat])
+                r2_l = np.sum(z_cond_flat * z_cond_flat, axis=1)
+                lw_joint, sm_joint, ps_joint = lw_comb, sm_comb, ps_comb
+                k_joint, ess_joint = k_comb, ess_comb
+                lap_lw, sm_lap, ps_lap = lap_lw_c, sm_lap_c, ps_lap_c
+                k_lap = float(ps_lap.get("k_hat", float("inf")))
+                ef_lap = float(ps_lap.get("ess_fraction", 0.0))
+                use_Q, use_lw_raw, use_sm_lw, use_psis, resample_lw = (
+                    Q_all, lw_joint, sm_joint, ps_joint, sm_joint
+                )
+                use_nc_g = True
 
     # Fast zero-gradient pooled whitened conditional DMIS for dense K == 1 latent fields (e.g. heteroscedastic GPs)
     # when raw Laplace conditional has elevated joint k_hat > 0.65: corrects global conditional mean/scale shift

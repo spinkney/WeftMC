@@ -325,8 +325,18 @@ class CollatzHierarchyTests(unittest.TestCase):
 
     def test_unreliable_variational_draws_warn_and_refinement_recovers(self):
         plain_target = StanTarget(self.plain_path, self.data, seed=911)
+        # Default fit_sr_vi now solves the plain Collatz hierarchy directly via EBL (0s MCMC).
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", WeftDiagnosticWarning)
+            vi_ebl = fit_sr_vi(plain_target, draws=2000, threads=1, seed=911)
+        self.assertEqual(vi_ebl.diagnostics["selected_kind"], "ebl_dense_gp_laplace")
+        self.assertLessEqual(vi_ebl.psis["k_hat"], 0.5)
+        self.assertLess(float(vi_ebl["tau_mu"].mean()), 0.02)
+
+        # Restricting to woodbury VI (no EBL/blowup) exercises the unreliable-VI warning and
+        # diagonal-frame NUTS refinement recovery path.
         with self.assertWarns(WeftDiagnosticWarning) as caught:
-            vi = fit_sr_vi(plain_target, draws=2000, threads=1, seed=911)
+            vi = fit_vi(plain_target, draws=2000, threads=1, transport="woodbury", refine="never", seed=911)
         self.assertIn("PSIS k_hat", str(caught.warning))
         verdict = vi.reliability()
         self.assertEqual(verdict["status"], "unreliable")
@@ -341,7 +351,7 @@ class CollatzHierarchyTests(unittest.TestCase):
         # Chart-only and insights-only callers stay quiet.
         with warnings.catch_warnings():
             warnings.simplefilter("error", WeftDiagnosticWarning)
-            fit_vi(plain_target, draws=256, threads=1, seed=911, refine="never", warn_unreliable=False)
+            fit_vi(plain_target, draws=256, threads=1, transport="woodbury", refine="never", seed=911, warn_unreliable=False)
             diagnose(plain_target, threads=1, seed=911)
 
         # The refinement drops the chart's frozen directions when the chart fails fit_transport's
@@ -349,7 +359,7 @@ class CollatzHierarchyTests(unittest.TestCase):
         # here, and 88 to 97% of transitions capped on the hand non-centered form).
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", WeftDiagnosticWarning)
-            refined = fit_vi(plain_target, draws=400, threads=1, seed=911, refine="auto")
+            refined = fit_vi(plain_target, draws=400, threads=1, transport="woodbury", seed=911, refine="auto")
         record = refined.diagnostics["ensemble_refinement"]
         self.assertTrue(record["enabled"])
         self.assertTrue(record["diagonal_frame"])

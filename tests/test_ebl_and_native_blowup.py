@@ -474,6 +474,187 @@ class TestNativeBlowupAndEbl(unittest.TestCase):
         self.assertIsNone(diag_asym)
         self.assertTrue(np.array_equal(out_asym, base_draws))
 
+    def test_ebl_path_b_linear_s2z_and_small_cholesky_vs_nonlinear_large(self) -> None:
+        tgt = _DenseConditionalLatentTarget(n_lat=12)
+        # Rename blocks to mimic sum_to_zero_vector[14] (12 unc -> 14 con) + cholesky_factor_corr[2] (1 unc -> 4 con)
+        unc_names = ["tau", "L_Omega.1"] + [f"z_s2z.{i + 1}" for i in range(12)]
+        con_names = (
+            ["tau", "L_Omega.1.1", "L_Omega.2.1", "L_Omega.1.2", "L_Omega.2.2"]
+            + [f"z_s2z.{i + 1}" for i in range(14)]
+        )
+
+        # Linear sum-to-zero constrain map on z_s2z (last 12 unc -> 14 con) + nonlinear Cholesky on L_Omega.1
+        def linear_s2z_constrain(q: np.ndarray) -> np.ndarray:
+            q = np.asarray(q, dtype=np.float64)
+            z = q[2:]
+            r = np.tanh(q[1])
+            s2z_con = np.concatenate([z, [-np.sum(z[:6]), -np.sum(z[6:])]])
+            return np.concatenate([[np.exp(q[0]), 1.0, r, 0.0, np.sqrt(max(1.0 - r * r, 1e-12))], s2z_con])
+
+        part_lin = discover_ebl_structure(
+            lambda X: tgt.evaluate(X, score=True),
+            tgt.dimension,
+            np.zeros(tgt.dimension),
+            unc_names=unc_names,
+            constrained_names=con_names,
+            constrain_fn=linear_s2z_constrain,
+            seed64=789,
+        )
+        self.assertIsNotNone(part_lin)
+        assert part_lin is not None
+        self.assertEqual(part_lin["kind"], "dense_gp_laplace")
+        self.assertEqual(part_lin["g_dim"], 2)
+        self.assertEqual(part_lin["b_max"], 12)
+
+        # Nonlinear simplex-like constrain map on large block MUST still be rejected.
+        def nonlinear_large_constrain(q: np.ndarray) -> np.ndarray:
+            q = np.asarray(q, dtype=np.float64)
+            z = q[2:]
+            ez = np.exp(np.clip(np.concatenate([z, [0.0, 0.0]]), -20.0, 20.0))
+            simp = ez / np.sum(ez)
+            return np.concatenate([[np.exp(q[0]), 1.0, np.tanh(q[1]), 0.0, 1.0], simp])
+
+        part_nl = discover_ebl_structure(
+            lambda X: tgt.evaluate(X, score=True),
+            tgt.dimension,
+            np.zeros(tgt.dimension),
+            unc_names=unc_names,
+            constrained_names=con_names,
+            constrain_fn=nonlinear_large_constrain,
+            seed64=789,
+        )
+        self.assertIsNone(part_nl)
+
+    def test_ebl_exact_conditional_multi_seed_stability(self) -> None:
+        tgt = _CenteredBlockArrowheadTarget(k_groups=12, sigma_y=0.65)
+        ref_mean, ref_sd = tgt.exact_moments()
+        for seed in (42, 101, 102, 103):
+            res = fit_sr_vi(tgt, draws=2000, seed=seed, warn_unreliable=False)
+            self.assertLess(float(res.psis["k_hat"]), 0.50, msg=f"seed={seed}")
+            rmse_z = float(np.sqrt(np.mean(((res.draws.mean(axis=0) - ref_mean) / ref_sd) ** 2)))
+            self.assertLess(rmse_z, 0.12, msg=f"seed={seed}")
+
+    def test_select_density_vi_tolerance_split(self) -> None:
+        from weftmc.bridge import StanTarget
+
+        class _StubStan(StanTarget):
+            def __init__(self, diff: float, fast_nonfinite: bool = False):
+                self.dimension = 2
+                self.sensitivity_density = False
+                self.vi_sensitivity_density = False
+                self.fast_eval_seconds = 0.0
+                self.grad_eval_seconds = 0.0
+                self._diff = diff
+                self._fast_nonfinite = fast_nonfinite
+
+            def evaluate(self, x, *, score=False, strict=True, threads=1, use_vi_density=False):
+                n = len(x)
+                base = np.full(n, -10.0, dtype=np.float64)
+                if score:
+                    return base, np.zeros_like(x)
+                if self._fast_nonfinite:
+                    return np.full(n, np.nan, dtype=np.float64)
+                return base + self._diff
+
+        pts = np.zeros((2, 2), dtype=np.float64)
+        # 1e-7 ODE tolerance diff: strict sensitivity_density=True for NUTS, vi_sensitivity_density=False for VI.
+        s_ode = _StubStan(diff=1.5e-7)
+        dc_ode = s_ode.select_density(pts)
+        self.assertTrue(dc_ode["sensitivity_density"])
+        self.assertFalse(dc_ode["vi_sensitivity_density"])
+        self.assertGreaterEqual(dc_ode["fast_eval_seconds"], 0.0)
+        self.assertGreaterEqual(dc_ode["grad_eval_seconds"], 0.0)
+
+        # Large discrepancy (1e-3) or non-finite fast eval: both strict and VI sensitivity flags MUST be True.
+        s_big = _StubStan(diff=1e-3)
+        dc_big = s_big.select_density(pts)
+        self.assertTrue(dc_big["sensitivity_density"])
+        self.assertTrue(dc_big["vi_sensitivity_density"])
+
+        s_nan = _StubStan(diff=0.0, fast_nonfinite=True)
+        dc_nan = s_nan.select_density(pts)
+        self.assertTrue(dc_nan["sensitivity_density"])
+        self.assertTrue(dc_nan["vi_sensitivity_density"])
+
+    def test_diagonal_frame_nuts_refinement_warmup_and_fidelity(self) -> None:
+        from unittest import mock
+        import weftmc.vi as vi_mod
+
+        captured: list[tuple[int, float, int]] = []
+        orig_cfg = vi_mod.WeftViRefineConfig
+
+        def _capture_cfg(**kw):
+            captured.append((int(kw["warmup"]), float(kw["target_fidelity"]), int(kw["diagonal_frame"])))
+            raise RuntimeError("stop_after_cfg")
+
+        class _DummyPlan:
+            ptr = 1
+
+        dummy_backend = mock.MagicMock()
+        dummy_lib = mock.MagicMock()
+        with mock.patch.object(vi_mod, "WeftViRefineConfig", side_effect=_capture_cfg):
+            for d, diag_flag, exp_wu, exp_tf in [
+                (40, True, 500, 0.90),
+                (16, True, 250, 0.90),
+                (40, False, 150, 0.95),
+                (16, False, 200, 0.95),
+            ]:
+                captured.clear()
+                with self.assertRaisesRegex(RuntimeError, "stop_after_cfg"):
+                    vi_mod._stein_chart_nuts_refine(
+                        dummy_lib,
+                        dummy_backend,
+                        False,
+                        _DummyPlan(),
+                        mean0=np.zeros(d),
+                        marginal_scales=np.ones(d),
+                        sir_draws=np.zeros((8, d)),
+                        proposal_draws=np.zeros((8, d)),
+                        log_weights=np.zeros(8),
+                        draws=128,
+                        threads=1,
+                        seed64=42,
+                        diagonal_frame=diag_flag,
+                    )
+                self.assertEqual(captured, [(exp_wu, exp_tf, int(diag_flag))])
+
+    def test_slow_vi_eval_adaptive_neval_cap(self) -> None:
+        from unittest import mock
+        import weftmc.vi as vi_mod
+
+        class _SimpleGauss:
+            dimension = 4
+
+            def evaluate(self, q, *, score=False, strict=True):
+                rows = np.atleast_2d(np.asarray(q, dtype=np.float64))
+                lp = -0.5 * np.sum(rows * rows, axis=1)
+                if not score:
+                    return lp
+                return lp, -rows
+
+        # Simulate elapsed wall time > 15 ms per Stein gradient call via perf_counter mock.
+        tick = [0.0]
+
+        def _fake_clock() -> float:
+            val = tick[0]
+            tick[0] += 5.0
+            return val
+
+        with mock.patch.object(vi_mod.time, "perf_counter", side_effect=_fake_clock):
+            res_slow = fit_vi(_SimpleGauss(), draws=512, refine="never", seed=42, warn_unreliable=False)
+        self.assertTrue(bool(res_slow.diagnostics.get("slow_vi_eval_cap")))
+        self.assertLessEqual(int(res_slow.diagnostics["psis_eval_draws"]), 2048)
+        self.assertEqual(res_slow.draws.shape, (512, 4))
+
+        # Explicit psis_draws overrides the slow-model cap.
+        tick[0] = 0.0
+        with mock.patch.object(vi_mod.time, "perf_counter", side_effect=_fake_clock):
+            res_explicit = fit_vi(
+                _SimpleGauss(), draws=512, psis_draws=4096, refine="never", seed=42, warn_unreliable=False
+            )
+        self.assertFalse(bool(res_explicit.diagnostics.get("slow_vi_eval_cap")))
+        self.assertEqual(int(res_explicit.diagnostics["psis_eval_draws"]), 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -898,7 +898,7 @@ def _evaluate_atlas_mt(
     err_buf = ct.create_string_buffer(4096)
 
     if is_stan:
-        need_grad = bool(backend.sensitivity_density)
+        need_grad = bool(getattr(backend, "vi_sensitivity_density", backend.sensitivity_density))
         eff_threads, model_arr = backend.worker_models(threads, need_grad=need_grad)
         m = backend.model
         if blowup_spec is not None:
@@ -1535,7 +1535,7 @@ def _run_zero_grad_ais_polish(
         return best_q_pool, sm_best, best_lw_pool, best_psis, {"enabled": True, "rounds": len(rounds_records), "history": rounds_records}
 
     # Single-chart latent Split-Tail Normal-Crossing + eigen/low-rank + diagonal AIS with DMIS balance pooling.
-    sens_heavy = bool(is_stan and backend.sensitivity_density)
+    sens_heavy = bool(is_stan and getattr(backend, "vi_sensitivity_density", backend.sensitivity_density))
     max_cap_rounds = max(max_rounds, 3 if (dim <= 64 and not sens_heavy) else max_rounds)
     extra_seeds = ais_seq.spawn(max_cap_rounds * 2 + 2)
     proposals: list[_LatentNCProposal] = [_LatentNCProposal.identity(dim)]
@@ -1883,6 +1883,7 @@ def _fit_stein_plan(
     if is_stan:
         eff_threads, model_arr = backend.worker_models(threads, need_grad=True)
         m = backend.model
+        vi_sens = int(bool(getattr(backend, "vi_sensitivity_density", backend.sensitivity_density)))
         if blowup_spec is not None:
             rc = kernel_lib.weft_fit_stein_vi_stan_blowup(
                 eff_threads,
@@ -1891,7 +1892,7 @@ def _fit_stein_plan(
                 m.stanlib.bs_log_density_gradient,
                 m.stanlib.bs_free_error_msg,
                 dim,
-                int(bool(backend.sensitivity_density)),
+                vi_sens,
                 blowup_spec.byref(),
                 x0_c,
                 None,
@@ -1911,7 +1912,7 @@ def _fit_stein_plan(
                 m.stanlib.bs_log_density_gradient,
                 m.stanlib.bs_free_error_msg,
                 dim,
-                int(bool(backend.sensitivity_density)),
+                vi_sens,
                 x0_c,
                 None,
                 ct.byref(cfg),
@@ -1968,7 +1969,7 @@ def _evaluate_latent_mt(
     err_buf = ct.create_string_buffer(4096)
 
     if is_stan:
-        need_grad = bool(backend.sensitivity_density)
+        need_grad = bool(getattr(backend, "vi_sensitivity_density", backend.sensitivity_density))
         eff_threads, model_arr = backend.worker_models(threads, need_grad=need_grad)
         m = backend.model
         if blowup_spec is not None:
@@ -2136,7 +2137,10 @@ def _apply_verified_symmetry(
     def _eval_lp_sym(X: np.ndarray) -> np.ndarray:
         X_c = np.ascontiguousarray(X, dtype=np.float64)
         if is_stan:
-            return np.asarray(backend.evaluate(X_c, score=False, strict=False, threads=1), dtype=np.float64)
+            return np.asarray(
+                backend.evaluate(X_c, score=False, strict=False, threads=1, use_vi_density=True),
+                dtype=np.float64,
+            )
         lp_p = np.asarray(backend.target.evaluate(X_c, score=False, strict=False), dtype=np.float64)
         backend.lp_calls += len(X_c)
         return lp_p
@@ -2309,7 +2313,12 @@ def _stein_chart_nuts_refine(
     d = int(mean0.shape[0])
     n_chains = 4
     draws_per_chain = max(32, int(np.ceil(draws / float(n_chains))))
-    warmup_steps = 200 if d <= 32 else 150
+    if diagonal_frame:
+        warmup_steps = 250 if d < 32 else 500
+        eff_target_fidelity = 0.90
+    else:
+        warmup_steps = 200 if d <= 32 else 150
+        eff_target_fidelity = 0.95
 
     # Select n_chains distinct finite starting states from SIR and top-weighted proposal draws.
     candidates: list[np.ndarray] = []
@@ -2341,7 +2350,7 @@ def _stein_chart_nuts_refine(
         warmup=warmup_steps,
         draws_per_chain=draws_per_chain,
         max_depth=8 if d < 8 else 10,
-        target_fidelity=0.95,
+        target_fidelity=eff_target_fidelity,
         recovery_windows=2,
         diagonal_frame=int(bool(diagonal_frame)),
     )
@@ -2584,9 +2593,30 @@ def fit_vi(
 
         assert best_plan is not None
         stein_arrays = best_plan.stein_summary()
+        stein_grads_pre_psis = max(int(backend.score_calls - grad0), 1)
+        stein_eval_sec = (time.perf_counter() - t0) / float(stein_grads_pre_psis)
+        if is_stan:
+            vi_sens_active = bool(getattr(backend, "vi_sensitivity_density", backend.sensitivity_density))
+            vi_eval_sec = float(
+                density_check.get("grad_eval_seconds", 0.0)
+                if vi_sens_active
+                else density_check.get("fast_eval_seconds", 0.0)
+            )
+            if vi_sens_active and stein_eval_sec > 0.0:
+                vi_eval_sec = min(vi_eval_sec, stein_eval_sec)
+            slow_vi_eval = vi_eval_sec > 0.010 and stein_eval_sec > 0.005
+        else:
+            vi_eval_sec = stein_eval_sec
+            slow_vi_eval = vi_eval_sec > 0.010
 
         # Draw max(draws, PSIS_DRAWS) latent QMC points by default, or max(draws, psis_draws) when psis_draws > 0.
-        n_eval = max(draws, int(psis_draws)) if int(psis_draws) > 0 else max(draws, PSIS_DRAWS)
+        # On slow models (>10 ms per VI log-density evaluation), adaptively cap default n_eval so PSIS/AIS stay fast.
+        if int(psis_draws) > 0:
+            n_eval = max(draws, int(psis_draws))
+        else:
+            n_eval = max(draws, PSIS_DRAWS)
+            if slow_vi_eval:
+                n_eval = min(n_eval, 1024 if vi_eval_sec > 0.040 else 2048)
         psis_s64 = _seed64(psis_seq)
         z_all = _qmc_antithetic_mixture_draw(psis_s64, n_eval, dim)
         n_charts = best_plan.atlas_size
@@ -2644,9 +2674,9 @@ def fit_vi(
         z_prop = np.ascontiguousarray(z_all[:draws], dtype=np.float64)
         q_prop = np.ascontiguousarray(q_all[:draws], dtype=np.float64)
         raw_lw = np.ascontiguousarray(lw_all[:draws], dtype=np.float64)
-        if draws == n_eval:
+        if len(raw_lw) == len(smoothed_lw_all):
             prop_log_weights = smoothed_lw_all
-        elif draws >= 25:
+        elif len(raw_lw) >= 25:
             prop_log_weights, _ = psis_smooth_weights(raw_lw)
         else:
             finite_sub = np.isfinite(raw_lw)
@@ -2654,7 +2684,7 @@ def fit_vi(
                 sh = np.where(finite_sub, raw_lw - float(np.max(raw_lw[finite_sub])), -np.inf)
                 prop_log_weights = sh - float(logsumexp(sh))
             else:
-                prop_log_weights = np.full(draws, -np.log(max(draws, 1)), dtype=np.float64)
+                prop_log_weights = np.full(len(raw_lw), -np.log(max(len(raw_lw), 1)), dtype=np.float64)
 
         stein_grads = int(backend.score_calls - grad0)
 
@@ -2662,7 +2692,8 @@ def fit_vi(
         lw_sir_pool = smoothed_lw_all
         raw_lw_sir_pool = lw_all
         ais_info: dict = {"enabled": False, "rounds": 0}
-        ais_batch = min(2048, max(512, draws))
+        ais_batch = min(1024 if slow_vi_eval else 2048, max(512, min(draws, n_eval)))
+        ais_max_rounds = 1 if slow_vi_eval else 2
 
         def _maybe_run_base_ais() -> None:
             nonlocal q_sir_pool, lw_sir_pool, raw_lw_sir_pool, psis_info, ais_info
@@ -2692,7 +2723,7 @@ def fit_vi(
                     threads=threads,
                     ais_seq=ais_seq,
                     batch_draws=ais_batch,
-                    max_rounds=2,
+                    max_rounds=ais_max_rounds,
                 )
 
         base_q_prop = q_prop
@@ -2989,7 +3020,7 @@ def fit_vi(
                             threads=threads,
                             ais_seq=pb_ais_seq,
                             batch_draws=ais_batch,
-                            max_rounds=2,
+                            max_rounds=ais_max_rounds,
                             blowup_spec=pb_packed,
                         )
 
@@ -3071,9 +3102,9 @@ def fit_vi(
                         z_prop = np.ascontiguousarray(z_pb[:draws], dtype=np.float64)
                         q_prop = np.ascontiguousarray(q_pb_prop, dtype=np.float64)
                         raw_lw = np.ascontiguousarray(pb_lw_all[:draws], dtype=np.float64)
-                        if draws == n_eval:
+                        if len(raw_lw) == len(pb_sm_lw_all):
                             prop_log_weights = pb_sm_lw_all
-                        elif draws >= 25:
+                        elif len(raw_lw) >= 25:
                             prop_log_weights, _ = psis_smooth_weights(raw_lw)
                         else:
                             fin_sub = np.isfinite(raw_lw)
@@ -3081,7 +3112,7 @@ def fit_vi(
                                 sh_pb = np.where(fin_sub, raw_lw - float(np.max(raw_lw[fin_sub])), -np.inf)
                                 prop_log_weights = sh_pb - float(logsumexp(sh_pb))
                             else:
-                                prop_log_weights = np.full(draws, -np.log(max(draws, 1)), dtype=np.float64)
+                                prop_log_weights = np.full(len(raw_lw), -np.log(max(len(raw_lw), 1)), dtype=np.float64)
 
                         q_sir_pool = np.ascontiguousarray(q_pb_sir_pool, dtype=np.float64)
                         lw_sir_pool = pb_lw_sir_pool
@@ -3441,6 +3472,7 @@ def fit_vi(
             requested_threads=threads,
             draws=draws,
             psis_eval_draws=len(q_sir_pool),
+            slow_vi_eval_cap=bool(slow_vi_eval and int(psis_draws) <= 0),
             density_check=density_check,
             psis=psis_info,
             primary_chart_psis=primary_chart_psis,

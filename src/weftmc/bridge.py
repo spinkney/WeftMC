@@ -903,6 +903,9 @@ class StanTarget:
         self.score_calls = 0
         self.invalid_pilot = 0
         self.sensitivity_density = False
+        self.vi_sensitivity_density = False
+        self.fast_eval_seconds = 0.0
+        self.grad_eval_seconds = 0.0
 
     def schema(
         self,
@@ -972,29 +975,42 @@ class StanTarget:
 
     def select_density(self, starts):
         """Detect solvers whose floating-point path depends on autodiff."""
+        import time
+
+        n_starts = max(int(len(starts)), 1)
         self.sensitivity_density = False
+        self.vi_sensitivity_density = False
+        t0 = time.perf_counter()
         fast = self.evaluate(starts, strict=False)
+        self.fast_eval_seconds = float((time.perf_counter() - t0) / n_starts)
+        t1 = time.perf_counter()
         exact, _ = self.evaluate(starts, score=True, strict=False)
+        self.grad_eval_seconds = float((time.perf_counter() - t1) / n_starts)
         finite = np.isfinite(fast) & np.isfinite(exact)
         delta = abs(fast[finite] - exact[finite])
         tolerance = 64 * np.finfo(float).eps * (1 + abs(exact[finite]))
-        self.sensitivity_density = bool(
-            np.any(delta > tolerance) or np.any(np.isfinite(fast) != np.isfinite(exact))
-        )
+        vi_tolerance = 1e-5 * (1.0 + abs(exact[finite]))
+        finiteness_mismatch = bool(np.any(np.isfinite(fast) != np.isfinite(exact)))
+        self.sensitivity_density = bool(np.any(delta > tolerance) or finiteness_mismatch)
+        self.vi_sensitivity_density = bool(np.any(delta > vi_tolerance) or finiteness_mismatch)
         return dict(
             sensitivity_density=self.sensitivity_density,
+            vi_sensitivity_density=self.vi_sensitivity_density,
             max_start_difference=float(delta.max(initial=0.0)),
             nonfinite_value_only_starts=int((~np.isfinite(fast)).sum()),
+            fast_eval_seconds=self.fast_eval_seconds,
+            grad_eval_seconds=self.grad_eval_seconds,
         )
 
-    def evaluate(self, x, *, score=False, strict=True, threads: int | str = 1):
+    def evaluate(self, x, *, score=False, strict=True, threads: int | str = 1, use_vi_density: bool = False):
         x = np.ascontiguousarray(x, dtype=float)
         if x.ndim != 2 or x.shape[1] != self.dimension or not np.isfinite(x).all():
             raise ValueError("Expected a finite batch in unconstrained coordinates")
         n, d = x.shape
         m = self.model
         lp = np.empty(n)
-        need_gradient = score or self.sensitivity_density
+        sens_flag = self.vi_sensitivity_density if use_vi_density else self.sensitivity_density
+        need_gradient = score or sens_flag
         grad = np.empty_like(x) if need_gradient else None
         if need_gradient:
             self.score_calls += n
