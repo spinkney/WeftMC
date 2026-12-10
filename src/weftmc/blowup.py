@@ -374,6 +374,7 @@ def _resolve_block_partition(
         i
         for i in range(d)
         if i in idx_to_block
+        and idx_to_block[i] not in coupled_manifold_blocks
         and len(blocks[idx_to_block[i]]) <= 8
         and len(blocks[idx_to_block[i]]) < max_large_len
     ]

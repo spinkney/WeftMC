@@ -2037,8 +2037,10 @@ inline void run_proximal_lbfgs(MakeObjective&& make_objective, Vec& values,
       out.termination_reason = "initial_objective_nonfinite";
       break;
     }
+    const double init_unpenalized_u = at.U;
     values = at.q;
     bool advanced = false;
+    std::size_t tiny_streak = 0;
     variational_detail::InverseSecants inverse(values.size(), options.history);
     double radius = 1.0;
     for (std::size_t iteration = 0; iteration < options.iterations_per_step; ++iteration) {
@@ -2053,6 +2055,7 @@ inline void run_proximal_lbfgs(MakeObjective&& make_objective, Vec& values,
         out.termination_reason = "line_search_failed";
         break;
       }
+      const double u_drop = at.U - next.U;
       Vec s(values.size()), y(values.size());
       for (std::size_t j = 0; j < values.size(); ++j) {
         s[j] = next.q[j] - at.q[j];
@@ -2063,13 +2066,31 @@ inline void run_proximal_lbfgs(MakeObjective&& make_objective, Vec& values,
       values = at.q;
       advanced = true;
       ++out.iterations;
-      if (pilot_detail::inner(at.g, at.g) < 1e-8) {
+      if (pilot_detail::inner(at.g, at.g) < 1e-6) {
         out.termination_reason = "gradient_tolerance";
         break;
+      }
+      if (iteration >= 3 && u_drop < 2.5e-4) {
+        ++tiny_streak;
+        if (tiny_streak >= 2) {
+          out.termination_reason = "objective_stagnated";
+          break;
+        }
+      } else {
+        tiny_streak = 0;
       }
     }
     ++out.steps;
     if (!advanced && out.termination_reason != "gradient_tolerance") break;
+    double step_disp_sq = 0.0;
+    for (std::size_t j = 0; j < values.size(); ++j) {
+      const double dv = values[j] - previous[j];
+      step_disp_sq += dv * dv;
+    }
+    const double end_unpenalized_u = at.U - 0.5 * options.tau * step_disp_sq;
+    if ((init_unpenalized_u - end_unpenalized_u) < 2.5e-3) {
+      break;
+    }
   }
 }
 

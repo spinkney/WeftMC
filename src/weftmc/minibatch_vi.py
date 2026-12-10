@@ -138,29 +138,35 @@ class MiniBatchTarget:
     ) -> tuple[float | None, np.ndarray]:
         q_arr = np.asarray(q, dtype=np.float64)
         self.minibatch_calls += 1
-        if self.streaming:
-            if self._stream_takes_rng is None:
-                try:
+        try:
+            if self.streaming:
+                if self._stream_takes_rng is None:
+                    try:
+                        raw = self.minibatch_fn(q_arr, rng)
+                        self._stream_takes_rng = True
+                    except TypeError:
+                        raw = self.minibatch_fn(q_arr)
+                        self._stream_takes_rng = False
+                elif self._stream_takes_rng:
                     raw = self.minibatch_fn(q_arr, rng)
-                    self._stream_takes_rng = True
-                except TypeError:
+                else:
                     raw = self.minibatch_fn(q_arr)
-                    self._stream_takes_rng = False
-            elif self._stream_takes_rng:
-                raw = self.minibatch_fn(q_arr, rng)
-            else:
-                raw = self.minibatch_fn(q_arr)
-            self.obs_evaluated += self.batch_size
-            return self._unpack_eval(raw)
+                self.obs_evaluated += self.batch_size
+                return self._unpack_eval(raw)
 
-        assert self.num_obs is not None
-        if batch_idx is None:
-            if rng is None:
-                rng = np.random.default_rng()
-            batch_idx = rng.integers(0, self.num_obs, size=self.batch_size)
-        self.obs_evaluated += len(batch_idx)
-        raw = self.minibatch_fn(q_arr, batch_idx)
-        return self._unpack_eval(raw)
+            assert self.num_obs is not None
+            if batch_idx is None:
+                if rng is None:
+                    rng = np.random.default_rng()
+                batch_idx = rng.integers(0, self.num_obs, size=self.batch_size)
+            self.obs_evaluated += len(batch_idx)
+            raw = self.minibatch_fn(q_arr, batch_idx)
+            return self._unpack_eval(raw)
+        except (RuntimeError, FloatingPointError, ArithmeticError):
+            if np.all(np.isfinite(q_arr)):
+                lp_fail = None if self._has_logp is False else -float("inf")
+                return lp_fail, np.full(self.dimension, float("nan"), dtype=np.float64)
+            raise
 
     def _unpack_batched_eval(self, raw: Any, n_chains: int) -> tuple[np.ndarray | None, np.ndarray]:
         if isinstance(raw, tuple) and len(raw) == 2:
@@ -259,7 +265,12 @@ class MiniBatchTarget:
             self.full_calls += 1
             if self.num_obs is not None:
                 self.obs_evaluated += self.num_obs
-            lp, g = self._full_fn(q_arr)
+            try:
+                lp, g = self._full_fn(q_arr)
+            except (RuntimeError, FloatingPointError, ArithmeticError):
+                if np.all(np.isfinite(q_arr)):
+                    return -float("inf"), np.full(self.dimension, float("nan"), dtype=np.float64)
+                raise
             self._has_logp = True
             return float(lp), np.asarray(g, dtype=np.float64)
 
@@ -524,16 +535,152 @@ def _factor_whitened_precision(
     """Factor P_w = diag(d_lam)^{1/2} [I + V_col (P_sub - I) V_col^T] diag(d_lam)^{1/2}
     into LowRankBasis arrays (D_diag, V_dirs (r, d), psi_mults) with guaranteed SPD spectrum."""
     d = len(B0_diag)
-    lam = np.clip(d_lam, 5e-4, 500.0)
+    lam = np.clip(d_lam, 1e-7, 1e7)
     D_new = B0_diag / np.sqrt(lam)
     if V_col.size == 0 or P_sub.size == 0:
         return D_new, np.zeros((0, d), dtype=np.float64), np.zeros(0, dtype=np.float64)
 
     ev, evec = np.linalg.eigh(0.5 * (P_sub + P_sub.T))
-    ev = np.clip(ev, 5e-3, 500.0)
+    ev = np.clip(ev, 1e-7, 1e7)
     Q_p = V_col @ evec  # (d, r) orthonormal columns since V_col and evec are orthonormal
     psi_mults = 1.0 / np.sqrt(ev)
     return D_new, np.ascontiguousarray(Q_p.T, dtype=np.float64), np.ascontiguousarray(psi_mults, dtype=np.float64)
+
+
+def _spd_precision_to_basis(P_mat: np.ndarray, *, min_corr_eig: float = 1e-7) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Factor a symmetric d x d precision matrix P_mat into LowRankBasis (D_diag, V_dirs, psi_mults)
+    via dimensionless diagonal-correlation whitening so scale invariance holds across 10^-5..10^5 units."""
+    P_sym = 0.5 * (P_mat + P_mat.T)
+    raw_diag = np.diag(P_sym)
+    pos_d = raw_diag[np.isfinite(raw_diag) & (raw_diag > 1e-16)]
+    d_floor = max(1e-14, 1e-10 * float(np.median(pos_d))) if len(pos_d) > 0 else 1e-6
+    diag_safe = np.where(np.isfinite(raw_diag) & (raw_diag > d_floor), raw_diag, d_floor)
+    D0 = 1.0 / np.sqrt(diag_safe)
+
+    # Dimensionless correlation-scaled precision (unit diagonal where P_sym had positive curvature).
+    # If indefinite (min_ev <= 0, i.e. saddle region away from mode), apply Nocedal-Wright Levenberg-Marquardt
+    # spectral shift so negative saddle directions are damped rather than inverted into huge steps;
+    # once strictly positive-definite (min_ev > 0), preserve flat collinear ridges down to min_corr_eig.
+    P_corr = (D0[:, None] * P_sym) * D0[None, :]
+    P_corr = 0.5 * (P_corr + P_corr.T)
+    ev_c, evec_c = np.linalg.eigh(P_corr)
+    min_ev = float(np.min(ev_c))
+    if min_ev <= 0.0:
+        ev_c_spd = np.clip(ev_c + (0.05 - min_ev), 0.05, 1e7)
+    else:
+        ev_c_spd = np.clip(ev_c, min_corr_eig, 1e7)
+
+    # Reconstruct guaranteed-SPD physical precision and factor into canonical LowRankBasis
+    inv_D0 = 1.0 / D0
+    P_spd = (inv_D0[:, None] * ((evec_c * ev_c_spd) @ evec_c.T)) * inv_D0[None, :]
+    P_spd = 0.5 * (P_spd + P_spd.T)
+    D_diag = 1.0 / np.sqrt(np.maximum(np.diag(P_spd), 1e-18))
+    P_w = (D_diag[:, None] * P_spd) * D_diag[None, :]
+    P_w = 0.5 * (P_w + P_w.T)
+    ev_w, evec_w = np.linalg.eigh(P_w)
+    psi_mults = 1.0 / np.sqrt(np.clip(ev_w, min_corr_eig, 1e7))
+    return (
+        np.ascontiguousarray(D_diag, dtype=np.float64),
+        np.ascontiguousarray(evec_w.T, dtype=np.float64),
+        np.ascontiguousarray(psi_mults, dtype=np.float64),
+    )
+
+
+def _shared_subsample_hessian_polish(
+    target: MiniBatchTarget,
+    m_init: np.ndarray,
+    B0_diag: np.ndarray,
+    lp_anc: float | None,
+    s_anc: np.ndarray | None,
+    rng: np.random.Generator,
+    *,
+    max_newton: int = 3,
+) -> tuple[np.ndarray, float | None, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Compute exact noise-cancelled symmetric central-difference Hessian on a shared multi-batch
+    subsample for d <= 24, optionally polishing m_init via damped exact-anchor Newton steps."""
+    if target.streaming or target.num_obs is None or target.dimension > 24:
+        return None
+    d = target.dimension
+    N = target.num_obs
+    B = target.batch_size
+    n_chunks = max(1, N // B)
+    k_h_init = min(8, n_chunks, max(3, n_chunks // 3))
+    k_h_final = min(24 if d <= 6 else (16 if d <= 12 else 8), n_chunks)
+    perm = rng.permutation(N)
+    idx_h = perm[: k_h_init * B].reshape(k_h_init, B)
+    idx_h_final = perm[: k_h_final * B].reshape(k_h_final, B)
+
+    m_curr = m_init.copy()
+    lp_curr = lp_anc
+    s_curr = s_anc.copy() if (s_anc is not None and np.all(np.isfinite(s_anc))) else None
+    scale_hint = np.maximum(B0_diag, 1e-4)
+
+    def _eval_hessian(center: np.ndarray, sc_vec: np.ndarray, chunks_use: np.ndarray) -> np.ndarray | None:
+        H = np.empty((d, d), dtype=np.float64)
+        for j in range(d):
+            hj = max(1e-4, min(0.50, 2e-3 * max(float(sc_vec[j]), 1e-3 * abs(float(center[j])), 1e-2)))
+            qp = center.copy()
+            qm = center.copy()
+            qp[j] += hj
+            qm[j] -= hj
+            _, sp = _eval_subsample_chunks(target, qp, chunks_use)
+            _, sm = _eval_subsample_chunks(target, qm, chunks_use)
+            if not (np.all(np.isfinite(sp)) and np.all(np.isfinite(sm))):
+                return None
+            H[:, j] = -(sp - sm) / (2.0 * hj)
+        return 0.5 * (H + H.T)
+
+    H_mat = _eval_hessian(m_curr, scale_hint, idx_h)
+    if H_mat is None:
+        return None
+    D_H, V_H, psi_H = _spd_precision_to_basis(H_mat, min_corr_eig=1e-5)
+
+    if s_curr is not None:
+        for _ in range(max_newton):
+            bt_s = _apply_low_rank_basis(D_H, V_H, psi_H, s_curr, transpose=True)
+            gn = float(np.linalg.norm(bt_s))
+            if not math.isfinite(gn) or gn <= 0.035 * math.sqrt(d):
+                break
+            psi_step = np.minimum(psi_H, 1500.0)
+            bt_step = _apply_low_rank_basis(D_H, V_H, psi_step, s_curr, transpose=True)
+            dq = _apply_low_rank_basis(D_H, V_H, psi_step, bt_step, transpose=False)
+            accepted = False
+            has_lp_ref = lp_curr is not None and math.isfinite(lp_curr)
+            for alpha in (1.0, 0.5, 0.25, 0.1, 0.03, 0.01):
+                step_a = alpha * dq
+                m_try = m_curr + step_a
+                lp_try, s_try = target.eval_full(m_try)
+                if not np.all(np.isfinite(s_try)):
+                    continue
+                if has_lp_ref:
+                    assert lp_curr is not None
+                    ok_move = lp_try is not None and math.isfinite(lp_try) and lp_try > lp_curr + 1e-7
+                else:
+                    bt_try = _apply_low_rank_basis(D_H, V_H, psi_H, s_try, transpose=True)
+                    gn_try = float(np.linalg.norm(bt_try))
+                    ok_move = math.isfinite(gn_try) and gn_try < 0.85 * gn
+                if ok_move:
+                    m_curr = m_try
+                    lp_curr = lp_try
+                    s_curr = s_try
+                    accepted = True
+                    break
+            if not accepted:
+                break
+            marg_sc, _ = _low_rank_scales(D_H, V_H, psi_H)
+            H_next = _eval_hessian(m_curr, marg_sc, idx_h)
+            if H_next is None:
+                break
+            H_mat = H_next
+            D_H, V_H, psi_H = _spd_precision_to_basis(H_mat, min_corr_eig=1e-5)
+
+    if k_h_final > k_h_init:
+        marg_sc_f, _ = _low_rank_scales(D_H, V_H, psi_H)
+        H_fin = _eval_hessian(m_curr, marg_sc_f, idx_h_final)
+        if H_fin is not None:
+            D_H, V_H, psi_H = _spd_precision_to_basis(H_fin, min_corr_eig=1e-7)
+
+    return m_curr, lp_curr, s_curr, D_H, V_H, psi_H, idx_h_final
 
 
 def _partition_optimizer_blocks(
@@ -663,8 +810,8 @@ def _calibrate_b0_rayleigh(
         if math.isfinite(ray) and ray > 1e-4:
             rayleighs.append(ray)
     if rayleighs:
-        c_scale = float(np.clip(np.median(rayleighs), 1e-3, 1e3))
-        return np.clip(B0_diag / math.sqrt(c_scale), 1e-6, 10.0)
+        c_scale = float(np.clip(np.median(rayleighs), 1e-8, 1e8))
+        return np.clip(B0_diag / math.sqrt(c_scale), 1e-6, 1e5)
     return B0_diag
 
 
@@ -757,7 +904,7 @@ def _stable_adamw_warmstart_and_scale(
     med_v = float(np.median(pos_v)) if len(pos_v) > 0 else 1.0
     prec_floor = max(0.10, min(1.0, 0.02 * med_v))
     h_diag_raw = np.maximum(scaled_v, prec_floor)
-    B0_diag = np.clip(1.0 / np.sqrt(np.clip(h_diag_raw, 1e-3, 1e12)), 1e-6, 5.0)
+    B0_diag = np.clip(1.0 / np.sqrt(np.clip(h_diag_raw, 1e-9, 1e12)), 1e-6, 1e5)
     B0_diag = _calibrate_b0_rayleigh(target, m0, B0_diag, n_cal_pairs, rng)
 
     tail_mat = np.asarray(tail_states, dtype=np.float64) if len(tail_states) >= 2 else np.zeros((0, d))
@@ -994,6 +1141,25 @@ def _fit_svrg_stein_core(
         m_anc = np.mean(tail_in, axis=0) if tail_in else q_in
 
     lp_anc, s_full = target.eval_full(m_anc)
+    if d <= 24:
+        hess_pol = _shared_subsample_hessian_polish(target, m_anc, B0_diag, lp_anc, s_full, rng, max_newton=6)
+        if hess_pol is not None:
+            m_anc_h, lp_h, s_h, D_H, V_H, psi_H, _ = hess_pol
+            if s_h is not None:
+                return {
+                    "fitter": "minibatch_svrg_stein",
+                    "mean": m_anc_h,
+                    "anchor_mean": m_anc_h,
+                    "anchor_lp": lp_h,
+                    "anchor_score": s_h,
+                    "D_diag": D_H,
+                    "V_dirs": V_H,
+                    "psi_mults": psi_H,
+                    "score_res_ms": np.zeros(d, dtype=np.float64),
+                    "fold1_pairs": d,
+                    "fold2_pairs": d,
+                    "optimizer": optimizer,
+                }
 
     rem_ep = max(2.0, eff_epochs - target.effective_epochs)
     n_pairs = max(20, int(round(0.5 * rem_ep * steps_per_ep)))
@@ -1340,6 +1506,794 @@ def _fit_waives_sgd_core(
     }
 
 
+def _temper_iw_log_weights(
+    raw_lw: np.ndarray,
+    min_neff: float,
+) -> tuple[np.ndarray, float, float, float]:
+    """PSIS-smooth and ESS-temper lagged importance log-weights so N_eff >= min_neff."""
+    n = len(raw_lw)
+    fin = np.isfinite(raw_lw)
+    n_fin = int(np.count_nonzero(fin))
+    if n_fin < 4:
+        w_unif = np.full(n, 1.0 / max(n, 1), dtype=np.float64)
+        return w_unif, float(n), 0.0, float("nan")
+
+    if n_fin >= 25:
+        sm_lw, ps_diag = psis_smooth_weights(raw_lw)
+        k_hat = float(ps_diag.get("k_hat", float("nan")))
+        base_lw = np.where(np.isfinite(sm_lw), sm_lw, -np.inf)
+    else:
+        k_hat = float("nan")
+        base_lw = np.where(fin, raw_lw, -np.inf)
+
+    fin_b = np.isfinite(base_lw)
+    if int(np.count_nonzero(fin_b)) < 4:
+        w_unif = np.full(n, 1.0 / max(n, 1), dtype=np.float64)
+        return w_unif, float(n), 0.0, k_hat
+
+    lw_max = float(np.max(base_lw[fin_b]))
+    shifted = np.where(fin_b, base_lw - lw_max, -np.inf)
+    target_neff = min(float(min_neff), 0.75 * float(np.count_nonzero(fin_b)))
+
+    def _eval_beta(beta: float) -> tuple[np.ndarray, float]:
+        if beta <= 1e-8:
+            wb = np.where(fin_b, 1.0 / float(np.count_nonzero(fin_b)), 0.0)
+            return wb, float(np.count_nonzero(fin_b))
+        scaled = np.where(fin_b, beta * shifted, -np.inf)
+        lse = float(logsumexp(scaled))
+        wb = np.exp(scaled - lse)
+        neff = 1.0 / max(float(np.sum(wb * wb)), 1e-30)
+        return wb, neff
+
+    w1, neff1 = _eval_beta(1.0)
+    if neff1 >= target_neff:
+        return w1, neff1, 1.0, k_hat
+
+    lo, hi = 0.0, 1.0
+    best_w, best_neff, best_beta = w1, neff1, 1.0
+    for _ in range(18):
+        mid = 0.5 * (lo + hi)
+        wm, nm = _eval_beta(mid)
+        best_w, best_neff, best_beta = wm, nm, mid
+        if nm < target_neff:
+            hi = mid
+        else:
+            lo = mid
+    return best_w, best_neff, best_beta, k_hat
+
+
+def _make_dispersed_antithetic_starts(
+    C: int,
+    d: int,
+    rng: np.random.Generator,
+    *,
+    scale: float = 1.0,
+    t_df: float = 0.0,
+) -> np.ndarray:
+    """Antithetic coordinate-wise starts with exact per-coordinate variance ``scale**2``."""
+    if C <= 1:
+        if t_df > 2.5:
+            s_nu = scale * math.sqrt((t_df - 2.0) / t_df)
+            return np.clip(rng.standard_t(df=t_df, size=(1, d)) * s_nu, -6.0 * scale, 6.0 * scale)
+        return rng.standard_normal((1, d)) * scale
+    half = C // 2
+    if t_df > 2.5:
+        s_nu = scale * math.sqrt((t_df - 2.0) / t_df)
+        V0 = np.clip(rng.standard_t(df=t_df, size=(half, d)) * s_nu, -6.0 * scale, 6.0 * scale)
+    else:
+        V0 = rng.standard_normal((half, d)) * scale
+    u0 = np.vstack([V0, -V0])
+    if C % 2 == 1:
+        u0 = np.vstack([u0, np.zeros((1, d), dtype=np.float64)])
+    return u0
+
+
+def _run_iw_waives_panel_stage(
+    target: MiniBatchTarget,
+    m_ref: np.ndarray,
+    D_op: np.ndarray,
+    V_op: np.ndarray,
+    psi_op: np.ndarray,
+    C: int,
+    total_chain_steps: int,
+    rank: int,
+    rng: np.random.Generator,
+    *,
+    eta: float = 0.012,
+    scale: float = 1.15,
+    t_df: float = 7.0,
+    anchor_lp: float | None = None,
+    anchor_score: np.ndarray | None = None,
+    eval_lag_batches: bool = True,
+    fixed_subspace: np.ndarray | None = None,
+    fit_low_rank: bool = True,
+) -> dict[str, Any]:
+    """Run 4-step antithetic dispersed SDE micro-bursts and solve lagged Importance-Weighted Score IV."""
+    d = target.dimension
+    C_even = max(2, 2 * (C // 2)) if C >= 2 else 1
+    half = max(1, C_even // 2)
+
+    # 4-step micro-bursts: past = [0, 1], curr = [2, 3] with independent epoch permutations
+    # perm_past and perm_curr so E[w_k Z_k (eps_k^curr)^T] == 0 identically even when B/N is large.
+    steps_per_burst = 4
+    n_bursts = max(2, total_chain_steps // steps_per_burst)
+    K_win = n_bursts * C_even
+    n_indep_pairs = max(1, K_win // 2) if C_even >= 2 else K_win
+
+    U_past_op = np.zeros((K_win, d), dtype=np.float64)
+    U_curr_op = np.zeros((K_win, d), dtype=np.float64)
+    Q_past = np.zeros((K_win, d), dtype=np.float64)
+    Q_curr = np.zeros((K_win, d), dtype=np.float64)
+    G_past_phys = np.zeros((K_win, d), dtype=np.float64)
+    G_curr_phys = np.zeros((K_win, d), dtype=np.float64)
+
+    max_sn = 8.0 * math.sqrt(d)
+    perm_past = np.arange(0, dtype=np.int64)
+    ptr_past = 0
+    perm_curr = np.arange(0, dtype=np.int64)
+    ptr_curr = 0
+    B_sz = target.batch_size
+    noise_scale = math.sqrt(0.02 * eta)
+
+    for b_idx in range(n_bursts):
+        u_curr = _make_dispersed_antithetic_starts(C_even, d, rng, scale=scale, t_df=t_df)
+        U_b = np.zeros((C_even, steps_per_burst, d), dtype=np.float64)
+        Q_b = np.zeros((C_even, steps_per_burst, d), dtype=np.float64)
+        G_b = np.zeros((C_even, steps_per_burst, d), dtype=np.float64)
+
+        for t in range(steps_per_burst):
+            U_b[:, t, :] = u_curr
+            off_t = _apply_low_rank_basis(D_op, V_op, psi_op, u_curr, transpose=False)
+            Q_all = m_ref[None, :] + off_t
+            Q_b[:, t, :] = Q_all
+
+            idx_mat = None
+            if not target.streaming and target.num_obs is not None:
+                need = half * B_sz
+                if t < 2:
+                    while len(perm_past) - ptr_past < need:
+                        perm_past = np.concatenate([perm_past[ptr_past:], rng.permutation(target.num_obs)])
+                        ptr_past = 0
+                    half_idx = perm_past[ptr_past : ptr_past + need].reshape(half, B_sz)
+                    ptr_past += need
+                else:
+                    while len(perm_curr) - ptr_curr < need:
+                        perm_curr = np.concatenate([perm_curr[ptr_curr:], rng.permutation(target.num_obs)])
+                        ptr_curr = 0
+                    half_idx = perm_curr[ptr_curr : ptr_curr + need].reshape(half, B_sz)
+                    ptr_curr += need
+                idx_mat = np.vstack([half_idx, half_idx]) if C_even >= 2 else half_idx
+
+            _, s_pos_mat = target.eval_batches(Q_all, batch_indices=idx_mat, rng=rng)
+            bad_rows = ~np.all(np.isfinite(s_pos_mat), axis=1)
+            if np.any(bad_rows):
+                s_pos_mat = np.where(bad_rows[:, None], 0.0, s_pos_mat)
+            s_pos_mat = np.clip(s_pos_mat, -1e120, 1e120)
+            G_b[:, t, :] = s_pos_mat
+
+            s_op = _apply_low_rank_basis(D_op, V_op, psi_op, s_pos_mat, transpose=True)
+            s_op = np.nan_to_num(s_op, nan=0.0, posinf=0.0, neginf=0.0)
+            s_op = np.clip(s_op, -1e120, 1e120)
+            s_norms = np.linalg.norm(s_op, axis=1, keepdims=True)
+            clip_fac = np.where(s_norms > max_sn, max_sn / np.maximum(s_norms, 1e-12), 1.0)
+            s_op = s_op * clip_fac
+            if C_even >= 2:
+                xi_half = rng.standard_normal((half, d))
+                xi_ant = np.vstack([xi_half, -xi_half])
+            else:
+                xi_ant = rng.standard_normal((1, d))
+            u_curr = u_curr + eta * s_op + noise_scale * xi_ant
+
+        k0 = b_idx * C_even
+        k1 = k0 + C_even
+        U_past_op[k0:k1] = 0.5 * (U_b[:, 0, :] + U_b[:, 1, :])
+        U_curr_op[k0:k1] = 0.5 * (U_b[:, 2, :] + U_b[:, 3, :])
+        Q_past[k0:k1] = 0.5 * (Q_b[:, 0, :] + Q_b[:, 1, :])
+        Q_curr[k0:k1] = 0.5 * (Q_b[:, 2, :] + Q_b[:, 3, :])
+        G_past_phys[k0:k1] = 0.5 * (G_b[:, 0, :] + G_b[:, 1, :])
+        G_curr_phys[k0:k1] = 0.5 * (G_b[:, 2, :] + G_b[:, 3, :])
+
+    # Exact analytical log-density of coordinate-wise Student-t_nu / Gaussian proposal q_panel(U_past_op)
+    sc_sq = max(scale * scale, 1e-4)
+    if t_df > 2.5:
+        log_q_panel = -0.5 * (t_df + 1.0) * np.sum(
+            np.log1p((U_past_op * U_past_op) / ((t_df - 2.0) * sc_sq)),
+            axis=1,
+        )
+    else:
+        log_q_panel = -0.5 * np.sum((U_past_op * U_past_op) / sc_sq, axis=1)
+
+    # Lagged target log-density difference Delta log pi(Q_past) (strictly independent of curr mini-batches!)
+    s_diff_lag: np.ndarray | None = None
+    delta_log_pi: np.ndarray | None = None
+    if (
+        eval_lag_batches
+        and not target.streaming
+        and target.num_obs is not None
+        and target._has_logp is not False
+    ):
+        steps_per_ep = max(1.0, float(target.num_obs) / float(target.batch_size))
+        k_lag = min(max(1, int(steps_per_ep) // 3), 3 if steps_per_ep >= 9.0 else 1)
+        lag_chunks = np.vstack([_draw_shared_batch_idx(target, rng) for _ in range(k_lag)])
+        lp_ref_sub, s_ref_sub = _eval_subsample_chunks(target, m_ref, lag_chunks)
+        if lp_ref_sub is not None and math.isfinite(lp_ref_sub) and np.all(np.isfinite(s_ref_sub)):
+            lp_k = np.empty(K_win, dtype=np.float64)
+            s_k_sub = np.empty((K_win, d), dtype=np.float64)
+            all_has_lp = True
+            if k_lag == 1 and target._supports_batched is not False:
+                idx_rep = np.broadcast_to(lag_chunks[0][None, :], (K_win, target.batch_size))
+                lp_v, g_m = target.eval_batches(Q_past, batch_indices=idx_rep, rng=rng)
+                if lp_v is None:
+                    all_has_lp = False
+                else:
+                    lp_k[:] = lp_v
+                    s_k_sub[:] = g_m
+            else:
+                for ki in range(K_win):
+                    lpi, gi = _eval_subsample_chunks(target, Q_past[ki], lag_chunks)
+                    if lpi is None:
+                        all_has_lp = False
+                        break
+                    lp_k[ki] = float(lpi)
+                    s_k_sub[ki] = gi
+            if all_has_lp:
+                dq_past = Q_past - m_ref[None, :]
+                s_anc_use = anchor_score if (anchor_score is not None and np.all(np.isfinite(anchor_score))) else s_ref_sub
+                lin_cv = dq_past @ (s_anc_use - s_ref_sub)
+                delta_log_pi = np.where(np.isfinite(lp_k), (lp_k - float(lp_ref_sub)) + lin_cv, -np.inf)
+                s_diff_lag = s_k_sub - s_ref_sub[None, :]
+
+    # Antithetic panel of K_win rows has at most n_indep_pairs = K_win // 2 independent directions!
+    r_max_ident = max(0, min(rank, d, n_indep_pairs - 4))
+    if eval_lag_batches:
+        if delta_log_pi is None:
+            s_ref_est = anchor_score if (anchor_score is not None and np.all(np.isfinite(anchor_score))) else np.mean(G_past_phys, axis=0)
+            dq_past = Q_past - m_ref[None, :]
+            fin_g = np.all(np.isfinite(G_past_phys), axis=1)
+            delta_log_pi = np.where(
+                fin_g,
+                0.5 * np.sum((s_ref_est[None, :] + G_past_phys) * dq_past, axis=1),
+                -np.inf,
+            )
+        raw_lw = np.where(np.isfinite(delta_log_pi), delta_log_pi - log_q_panel, -np.inf)
+        min_neff = max(min(18.0, 0.45 * float(K_win)), min(0.55 * float(K_win), 2.5 * float(max(r_max_ident, 4))))
+        w_bar, neff_w, beta_temp, k_lag_hat = _temper_iw_log_weights(raw_lw, min_neff=min_neff)
+    else:
+        w_bar = np.full(K_win, 1.0 / float(K_win), dtype=np.float64)
+        neff_w = float(K_win)
+        beta_temp = 0.0
+        k_lag_hat = float("nan")
+
+    # Express lagged/current states & scores in full B_op-whitened coordinates when V_op is full-rank
+    # (e.g. shared-subsample Hessian basis B_H for d <= 24, where condition number is already ~1!),
+    # or in marginal-scale reference coordinates D_ref otherwise.
+    use_op_frame = bool(V_op.size > 0 and d <= 24)
+    if use_op_frame:
+        Z_sc = U_past_op
+        X_sc = U_curr_op
+        S_past_sc = _apply_low_rank_basis(D_op, V_op, psi_op, G_past_phys, transpose=True)
+        G_curr_sc = _apply_low_rank_basis(D_op, V_op, psi_op, G_curr_phys, transpose=True)
+        D_ref = np.ones(d, dtype=np.float64)
+    else:
+        D_ref, _ = _low_rank_scales(D_op, V_op, psi_op)
+        D_ref = np.maximum(D_ref, 1e-8)
+        Z_sc = (Q_past - m_ref[None, :]) / D_ref[None, :]
+        X_sc = (Q_curr - m_ref[None, :]) / D_ref[None, :]
+        S_past_sc = G_past_phys * D_ref[None, :]
+        G_curr_sc = G_curr_phys * D_ref[None, :]
+
+    # Antithetic pair-differenced lagged IV: since pair (p, p + half) shares mini-batch B_t at
+    # each step t while past (t=0,1) and curr (t=2,3) use independent permutations, pair-differencing
+    # cancels O(sqrt(N/B)) anchor gradient noise sample-by-sample for ANY asymmetric weights w_bar,
+    # while w_pair = w_p + w_{p+half} rebalances covariance across heavy tails!
+    if C_even >= 2:
+        p_idx = np.arange(n_bursts, dtype=np.int64)[:, None] * C_even + np.arange(half, dtype=np.int64)[None, :]
+        pos_rows = p_idx.reshape(-1)
+        neg_rows = pos_rows + half
+        Zp = 0.5 * (Z_sc[pos_rows] - Z_sc[neg_rows])
+        Xp = 0.5 * (X_sc[pos_rows] - X_sc[neg_rows])
+        Gp = 0.5 * (G_curr_sc[pos_rows] - G_curr_sc[neg_rows])
+        Spp = 0.5 * (S_past_sc[pos_rows] - S_past_sc[neg_rows])
+        w_pair = w_bar[pos_rows] + w_bar[neg_rows]
+        w_pair_sum = float(np.sum(w_pair))
+        w_pair = w_pair / w_pair_sum if w_pair_sum > 1e-12 else np.full(len(pos_rows), 1.0 / len(pos_rows))
+        neff_pairs = 1.0 / max(float(np.sum(w_pair * w_pair)), 1e-30)
+    else:
+        Zp = Z_sc - (w_bar @ Z_sc)[None, :]
+        Xp = X_sc - (w_bar @ X_sc)[None, :]
+        Gp = G_curr_sc - (w_bar @ G_curr_sc)[None, :]
+        Spp = S_past_sc - (w_bar @ S_past_sc)[None, :]
+        w_pair = w_bar
+        neff_pairs = max(4.0, neff_w)
+
+    # 1) 1D coordinate-wise lagged Importance-Weighted Score IV for diagonal precision d_lam
+    num_1d = -np.sum((w_pair[:, None] * Zp) * Gp, axis=0)
+    den_1d = np.sum((w_pair[:, None] * Zp) * Xp, axis=0)
+    tau_1d = (6.0 if use_op_frame else 2.0) / max(neff_pairs, 4.0)
+    pos_ratio = num_1d[den_1d > 0.05] / np.maximum(den_1d[den_1d > 0.05], 0.05)
+    prior_1d = 1.0 if use_op_frame else (float(np.clip(np.median(pos_ratio[pos_ratio > 0.0]), 0.20, 5.0)) if np.any(pos_ratio > 0.0) else 1.0)
+    lam_lo, lam_hi = (0.15, 8.0) if use_op_frame else (0.02, 50.0)
+    d_lam = np.clip((np.maximum(num_1d, 0.0) + tau_1d * prior_1d) / (np.maximum(den_1d, 0.0) + tau_1d), lam_lo, lam_hi)
+    sqrt_lam = np.sqrt(d_lam)
+    inv_sqrt_lam = 1.0 / sqrt_lam
+
+    # Discover cross-fitted candidate subspace for downstream stage from noise-cancelled pair residuals
+    Zc_w = np.nan_to_num((Zp * sqrt_lam[None, :]) * np.sqrt(w_pair)[:, None], nan=0.0, posinf=0.0, neginf=0.0)
+    R_past_w = np.nan_to_num(((-Spp * inv_sqrt_lam[None, :]) - (Zp * sqrt_lam[None, :])) * np.sqrt(w_pair)[:, None], nan=0.0, posinf=0.0, neginf=0.0)
+    disc_cols: list[np.ndarray] = []
+    r_disc_cap = min(rank, d)
+    r_stiff_d = max(1, (2 * r_disc_cap) // 3)
+    _, s_rp, Vt_rp = np.linalg.svd(R_past_w, full_matrices=False)
+    for j in range(min(r_stiff_d, len(s_rp))):
+        if s_rp[j] > 1e-10:
+            disc_cols.append(Vt_rp[j] * (D_ref * inv_sqrt_lam))
+    _, s_zr, Vt_zr = np.linalg.svd(Zc_w, full_matrices=False)
+    for j in range(min(r_disc_cap - len(disc_cols), len(s_zr))):
+        if s_zr[j] > 1e-10:
+            disc_cols.append(Vt_zr[j] * (D_ref * inv_sqrt_lam))
+    if disc_cols:
+        V_discovered = np.column_stack(disc_cols)
+    else:
+        V_discovered = np.zeros((d, 0), dtype=np.float64)
+
+    # 2) Subspace for THIS stage's low-rank precision fit
+    V_sub = np.zeros((d, 0), dtype=np.float64)
+    if fit_low_rank and r_max_ident >= 1:
+        if use_op_frame and r_max_ident >= d:
+            V_sub = np.eye(d, dtype=np.float64)
+        elif fixed_subspace is not None and fixed_subspace.size > 0:
+            M_cand = fixed_subspace / (D_ref * inv_sqrt_lam)[:, None]
+            Q_cand, _ = np.linalg.qr(M_cand[:, : min(M_cand.shape[1], r_max_ident)], mode="reduced")
+            z_var_dir = np.sum((Zc_w @ Q_cand) ** 2, axis=0)
+            keep_dir = z_var_dir >= 0.25 * max(float(np.median(z_var_dir)), 0.20)
+            if np.any(keep_dir):
+                V_sub, _ = np.linalg.qr(Q_cand[:, keep_dir], mode="reduced")
+        elif len(s_zr) > 0:
+            r_z_use = min(r_max_ident, max(1, n_indep_pairs // 3), len(s_zr))
+            keep_z = [j for j in range(r_z_use) if (s_zr[j] ** 2) >= 0.35]
+            if keep_z:
+                V_sub = Vt_zr[keep_z].T
+    r_eff = V_sub.shape[1]
+
+    r_f0 = min(d, 4, max(1, (len(Zp) - 3) // 2))
+    F_stat = float(_cragg_donald_f(Zp[:, :r_f0] * np.sqrt(w_pair)[:, None], Xp[:, :r_f0] * np.sqrt(w_pair)[:, None]))
+    if use_op_frame:
+        # Compose B_op (exact symmetric local Hessian basis) with importance-weighted global tail adjustment P_op
+        if r_eff == d:
+            Z_sub = Zp * sqrt_lam[None, :]
+            X_sub = Xp * sqrt_lam[None, :]
+            G_sub = Gp * inv_sqrt_lam[None, :]
+            C_zx = (Z_sub * w_pair[:, None]).T @ X_sub
+            C_zg = -((Z_sub * w_pair[:, None]).T @ G_sub)
+            gamma_op = max(6.0, 0.60 * float(d)) / max(neff_pairs, 4.0)
+            P_raw = np.linalg.solve(C_zx + gamma_op * np.eye(d), C_zg + gamma_op * np.eye(d))
+            P_sym = 0.5 * (P_raw + P_raw.T)
+            ev_p, evec_p = np.linalg.eigh(P_sym)
+            mp_b = 0.90 / math.sqrt(max(neff_pairs, 4.0))
+            ev_cl = np.where(np.abs(np.log(np.clip(ev_p, 0.18, 6.0))) <= mp_b, 1.0, np.clip(ev_p, 0.18, 6.0))
+            P_op_lat = (sqrt_lam[:, None] * ((evec_p * ev_cl) @ evec_p.T)) * sqrt_lam[None, :]
+        else:
+            mp_d = 0.75 / math.sqrt(max(neff_pairs, 4.0))
+            d_cl = np.where(np.abs(np.log(d_lam)) <= mp_d, 1.0, d_lam)
+            P_op_lat = np.diag(d_cl)
+        ev_lat, evec_lat = np.linalg.eigh(0.5 * (P_op_lat + P_op_lat.T))
+        inv_sqrt_lat = (evec_lat * (1.0 / np.sqrt(np.clip(ev_lat, 0.15, 8.0)))) @ evec_lat.T
+        B_op_full = _apply_low_rank_basis(D_op, V_op, psi_op, np.eye(d, dtype=np.float64), transpose=False).T
+        B_comp = B_op_full @ inv_sqrt_lat
+        Sigma_comp = B_comp @ B_comp.T
+        P_phys = np.linalg.inv(0.5 * (Sigma_comp + Sigma_comp.T) + 1e-12 * np.eye(d))
+        D_new, V_new, psi_new = _spd_precision_to_basis(P_phys)
+    elif r_eff > 0:
+        Z_sub = (Zp * sqrt_lam[None, :]) @ V_sub
+        X_sub = (Xp * sqrt_lam[None, :]) @ V_sub
+        G_sub = (Gp * inv_sqrt_lam[None, :]) @ V_sub
+        sw_p = np.sqrt(w_pair)[:, None]
+        r_f = min(r_eff, max(1, (len(Zp) - 3) // 2))
+        if len(Zp) > 2 * r_f + 1:
+            F_stat = _cragg_donald_f(Z_sub[:, :r_f] * sw_p, X_sub[:, :r_f] * sw_p)
+
+        C_zx = (Z_sub * w_pair[:, None]).T @ X_sub
+        C_zg = -((Z_sub * w_pair[:, None]).T @ G_sub)
+        gamma_sub = max(3.5, 0.35 * float(r_eff)) / max(neff_pairs, 4.0)
+        P_raw = np.linalg.solve(
+            C_zx + gamma_sub * np.eye(r_eff),
+            C_zg + gamma_sub * np.eye(r_eff),
+        )
+        P_sym = 0.5 * (P_raw + P_raw.T)
+        ev_p, evec_p = np.linalg.eigh(P_sym)
+        mp_band = 0.85 / math.sqrt(max(neff_pairs, 4.0))
+        ev_clean = np.where(np.abs(np.log(np.clip(ev_p, 0.05, 80.0))) <= mp_band, 1.0, np.clip(ev_p, 0.05, 80.0))
+        P_sub = (evec_p * ev_clean) @ evec_p.T
+
+        d_0 = d_lam.copy()
+        tau_pol = 4.0 / max(neff_pairs, 4.0)
+        for _ in range(3):
+            M_tmp = (sqrt_lam / np.sqrt(d_0))[:, None] * V_sub
+            MtM_inv = np.linalg.inv(M_tmp.T @ M_tmp + 1e-8 * np.eye(r_eff))
+            Theta = P_sub - MtM_inv
+            off_k = ((X_sub @ Theta) @ V_sub.T) * sqrt_lam[None, :]
+            num_pol = np.sum((w_pair[:, None] * Zp) * (-Gp - off_k), axis=0)
+            raw_c = num_pol / np.maximum(den_1d, 1e-6)
+            pos_c = raw_c[(den_1d > 0.05) & (raw_c > 0.0)]
+            med_c = float(np.clip(np.median(pos_c), 0.20, 5.0)) if len(pos_c) > 0 else 1.0
+            d_0 = np.clip((np.maximum(num_pol, 0.0) + tau_pol * med_c) / (np.maximum(den_1d, 0.0) + tau_pol), 0.02, 50.0)
+
+        M_cols = (sqrt_lam / np.sqrt(d_0))[:, None] * V_sub
+        Qw, Rw = np.linalg.qr(M_cols, mode="reduced")
+        D_new, V_new, psi_new = _factor_whitened_precision(D_ref, d_0, Qw, Rw @ P_sub @ Rw.T)
+    else:
+        D_new, V_new, psi_new = _factor_whitened_precision(D_ref, d_lam, np.zeros((d, 0)), np.zeros((0, 0)))
+
+    # 3) Control-variate Non-Gaussian Score-Residual Skewness Shift:
+    #    r_k = B_new^T (s(Q_k) - s(m_ref)) + B_new^{-1}(Q_k - m_ref) vanishes identically on Gaussian
+    #    posteriors while estimating the skewness offset mu_pi - m_* on asymmetric posteriors.
+    q_iw_center = w_bar @ Q_past
+    inv_D_new = 1.0 / np.maximum(D_new, 1e-12)
+    inv_psi_new = 1.0 / np.maximum(psi_new, 1e-12)
+    u_new = _apply_low_rank_basis(inv_D_new, V_new, inv_psi_new, Q_past - m_ref[None, :], transpose=True)
+
+    s_base = anchor_score if (anchor_score is not None and np.all(np.isfinite(anchor_score))) else np.mean(G_curr_phys, axis=0)
+    dz_lin = _apply_low_rank_basis(D_new, V_new, psi_new, s_base, transpose=True)
+    dz_lin_nrm = float(np.linalg.norm(dz_lin))
+    if dz_lin_nrm > 1.25 * math.sqrt(d):
+        dz_lin = dz_lin * ((1.25 * math.sqrt(d)) / dz_lin_nrm)
+
+    dz_skew = np.zeros(d, dtype=np.float64)
+    if eval_lag_batches:
+        if s_diff_lag is not None:
+            g_diff_new = _apply_low_rank_basis(D_new, V_new, psi_new, s_diff_lag, transpose=True)
+        else:
+            g_diff_new = _apply_low_rank_basis(D_new, V_new, psi_new, G_curr_phys - s_base[None, :], transpose=True)
+        r_ng = np.clip(g_diff_new + u_new, -5.0, 5.0)
+        if C_even >= 2:
+            # Antithetic-pair even combination 0.5*(r(m+u) + r(m-u)) cancels 100% of odd linear
+            # subsample-Hessian mismatch (-H_lag u + H_lag u == 0) while preserving even skewness curvature!
+            r_even = 0.5 * (r_ng[pos_rows] + r_ng[neg_rows])
+            r_bar = w_pair @ r_even
+            r_var = w_pair @ ((r_even - r_bar[None, :]) ** 2)
+            u_sq_pair = 0.5 * (u_new[pos_rows] ** 2 + u_new[neg_rows] ** 2)
+            v_u_w = np.maximum(w_pair @ u_sq_pair, 0.75)
+        else:
+            r_bar = w_bar @ r_ng
+            r_var = w_bar @ ((r_ng - r_bar[None, :]) ** 2)
+            v_u_w = np.maximum(w_bar @ (u_new * u_new), 0.75)
+        se_sq = np.maximum(r_var / max(neff_pairs, 4.0), 1e-8)
+        eb_skew = (r_bar * r_bar) / np.maximum(r_bar * r_bar + 1.5 * se_sq, 1e-12)
+        v_div = beta_temp * 1.0 + (1.0 - beta_temp) * v_u_w
+        dz_skew = np.clip((eb_skew * r_bar) / v_div, -1.25, 1.25)
+
+    skew_shift_phys = _apply_low_rank_basis(D_new, V_new, psi_new, dz_skew, transpose=False)
+    mu_iw = m_ref + _apply_low_rank_basis(D_new, V_new, psi_new, dz_lin, transpose=False) + skew_shift_phys
+
+    res_ms = np.average(((-Gp * inv_sqrt_lam[None, :]) - (Xp * sqrt_lam[None, :])) ** 2, axis=0, weights=w_pair)
+
+    return {
+        "mean": mu_iw,
+        "skew_shift_phys": skew_shift_phys,
+        "q_iw_center": q_iw_center,
+        "D_diag": D_new,
+        "V_dirs": V_new,
+        "psi_mults": psi_new,
+        "V_discovered": V_discovered,
+        "score_res_ms": res_ms,
+        "cragg_donald_f": F_stat,
+        "K_win": K_win,
+        "neff_w": neff_w,
+        "beta_temp": beta_temp,
+        "k_lag_hat": k_lag_hat,
+    }
+
+
+def _fit_iw_waives_sgd_core(
+    target: MiniBatchTarget,
+    x0: np.ndarray,
+    epochs: float,
+    rank: int,
+    rng: np.random.Generator,
+    chains: int | None = None,
+    *,
+    optimizer: str = "stable_adamw",
+    weight_decay: float = 0.01,
+) -> dict[str, Any]:
+    """Lagged Importance-Weighted Panel WAIVES SDE Score IV (IW-WAIVES).
+
+    Combines disjoint-window SDE filtration orthogonality with lagged control-variate
+    importance weights w_k ~ pi(X_k^past) / q_panel(X_k^past) to de-bias skewed posterior
+    means (solving E_pi[s_pi(X)] = 0) and estimate global tail covariance (-E_pi[(X-mu)s(X)^T] = I_d)
+    while cancelling mini-batch gradient noise Sigma_SG != P.
+    """
+    d = target.dimension
+    steps_per_ep = (
+        max(10.0, float(target.num_obs) / float(target.batch_size))
+        if (target.num_obs and target.num_obs > 0)
+        else 160.0
+    )
+    total_batches = max(160, int(round(epochs * steps_per_ep)))
+
+    has_exact_anchor = (
+        not target.streaming
+        and target.num_obs is not None
+        and epochs >= 7.0
+    )
+    adam_steps = max(
+        min(112, total_batches // 3),
+        min(int(round(2.5 * steps_per_ep)), int(round(0.30 * total_batches))),
+    )
+
+    calls_before = target.minibatch_calls
+    obs_before = target.obs_evaluated
+    m0, B0_diag, _ = _stable_adamw_warmstart_and_scale(
+        target,
+        x0,
+        adam_steps,
+        rng,
+        optimizer=optimizer,
+        weight_decay=weight_decay,
+    )
+
+    lp_anc: float | None = None
+    s_anc: np.ndarray | None = None
+    if has_exact_anchor and target.num_obs is not None:
+        lp_anc, s_anc = target.eval_full(m0)
+
+    hess_pre = None
+    if has_exact_anchor and target.num_obs is not None and d <= 24:
+        hess_pre = _shared_subsample_hessian_polish(target, m0, B0_diag, lp_anc, s_anc, rng, max_newton=6)
+        if hess_pre is not None:
+            m0, lp_anc, s_anc, _, _, _, _ = hess_pre
+
+    if not target.streaming and target.num_obs is not None:
+        used_pre = (target.obs_evaluated - obs_before) // max(target.batch_size, 1)
+    else:
+        used_pre = target.minibatch_calls - calls_before
+
+    if chains is None:
+        auto_c = max(64, total_batches - used_pre) // 60
+        C = min(16, max(4, 2 * (auto_c // 2))) if auto_c >= 2 else 4
+    else:
+        C = int(chains)
+
+    polish_reserve = int(round(1.8 * steps_per_ep)) if (has_exact_anchor and hess_pre is None) else 0
+    rem_batches = max(C * 16, total_batches - used_pre - polish_reserve)
+    total_traj_steps = max(16, rem_batches // max(C, 1))
+
+    empty_V = np.zeros((0, d), dtype=np.float64)
+    empty_psi = np.zeros(0, dtype=np.float64)
+    nu_tail = min(14.0, max(5.5, 4.5 + 0.08 * float(d)))
+
+    if hess_pre is not None:
+        _, _, _, D_H, V_H, psi_H, _ = hess_pre
+        final_st = _run_iw_waives_panel_stage(
+            target,
+            m0,
+            D_H,
+            V_H,
+            psi_H,
+            C,
+            total_traj_steps,
+            rank,
+            rng,
+            eta=0.010,
+            scale=1.18,
+            t_df=nu_tail,
+            anchor_lp=lp_anc,
+            anchor_score=s_anc,
+            eval_lag_batches=True,
+            fit_low_rank=True,
+        )
+        anc_mean_out = m0 if s_anc is not None else None
+    elif C >= 2 and total_traj_steps >= 16:
+        steps_1 = max(8, 4 * max(2, int(round(0.32 * total_traj_steps)) // 4))
+        steps_2 = max(8, total_traj_steps - steps_1)
+        # Stage 1: Strip Sigma_SG diagonal bias and cross-fit candidate subspace V_discovered
+        st1 = _run_iw_waives_panel_stage(
+            target,
+            m0,
+            B0_diag,
+            empty_V,
+            empty_psi,
+            C,
+            steps_1,
+            rank,
+            rng,
+            eta=0.012,
+            scale=1.0,
+            t_df=0.0,
+            anchor_lp=lp_anc,
+            anchor_score=s_anc,
+            eval_lag_batches=False,
+            fit_low_rank=False,
+        )
+        m1 = m0.copy() if has_exact_anchor else st1["mean"]
+        if has_exact_anchor and target.num_obs is not None and s_anc is not None and np.all(np.isfinite(s_anc)):
+            if float(np.linalg.norm(st1["D_diag"] * s_anc)) > 0.35 * math.sqrt(d):
+                m1, lp_anc, s_anc = _stein_dane_mode_polish(
+                    target,
+                    m0,
+                    lp_anc,
+                    s_anc,
+                    st1["D_diag"],
+                    empty_V,
+                    empty_psi,
+                    rng,
+                    max_outer=1,
+                    inner_iters=12,
+                )
+
+        # Stage 2: Dispersed antithetic t_nu micro-bursts with lagged importance weights on
+        # Stage 1's de-biased scales D_1 and out-of-sample cross-fitted subspace V_discovered
+        st2 = _run_iw_waives_panel_stage(
+            target,
+            m1,
+            st1["D_diag"],
+            empty_V,
+            empty_psi,
+            C,
+            steps_2,
+            rank,
+            rng,
+            eta=0.012,
+            scale=1.18,
+            t_df=nu_tail,
+            anchor_lp=lp_anc,
+            anchor_score=s_anc,
+            eval_lag_batches=True,
+            fixed_subspace=st1["V_discovered"],
+            fit_low_rank=True,
+        )
+        anc_mean_out = m1 if s_anc is not None else None
+        final_st = st2
+    else:
+        final_st = _run_iw_waives_panel_stage(
+            target,
+            m0,
+            B0_diag,
+            empty_V,
+            empty_psi,
+            C,
+            total_traj_steps,
+            rank,
+            rng,
+            eta=0.012,
+            scale=1.15,
+            t_df=nu_tail,
+            anchor_lp=lp_anc,
+            anchor_score=s_anc,
+            eval_lag_batches=True,
+            fit_low_rank=True,
+        )
+        anc_mean_out = m0 if s_anc is not None else None
+
+    D_final = final_st["D_diag"]
+    V_final = final_st["V_dirs"]
+    psi_final = final_st["psi_mults"]
+    mu_hat = final_st["mean"]
+
+    # If exact anchor shows warmstart m0 was still > 0.35*sqrt(d) from the mode of a stiff GLMM,
+    # refine the mode using the fitted rank-r IW-WAIVES covariance and add the non-Gaussian skewness offset.
+    if has_exact_anchor and target.num_obs is not None and anc_mean_out is not None and s_anc is not None and np.all(np.isfinite(s_anc)):
+        for _ in range(2):
+            bt_anc = _apply_low_rank_basis(D_final, V_final, psi_final, s_anc, transpose=True)
+            if not (np.all(np.isfinite(bt_anc)) and float(np.linalg.norm(bt_anc)) > 0.30 * math.sqrt(d)):
+                break
+            prev_lp = lp_anc
+            m_mode, lp_anc, s_anc = _stein_dane_mode_polish(
+                target,
+                anc_mean_out,
+                lp_anc,
+                s_anc,
+                D_final,
+                V_final,
+                psi_final,
+                rng,
+                max_outer=1,
+                inner_iters=12,
+            )
+            anc_mean_out = m_mode
+            if prev_lp is not None and lp_anc is not None and (lp_anc - prev_lp) <= 1e-4:
+                break
+
+        # Final preconditioned Newton/secant polish for remaining sub-threshold gradient (zero RNG draws)
+        m_mode_final = anc_mean_out
+        for _ in range(4):
+            assert s_anc is not None
+            bt_rem = _apply_low_rank_basis(D_final, V_final, psi_final, s_anc, transpose=True)
+            gn_rem = float(np.linalg.norm(bt_rem))
+            if not (math.isfinite(gn_rem) and gn_rem > 1e-3 * math.sqrt(d)):
+                break
+            step_rem = _apply_low_rank_basis(D_final, V_final, psi_final, bt_rem, transpose=False)
+            if gn_rem > 2.5 * math.sqrt(d):
+                step_rem = step_rem * ((2.5 * math.sqrt(d)) / gn_rem)
+            m_try_f = m_mode_final + step_rem
+            lp_f1, s_f1 = target.eval_full(m_try_f)
+            if not np.all(np.isfinite(s_f1)):
+                break
+            bt_f1 = _apply_low_rank_basis(D_final, V_final, psi_final, s_f1, transpose=True)
+            gn_f1 = float(np.linalg.norm(bt_f1))
+            dg0_f = -float(np.dot(step_rem, s_anc))
+            dg1_f = -float(np.dot(step_rem, s_f1))
+            if (lp_anc is not None and lp_f1 is not None and lp_f1 > lp_anc + 1e-7) or (
+                gn_f1 <= 0.90 * gn_rem and (lp_anc is None or (lp_f1 is not None and lp_f1 >= lp_anc - 1e-3))
+            ):
+                m_mode_final = m_try_f
+                anc_mean_out, lp_anc, s_anc = m_try_f, lp_f1, s_f1
+            elif math.isfinite(dg1_f) and (dg1_f - dg0_f) > 1e-12 and dg0_f < 0.0:
+                alpha_f = float(np.clip(-dg0_f / (dg1_f - dg0_f), 0.10, 0.85))
+                m_sub = m_mode_final + alpha_f * step_rem
+                lp_sub_f, s_sub_f = target.eval_full(m_sub)
+                if np.all(np.isfinite(s_sub_f)) and (
+                    lp_anc is None or (lp_sub_f is not None and lp_sub_f >= lp_anc - 1e-5)
+                ):
+                    m_mode_final = m_sub
+                    anc_mean_out, lp_anc, s_anc = m_sub, lp_sub_f, s_sub_f
+                else:
+                    break
+            else:
+                break
+        if hess_pre is not None:
+            _, _, _, _, _, _, idx_hf = hess_pre
+            inv_Df = 1.0 / np.maximum(D_final, 1e-12)
+            inv_pf = 1.0 / np.maximum(psi_final, 1e-12)
+            disp_z = _apply_low_rank_basis(inv_Df, V_final, inv_pf, m_mode_final - m0, transpose=True)
+            if float(np.linalg.norm(disp_z)) > 0.18:
+                sc_hf, _ = _low_rank_scales(D_final, V_final, psi_final)
+                H_refit = np.empty((d, d), dtype=np.float64)
+                ok_hr = True
+                for j in range(d):
+                    hj = max(1e-4, min(0.50, 2e-3 * max(float(sc_hf[j]), 1e-3 * abs(float(m_mode_final[j])), 1e-2)))
+                    qp = m_mode_final.copy()
+                    qm = m_mode_final.copy()
+                    qp[j] += hj
+                    qm[j] -= hj
+                    _, sp = _eval_subsample_chunks(target, qp, idx_hf)
+                    _, sm = _eval_subsample_chunks(target, qm, idx_hf)
+                    if not (np.all(np.isfinite(sp)) and np.all(np.isfinite(sm))):
+                        ok_hr = False
+                        break
+                    H_refit[:, j] = -(sp - sm) / (2.0 * hj)
+                if ok_hr:
+                    D_final, V_final, psi_final = _spd_precision_to_basis(0.5 * (H_refit + H_refit.T), min_corr_eig=1e-7)
+        mu_hat = m_mode_final + final_st["skew_shift_phys"]
+
+    if has_exact_anchor and target.num_obs is not None and anchor_lp_needs_check(lp_anc, mu_hat, anc_mean_out):
+        b_chk = _draw_shared_batch_idx(target, rng)
+        lp_chk, s_chk = target.eval_batch(mu_hat, batch_idx=b_chk, rng=rng)
+        if not (np.all(np.isfinite(s_chk)) and (lp_chk is None or math.isfinite(lp_chk))):
+            mu_hat = anc_mean_out if anc_mean_out is not None else final_st["q_iw_center"]
+
+    return {
+        "fitter": "minibatch_iw_waives_iv",
+        "mean": mu_hat,
+        "anchor_mean": anc_mean_out,
+        "anchor_lp": lp_anc,
+        "anchor_score": s_anc,
+        "D_diag": D_final,
+        "V_dirs": V_final,
+        "psi_mults": psi_final,
+        "score_res_ms": final_st["score_res_ms"],
+        "cragg_donald_f": final_st["cragg_donald_f"],
+        "waives_nlags": 1,
+        "waives_windows": final_st["K_win"],
+        "waives_chains": C,
+        "waives_steps_per_chain": total_traj_steps,
+        "iw_neff": final_st["neff_w"],
+        "iw_temper_beta": final_st["beta_temp"],
+        "iw_lag_k_hat": final_st["k_lag_hat"],
+        "vectorized_batches": bool(target._supports_batched),
+        "optimizer": optimizer,
+    }
+
+
+def anchor_lp_needs_check(
+    lp_anc: float | None,
+    mu_hat: np.ndarray,
+    anc_mean: np.ndarray | None,
+) -> bool:
+    if anc_mean is None:
+        return True
+    return float(np.linalg.norm(mu_hat - anc_mean)) > 1e-8
+
+
 def _draw_shared_batch_idx(
     target: MiniBatchTarget,
     rng: np.random.Generator,
@@ -1360,10 +2314,11 @@ def _bounded_shared_batch_lbfgs_pilot(
     history: int = 8,
     freeze_indices: Sequence[int] | None = None,
 ) -> np.ndarray:
-    """Coordinate-bounded monotone shared-batch L-BFGS mode pilot for uncentered mini-batch targets.
+    """Adaptive trust-region shared-batch L-BFGS mode pilot for uncentered mini-batch targets.
 
-    Caps each step to ``|Delta q_i| <= 2.0`` so logit/exp GLM links cannot overflow while
-    still traversing ``|q_*| > 80`` uncentered regression shifts, stopping early once converged.
+    Starts at ``|Delta q_i| <= 2.0`` so logit/exp GLM links cannot overflow on initial steps, then
+    dynamically expands the trust-region radius up to ``2e5`` on consistent accepted directions so
+    unscaled regression shifts (``|q_*| > 1e4``) and collinear valleys converge in ~20-35 steps.
     """
     d = target.dimension
     q = np.asarray(x0, dtype=np.float64).reshape(d).copy()
@@ -1374,8 +2329,23 @@ def _bounded_shared_batch_lbfgs_pilot(
     y_hist: list[np.ndarray] = []
     rho_hist: list[float] = []
     small_streak = 0
+    trust_vec = np.full(d, 2.0, dtype=np.float64)
 
-    _, s0 = target.eval_batch(q, batch_idx=_draw_shared_batch_idx(target, rng), rng=rng)
+    use_fixed_chunks = not target.streaming and target.num_obs is not None
+    pilot_chunks: np.ndarray | None = None
+    if use_fixed_chunks:
+        assert target.num_obs is not None
+        n_full_p = max(1, target.num_obs // target.batch_size)
+        k_pilot = min(3, n_full_p)
+        perm_p = rng.permutation(target.num_obs)
+        pilot_chunks = perm_p[: k_pilot * target.batch_size].reshape(k_pilot, target.batch_size)
+
+    def _eval_pilot(q_vec: np.ndarray, b_single: np.ndarray | None) -> tuple[float | None, np.ndarray]:
+        if pilot_chunks is not None:
+            return _eval_subsample_chunks(target, q_vec, pilot_chunks)
+        return target.eval_batch(q_vec, batch_idx=b_single, rng=rng)
+
+    lp_curr, s0 = _eval_pilot(q, _draw_shared_batch_idx(target, rng) if pilot_chunks is None else None)
     if not np.all(np.isfinite(s0)):
         return q
     if frz is not None and len(frz) > 0:
@@ -1383,56 +2353,98 @@ def _bounded_shared_batch_lbfgs_pilot(
         s0[frz] = 0.0
     g0 = -s0
     gn = float(np.linalg.norm(g0))
-    step = np.clip(-0.15 * g0 / max(gn, 1.0), -1.0, 1.0)
+    step = np.clip(-0.20 * g0 / max(gn, 1.0), -1.0, 1.0)
     diag_h = np.maximum(np.abs(g0), 1.0)
+    s_curr = s0
 
     for step_idx in range(max_steps):
-        b_idx = _draw_shared_batch_idx(target, rng)
-        lp_old, s_old = target.eval_batch(q, batch_idx=b_idx, rng=rng)
-        if not np.all(np.isfinite(s_old)):
-            break
-        if frz is not None and len(frz) > 0:
-            s_old = s_old.copy()
-            s_old[frz] = 0.0
+        if pilot_chunks is not None and step_idx == (max_steps // 2):
+            assert target.num_obs is not None
+            n_full_p = max(1, target.num_obs // target.batch_size)
+            k_pilot = min(3, n_full_p)
+            perm_p = rng.permutation(target.num_obs)
+            pilot_chunks = perm_p[: k_pilot * target.batch_size].reshape(k_pilot, target.batch_size)
+            lp_curr, s_curr = _eval_pilot(q, None)
+            if not np.all(np.isfinite(s_curr)):
+                break
+            if frz is not None and len(frz) > 0:
+                s_curr = s_curr.copy()
+                s_curr[frz] = 0.0
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
+
+        if pilot_chunks is None:
+            b_idx = _draw_shared_batch_idx(target, rng)
+            lp_old, s_old = target.eval_batch(q, batch_idx=b_idx, rng=rng)
+            if not np.all(np.isfinite(s_old)):
+                break
+            if frz is not None and len(frz) > 0:
+                s_old = s_old.copy()
+                s_old[frz] = 0.0
+        else:
+            b_idx = None
+            lp_old, s_old = lp_curr, s_curr
 
         if float(np.dot(s_old, step)) <= 0.0:
             step = np.clip(
-                0.15 * s_old / (np.maximum(diag_h, 1.0) + float(np.linalg.norm(s_old)) * 0.1),
-                -1.5,
-                1.5,
+                0.20 * s_old / (np.maximum(diag_h, 1e-4) + float(np.linalg.norm(s_old)) * 0.05),
+                -trust_vec,
+                trust_vec,
             )
 
         accepted = False
+        accepted_bt = 0
         q_cand = q
+        lp_new = lp_old
         s_new = s_old
-        cur_step = np.clip(step, -2.0, 2.0)
+        cur_step = np.clip(step, -trust_vec, trust_vec)
         if frz is not None and len(frz) > 0:
             cur_step[frz] = 0.0
-        for _bt in range(5):
+        for _bt in range(6):
             q_try = q + cur_step
-            lp_try, s_try = target.eval_batch(q_try, batch_idx=b_idx, rng=rng)
+            lp_try, s_try = _eval_pilot(q_try, b_idx)
             if np.all(np.isfinite(s_try)):
                 if frz is not None and len(frz) > 0:
                     s_try = s_try.copy()
                     s_try[frz] = 0.0
                 if lp_old is not None and lp_try is not None:
-                    ok_step = bool(np.isfinite(lp_try) and lp_try >= lp_old)
+                    overshot_coord = bool(np.any((np.abs(cur_step) > 2.5) & ((s_try * cur_step) < -0.5)))
+                    ok_step = bool(
+                        math.isfinite(lp_old)
+                        and math.isfinite(lp_try)
+                        and lp_try >= lp_old - 1e-9
+                        and not overshot_coord
+                    )
                 else:
                     phi0 = float(np.dot(s_old, cur_step))
                     phi1 = float(np.dot(s_try, cur_step))
                     ok_step = phi0 > 0.0 and phi1 >= -0.5 * phi0
                 if ok_step:
                     q_cand = q_try
+                    lp_new = lp_try
                     s_new = s_try
                     accepted = True
+                    accepted_bt = _bt
                     break
             cur_step *= 0.35
 
         if not accepted:
+            trust_vec = np.maximum(1.5, 0.5 * trust_vec)
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
             continue
 
         sk = q_cand - q
-        if step_idx >= 10 and float(np.max(np.abs(sk))) < 0.02:
+        if accepted_bt == 0:
+            hit_cap = np.abs(sk) >= 0.75 * trust_vec
+            trust_vec = np.where(hit_cap, np.minimum(2.4 * trust_vec, 2e5), trust_vec)
+        elif accepted_bt >= 2:
+            trust_vec = np.maximum(1.5, 0.6 * trust_vec)
+
+        rel_move = float(np.max(np.abs(sk) / np.maximum(1.0, np.abs(q_cand))))
+        if step_idx >= 8 and rel_move < 0.004:
             small_streak += 1
             if small_streak >= 2:
                 q = q_cand
@@ -1441,7 +2453,7 @@ def _bounded_shared_batch_lbfgs_pilot(
             small_streak = 0
         yk = (-s_new) - (-s_old)
         sy = float(np.dot(sk, yk))
-        if sy > 1e-9 * float(np.dot(sk, sk)):
+        if sy > 1e-11 * float(np.dot(sk, sk)):
             s_hist.append(sk)
             y_hist.append(yk)
             rho_hist.append(1.0 / sy)
@@ -1449,12 +2461,14 @@ def _bounded_shared_batch_lbfgs_pilot(
                 s_hist.pop(0)
                 y_hist.pop(0)
                 rho_hist.pop(0)
-            sec_d = np.abs(yk) / (np.abs(sk) + 1e-6)
-            vd = (np.abs(sk) > 1e-4) & (sec_d > 1e-4)
+            sec_d = np.abs(yk) / (np.abs(sk) + 1e-8)
+            vd = (np.abs(sk) > 1e-6) & (sec_d > 1e-9)
             if np.any(vd):
-                diag_h[vd] = 0.7 * diag_h[vd] + 0.3 * np.clip(sec_d[vd], 1e-3, 1e8)
+                diag_h[vd] = 0.6 * diag_h[vd] + 0.4 * np.clip(sec_d[vd], 1e-8, 1e9)
 
         q = q_cand
+        lp_curr = lp_new
+        s_curr = s_new
         q_dir = (-s_new).copy()
         alphas: list[float] = []
         for s_i, y_i, r_i in zip(reversed(s_hist), reversed(y_hist), reversed(rho_hist)):
@@ -1464,18 +2478,18 @@ def _bounded_shared_batch_lbfgs_pilot(
         if s_hist:
             gk = float(
                 np.clip(
-                    np.dot(s_hist[-1], y_hist[-1]) / max(float(np.dot(y_hist[-1], y_hist[-1])), 1e-12),
-                    1e-5,
-                    25.0,
+                    np.dot(s_hist[-1], y_hist[-1]) / max(float(np.dot(y_hist[-1], y_hist[-1])), 1e-18),
+                    1e-8,
+                    1e9,
                 )
             )
             r_dir = gk * q_dir
         else:
-            r_dir = q_dir / np.maximum(diag_h, 1e-2)
+            r_dir = q_dir / np.maximum(diag_h, 1e-6)
         for s_i, y_i, r_i, a_i in zip(s_hist, y_hist, rho_hist, reversed(alphas)):
             b_i = r_i * float(np.dot(y_i, r_dir))
             r_dir = r_dir + s_i * (a_i - b_i)
-        step = np.clip(-0.75 * r_dir, -2.0, 2.0)
+        step = np.clip(-0.90 * r_dir, -trust_vec, trust_vec)
 
     return q
 
@@ -1519,8 +2533,16 @@ def _control_variate_psis_audit(
         return lw_cv, sm_lw, p_diag
 
     steps_per_ep = max(1.0, float(work_mb.num_obs) / float(work_mb.batch_size))
-    k_cv = min(6, max(3, int(steps_per_ep // 4)))
-    cv_idx = np.vstack([_draw_shared_batch_idx(work_mb, rng) for _ in range(k_cv)])
+    n_full_chunks = max(1, work_mb.num_obs // work_mb.batch_size)
+    if work_mb._supports_batched is True or work_mb._batched_fn is not None:
+        k_cv = min(6, n_full_chunks, max(4, int(steps_per_ep // 4)))
+    else:
+        k_cv = min(4, n_full_chunks, max(2, int(steps_per_ep // 6)))
+    if k_cv * work_mb.batch_size <= work_mb.num_obs:
+        perm_cv = rng.permutation(work_mb.num_obs)
+        cv_idx = perm_cv[: k_cv * work_mb.batch_size].reshape(k_cv, work_mb.batch_size)
+    else:
+        cv_idx = np.vstack([_draw_shared_batch_idx(work_mb, rng) for _ in range(k_cv)])
     lpb_mean, gb_mean = _eval_subsample_chunks(work_mb, m_xi, cv_idx)
     if lpb_mean is None or not math.isfinite(lpb_mean) or not np.all(np.isfinite(gb_mean)):
         return None
@@ -1595,11 +2617,16 @@ def fit_minibatch_vi(
 ):
     """Fit scalable standalone VI on a ``MiniBatchTarget`` without MCMC."""
     from .sampler import _seed64, latent_mixture_draw, latent_mixture_logpdf
-    from .vi import VariationalResult, _systematic_sir
+    from .vi import (
+        VariationalResult,
+        _qmc_antithetic_mixture_draw,
+        _qmc_antithetic_standard_normal,
+        _systematic_sir,
+    )
 
     t0 = time.perf_counter()
-    if method not in ("auto", "svrg", "waives"):
-        raise ValueError("method must be 'auto', 'svrg', or 'waives'")
+    if method not in ("auto", "svrg", "waives", "iw_waives"):
+        raise ValueError("method must be 'auto', 'svrg', 'waives', or 'iw_waives'")
     if optimizer not in ("stable_adamw", "adamw", "adam", "slbfgs_adamw"):
         raise ValueError("optimizer must be 'stable_adamw', 'adamw', 'adam', or 'slbfgs_adamw'")
     if transport not in ("auto", "affine", "none", "woodbury", "blowup", "sr"):
@@ -1626,7 +2653,12 @@ def fit_minibatch_vi(
 
     resolved_method = method
     if resolved_method == "auto":
-        resolved_method = "waives" if target.streaming else "svrg"
+        if target.streaming:
+            resolved_method = "iw_waives" if transport == "sr" else "waives"
+        else:
+            resolved_method = "svrg"
+    elif resolved_method == "waives" and transport == "sr":
+        resolved_method = "iw_waives"
     elif resolved_method == "svrg" and target.streaming:
         raise ValueError("method='svrg' requires an indexed MiniBatchTarget (streaming=False)")
 
@@ -1666,7 +2698,8 @@ def fit_minibatch_vi(
             max_small_candidates=24,
         )
         max_child_block = max((len(cand_bidx[b]) for b in cand_large), default=0)
-        density_ok = max_child_block >= 5 and (
+        min_req_block = 5 if transport == "blowup" else 12
+        density_ok = max_child_block >= min_req_block and (
             transport == "blowup"
             or (
                 target.num_obs >= 16 * max_child_block
@@ -1788,7 +2821,7 @@ def fit_minibatch_vi(
         xi_start = xi_init
 
     eff_epochs = float(epochs)
-    if transport == "sr" and resolved_method == "waives":
+    if transport == "sr" and resolved_method in ("waives", "iw_waives"):
         steps_per_ep = (
             max(10.0, float(work_mb.num_obs) / float(work_mb.batch_size))
             if (work_mb.num_obs and work_mb.num_obs > 0)
@@ -1804,6 +2837,17 @@ def fit_minibatch_vi(
             eff_epochs,
             eff_rank,
             fit_rng,
+            optimizer=optimizer,
+            weight_decay=float(weight_decay),
+        )
+    elif resolved_method == "iw_waives":
+        core = _fit_iw_waives_sgd_core(
+            work_mb,
+            xi_start,
+            eff_epochs,
+            eff_rank,
+            fit_rng,
+            chains=chains,
             optimizer=optimizer,
             weight_decay=float(weight_decay),
         )
@@ -1823,17 +2867,20 @@ def fit_minibatch_vi(
     D_diag = core["D_diag"].copy()
     V_dirs = core["V_dirs"]
     psi_mults = core["psi_mults"]
-    if has_blowup:
+    if has_blowup and (V_dirs.size == 0 or d > 24):
         # Rao-Blackwellized children xi_ch are standardized by sqrt(w0 + sum c_p exp(alpha v_p))
-        # to unit conditional precision; shrink noisy mini-batch diagonal estimates toward 1.0
-        # so single under-dispersed child coordinates cannot inflate importance-weight tails.
+        # to unit conditional precision; shrink noisy high-d mini-batch diagonal estimates toward 1.0
+        # without corrupting coupled full-rank d <= 24 Hessian factorizations.
         ch_arr = np.asarray(spec["children"], dtype=np.int64)
         D_diag[ch_arr] = np.clip(0.25 * D_diag[ch_arr] + 0.75, 0.88, 1.30)
     marg_scales_xi, cond_scales_xi = _low_rank_scales(D_diag, V_dirs, psi_mults)
 
-    # Generate latent draws & map forward in O(draws * d * r)
-    draw_rng = np.random.default_rng(_seed64(draw_seq))
-    z_prop = latent_mixture_draw(draw_rng, draws, d)
+    # Generate Sobol QMC antithetic latent draws in SR mode (or IID draws when exact prefix psis_draws < draws is used)
+    if transport == "sr":
+        z_prop = _qmc_antithetic_mixture_draw(_seed64(draw_seq), draws, d)
+    else:
+        draw_rng = np.random.default_rng(_seed64(draw_seq))
+        z_prop = latent_mixture_draw(draw_rng, draws, d)
     logdet_B = float(np.sum(np.log(np.maximum(D_diag, 1e-12)))) + (
         float(np.sum(np.log(np.maximum(psi_mults, 1e-12)))) if len(psi_mults) > 0 else 0.0
     )
@@ -1874,7 +2921,9 @@ def fit_minibatch_vi(
     )
 
     if use_cv_psis:
-        m_pool = min(int(psis_draws) if psis_draws >= 25 else max(1024, min(draws, 2048)), draws)
+        is_vec_mb = bool(work_mb._supports_batched is True or work_mb._batched_fn is not None)
+        default_pool = min(draws, 1536) if is_vec_mb else min(draws, 512)
+        m_pool = min(int(psis_draws) if psis_draws >= 25 else default_pool, draws)
         if m_pool >= 25:
             psis_rng = np.random.default_rng(_seed64(psis_seq))
             cv_res = _control_variate_psis_audit(
@@ -1889,6 +2938,7 @@ def fit_minibatch_vi(
                 lw_cv, sm_lw, p_diag = cv_res
                 k_cv_hat = float(p_diag.get("k_hat", float("inf")))
                 ess_cv = float(p_diag.get("ess", 0.0))
+                ef_cv = float(p_diag.get("ess_fraction", 0.0))
                 if has_blowup and transport == "sr" and (not np.isfinite(k_cv_hat) or k_cv_hat > 0.85):
                     from .blowup import _trimmed_elbo
 
@@ -1936,14 +2986,30 @@ def fit_minibatch_vi(
                 raw_lw[:m_pool] = lw_cv
                 if m_pool == draws:
                     prop_log_weights = sm_lw
-                if bool(p_diag.get("valid", False)) and np.isfinite(k_cv_hat) and k_cv_hat <= 0.70 and ess_cv >= 10.0:
-                    sir_rng = np.random.default_rng(_seed64(sir_seq))
-                    sir_draws = _systematic_sir(sir_rng, q_prop[:m_pool], sm_lw, draws)
+                sir_s64 = _seed64(sir_seq)
+                sir_rng = np.random.default_rng(sir_s64)
+                can_trust_sub_sir = bool(
+                    m_pool == draws
+                    or (has_blowup and ess_cv >= 80.0)
+                    or (is_vec_mb and m_pool >= 1024 and ess_cv >= 300.0)
+                )
+                if (
+                    can_trust_sub_sir
+                    and bool(p_diag.get("valid", False))
+                    and np.isfinite(k_cv_hat)
+                    and 0.25 < k_cv_hat <= 0.70
+                    and ess_cv >= 24.0
+                ):
+                    if ess_cv < min(150.0, 0.35 * float(m_pool)):
+                        w_t, _, _, _ = _temper_iw_log_weights(lw_cv, min_neff=min(150.0, 0.35 * float(m_pool)))
+                        lw_t = np.where(w_t > 0.0, np.log(np.maximum(w_t, 1e-300)), -np.inf)
+                        sir_draws = _systematic_sir(sir_rng, q_prop[:m_pool], lw_t, draws)
+                    else:
+                        sir_draws = _systematic_sir(sir_rng, q_prop[:m_pool], sm_lw, draws)
                 else:
-                    # Unresampled Student-t(df=5) proposal tails have infinite MGF under exp()
-                    # transforms; emit finite-MGF Gaussian variational chart draws when SIR is rejected.
-                    sir_rng = np.random.default_rng(_seed64(sir_seq))
-                    z_gauss = sir_rng.standard_normal((draws, d))
+                    # Emit full-resolution QMC antithetic variational chart draws (incorporating IW-WAIVES's
+                    # importance-weighted tail covariance and skewness shift without 2-chunk CV resampling noise).
+                    z_gauss = _qmc_antithetic_standard_normal(sir_s64 ^ 0x434852544D42, draws, d)
                     xi_gauss = m_xi[None, :] + _apply_low_rank_basis(D_diag, V_dirs, psi_mults, z_gauss)
                     sir_draws = pb_helper.forward_map(xi_gauss)[0] if (has_blowup and pb_helper is not None) else xi_gauss
     elif can_exact_psis:
@@ -2029,13 +3095,17 @@ def fit_minibatch_vi(
     }
     if blowup_diag is not None:
         diagnostics["multiparent_blowup"] = blowup_diag
-    if resolved_method == "waives":
+    if resolved_method in ("waives", "iw_waives"):
         diagnostics["cragg_donald_f"] = core["cragg_donald_f"]
         diagnostics["waives_nlags"] = core["waives_nlags"]
         diagnostics["waives_windows"] = core["waives_windows"]
         diagnostics["waives_chains"] = core["waives_chains"]
         diagnostics["waives_steps_per_chain"] = core["waives_steps_per_chain"]
         diagnostics["vectorized_batches"] = core["vectorized_batches"]
+        if "iw_neff" in core:
+            diagnostics["iw_neff"] = core["iw_neff"]
+            diagnostics["iw_temper_beta"] = core["iw_temper_beta"]
+            diagnostics["iw_lag_k_hat"] = core["iw_lag_k_hat"]
     else:
         diagnostics["fold1_pairs"] = core["fold1_pairs"]
         diagnostics["fold2_pairs"] = core["fold2_pairs"]

@@ -2844,7 +2844,7 @@ inline std::vector<LocalizedStart> localize_multiscout_lbfgs_batch(
 
       if (!accepted && !sc.finished) {
         ++sc.trial;
-        if (sc.trial >= 45) {
+        if (sc.trial >= 32) {
           handle_ls_exhausted(sc);
         } else {
           for (std::size_t j = 0; j < d; ++j) {
@@ -3302,7 +3302,8 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
 
   stein_detail::BudgetBatchTarget work(target, std::max<std::size_t>(512, options.fit_budget));
   const std::size_t lbfgs_ls_cap =
-      std::min<std::size_t>(3800, std::max<std::size_t>(512, (options.fit_budget * 7) / 20));
+      std::min<std::size_t>((d >= 256) ? 1800 : 3000,
+                            std::max<std::size_t>(512, (options.fit_budget * 7) / 20));
 
   // 1. Multi-chart parallel scouts + cone-pole guard + spectral-floored batch HVP curvature.
   auto loc_basins = stein_detail::localize_multiscout_lbfgs_batch(
@@ -3863,8 +3864,9 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
     t_opts.tau = options.tau;
     t_opts.enable_hierarchical = options.enable_hierarchical;
 
-    if (!analysis.parents.empty() && !analysis.fibers.empty()) {
-      // Two-Chart Projective Blow-Up + Parent Normal-Crossing SAS Warp.
+    if (!analysis.parents.empty() && !analysis.fibers.empty() && d <= 128) {
+      // Two-Chart Projective Blow-Up + Parent Normal-Crossing SAS Warp (d <= 128; high-d block funnels
+      // are resolved deterministically in O(1) batched 3-point probes by MultiParentPulledBackTarget).
       fitted_rank = analysis.parents.size();
       std::vector<bool> is_parent(d, false);
       for (auto idx : analysis.parents) is_parent[idx] = true;
@@ -3872,12 +3874,9 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
       TransportFitOptions pb_opts = t_opts;
       const std::size_t m_fib = analysis.fibers.size();
       pb_opts.history = std::max<std::size_t>(t_opts.history, 16);
-      pb_opts.steps = std::max<std::size_t>(t_opts.steps, (m_fib >= 48) ? 4 : 5);
-      pb_opts.iterations_per_step = std::max<std::size_t>(t_opts.iterations_per_step, (m_fib >= 48) ? 28 : 38);
-      pb_opts.objective_pairs =
-          (m_fib >= 48 && work.available(2 * 36 * 120))
-              ? std::max<std::size_t>(36, t_opts.objective_pairs)
-              : std::max<std::size_t>(24, t_opts.objective_pairs);
+      pb_opts.steps = std::min<std::size_t>(std::max<std::size_t>(t_opts.steps, 3), 4);
+      pb_opts.iterations_per_step = (m_fib >= 48) ? 20 : 26;
+      pb_opts.objective_pairs = std::max<std::size_t>(24, t_opts.objective_pairs);
       pb_opts.tau = std::max(t_opts.tau, 0.85);
       const double loc_ridge =
           (m_fib >= 32)
@@ -3907,7 +3906,7 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
       out.transport_iterations = fit_tracker.iterations;
       out.termination_reason = fit_tracker.termination_reason;
     } else if (!analysis.residual_directions.empty() &&
-               !(d >= 64 && curr_val.log_ratio_sd > 1.40)) {
+               !(d >= 80 && curr_val.log_ratio_sd > 1.40)) {
       fitted_rank = analysis.residual_directions.size();
       Vec values(transport_detail::parameter_count(fitted_rank), 0.0);
       fit_tracker.termination_reason = "maximum_outer_steps";
@@ -3930,18 +3929,21 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
       out.termination_reason = fit_tracker.termination_reason;
 
       // Also fit an O(d) Normal-Crossing SAS marginal warp candidate when skewness/wall residuals
-      // are noticeable (d <= 48), allowing RLCT Log-Generalized-Gamma marginals to beat or compose
-      // with triangular low-rank coupling.
-      const std::size_t nc_obj_pairs = std::max<std::size_t>(24, t_opts.objective_pairs);
-      if (!out.fitting_budget_exhausted && d <= 48 && curr_val.score_residual_rms > 0.12 &&
-          work.available(2 * nc_obj_pairs * 40)) {
+      // are noticeable (d <= 80), allowing RLCT Log-Generalized-Gamma / half-Cauchy marginals to
+      // beat or compose with triangular low-rank coupling.
+      const std::size_t nc_obj_pairs =
+          (d <= 48) ? std::max<std::size_t>(24, t_opts.objective_pairs)
+                    : std::max<std::size_t>(20, t_opts.objective_pairs);
+      const std::size_t nc_need = (d <= 48) ? 32 : 22;
+      if (!out.fitting_budget_exhausted && d <= 80 && curr_val.score_residual_rms > 0.12 &&
+          work.available(2 * nc_obj_pairs * nc_need)) {
         auto init_nc = transport_detail::identity_normal_crossing_parameters(d);
         if (analysis.coord_skew_init.size() == d) init_nc.sas_skew = analysis.coord_skew_init;
         Vec nc_vals = transport_detail::pack_normal_crossing(init_nc);
         TransportFit nc_tracker;
         TransportFitOptions nc_opts = t_opts;
-        nc_opts.steps = 4;
-        nc_opts.iterations_per_step = 28;
+        nc_opts.steps = (d <= 48) ? 3 : 2;
+        nc_opts.iterations_per_step = (d <= 48) ? 24 : 18;
         nc_opts.history = 12;
         try {
           transport_detail::run_proximal_lbfgs(
@@ -3956,18 +3958,18 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
           out.fitting_budget_exhausted = true;
         } catch (const NumericalError&) {}
       }
-    } else if (!analysis.residual_directions.empty()) {
-      out.termination_reason = "shared_coupling_skipped_high_dim";
-    } else if (d <= 48 && curr_val.score_residual_rms > 0.12 &&
-               work.available(2 * std::max<std::size_t>(24, t_opts.objective_pairs) * 40)) {
-      const std::size_t nc_obj_pairs = std::max<std::size_t>(24, t_opts.objective_pairs);
+    } else if (d <= 80 && curr_val.score_residual_rms > 0.12 &&
+               work.available(2 * std::max<std::size_t>(20, t_opts.objective_pairs) * 24)) {
+      const std::size_t nc_obj_pairs =
+          (d <= 48) ? std::max<std::size_t>(24, t_opts.objective_pairs)
+                    : std::max<std::size_t>(20, t_opts.objective_pairs);
       auto init_nc = transport_detail::identity_normal_crossing_parameters(d);
       if (analysis.coord_skew_init.size() == d) init_nc.sas_skew = analysis.coord_skew_init;
       Vec nc_vals = transport_detail::pack_normal_crossing(init_nc);
       TransportFit nc_tracker;
       TransportFitOptions nc_opts = t_opts;
-      nc_opts.steps = 4;
-      nc_opts.iterations_per_step = 28;
+      nc_opts.steps = (d <= 48) ? 3 : 2;
+      nc_opts.iterations_per_step = (d <= 48) ? 24 : 18;
       nc_opts.history = 12;
       try {
         transport_detail::run_proximal_lbfgs(
@@ -3988,6 +3990,8 @@ inline SteinViResult fit_stein_vi(const BatchTarget& target, const Vec& initial,
       } catch (const NumericalError&) {
         out.termination_reason = "no_nonlinear_directions";
       }
+    } else if (!analysis.residual_directions.empty()) {
+      out.termination_reason = "shared_coupling_skipped_high_dim";
     } else {
       out.termination_reason = "no_nonlinear_directions";
     }

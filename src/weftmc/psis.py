@@ -168,7 +168,7 @@ def psis_diagnostics(log_ratios: np.ndarray) -> dict:
     if abs(k_hat) < 1e-8:
         smoothed_tail = cutoff - sigma_hat * np.log1p(-probs)
     else:
-        smoothed_tail = cutoff + sigma_hat * np.expm1(-k_hat * np.log1p(-probs)) / k_hat
+        smoothed_tail = cutoff + sigma_hat * np.expm1(np.minimum(-k_hat * np.log1p(-probs), 500.0)) / k_hat
     max_ratio = float(tail_ratios[-1])
     smoothed_tail = np.minimum(np.maximum(smoothed_tail, cutoff), max_ratio)
 
@@ -224,7 +224,7 @@ def psis_smooth_weights(log_ratios: np.ndarray) -> tuple[np.ndarray, dict]:
     if abs(k_hat) < 1e-8:
         smoothed_tail = cutoff - sigma_hat * np.log1p(-probs)
     else:
-        smoothed_tail = cutoff + sigma_hat * np.expm1(-k_hat * np.log1p(-probs)) / k_hat
+        smoothed_tail = cutoff + sigma_hat * np.expm1(np.minimum(-k_hat * np.log1p(-probs), 500.0)) / k_hat
     smoothed_tail = np.minimum(np.maximum(smoothed_tail, cutoff), float(tail_ratios[-1]))
 
     smoothed_sorted = sorted_lw.copy()

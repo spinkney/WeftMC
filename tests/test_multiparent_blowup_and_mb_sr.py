@@ -621,6 +621,159 @@ class TestMultiParentBlowupAndMiniBatchSR(unittest.TestCase):
         self.assertLess(ref_rmse_z, 0.12)
         self.assertLess(ref_se_mae, 10.0)
 
+    def test_iw_waives_debiases_skewed_heavy_tailed_and_heteroskedastic_minibatch(self):
+        from scipy.special import digamma
+
+        rng = np.random.default_rng(2026)
+        N, d, B = 2000, 30, 100
+        noise_scale_obs = np.linspace(0.5, 6.0, d)
+        E_obs = rng.standard_normal((N, d)) * noise_scale_obs[None, :]
+        E_obs -= E_obs.mean(axis=0, keepdims=True)
+
+        # 1) Correlated rank-4 Gaussian with heteroskedastic mini-batch score noise (Sigma_SG != P)
+        true_mu_g = rng.uniform(-1.5, 1.5, size=d)
+        true_sd_g = np.exp(np.linspace(-0.8, 0.8, d))
+        U_orth, _ = np.linalg.qr(rng.standard_normal((d, 4)))
+        Sigma_g = (
+            np.diag(true_sd_g**2)
+            + (true_sd_g[:, None] * U_orth)
+            @ np.diag([4.0, 2.5, 1.5, 1.0])
+            @ (true_sd_g[:, None] * U_orth).T
+        )
+        P_g = np.linalg.inv(Sigma_g)
+        true_marg_sd_g = np.sqrt(np.diag(Sigma_g))
+
+        def mb_gauss(x: np.ndarray, idx: np.ndarray) -> tuple[float, np.ndarray]:
+            diff = x - true_mu_g
+            lp_exact = -0.5 * float(diff @ (P_g @ diff))
+            s_exact = -(P_g @ diff)
+            e_mean = E_obs[idx].mean(axis=0) * (N / max(len(idx), 1)) * 0.05
+            return lp_exact + float(diff @ e_mean), s_exact + e_mean
+
+        t_g = MiniBatchTarget(mb_gauss, dimension=d, num_obs=N, batch_size=B)
+        res_w_g = fit_vi(t_g, method="waives", chains=8, epochs=12.0, rank=8, seed=42)
+        res_iw_g = fit_vi(t_g, method="iw_waives", chains=8, epochs=12.0, rank=8, seed=42)
+
+        self.assertEqual(res_iw_g.diagnostics["fitter"], "minibatch_iw_waives_iv")
+        self.assertGreater(res_iw_g.diagnostics["cragg_donald_f"], 25.0)
+        z_iw_g = float(np.sqrt(np.mean(((res_iw_g.mean - true_mu_g) / true_marg_sd_g) ** 2)))
+        sd_w_g = float(np.mean(np.abs(res_w_g.marginal_scales - true_marg_sd_g) / true_marg_sd_g))
+        sd_iw_g = float(np.mean(np.abs(res_iw_g.marginal_scales - true_marg_sd_g) / true_marg_sd_g))
+        self.assertLess(z_iw_g, 0.08)
+        self.assertLess(sd_iw_g, 0.10)
+        self.assertLess(sd_iw_g, sd_w_g)
+
+        # 2) Skewed Log-Gamma(2, 2) + Heavy-Tailed Student-t_4 + Gaussian with Sigma_SG != P
+        true_mu_sh = np.zeros(d)
+        true_sd_sh = np.zeros(d)
+        true_mu_sh[:10] = float(digamma(2.0) - np.log(2.0))
+        true_sd_sh[:10] = float(np.sqrt((np.pi**2 / 6.0) - 1.0))
+        true_mu_sh[10:20] = 1.0
+        true_sd_sh[10:20] = float(1.4 * np.sqrt(2.0))
+        true_mu_sh[20:] = -0.5
+        true_sd_sh[20:] = 0.7
+
+        def mb_skew_heavy(x: np.ndarray, idx: np.ndarray) -> tuple[float, np.ndarray]:
+            lp = 0.0
+            g = np.zeros(d)
+            x0 = np.clip(x[:10], -15.0, 15.0)
+            lp += float(np.sum(2.0 * x0 - 2.0 * np.exp(x0)))
+            g[:10] = 2.0 - 2.0 * np.exp(x0)
+            u = (x[10:20] - 1.0) / 1.4
+            lp += float(np.sum(-2.5 * np.log1p((u * u) / 4.0)))
+            g[10:20] = -(5.0 * u) / (1.4 * (4.0 + u * u))
+            ug = (x[20:] + 0.5) / 0.7
+            lp += float(-0.5 * np.sum(ug * ug))
+            g[20:] = -ug / 0.7
+            e_mean = E_obs[idx].mean(axis=0) * (N / max(len(idx), 1)) * 0.08
+            return lp + float(x @ e_mean), g + e_mean
+
+        t_sh = MiniBatchTarget(mb_skew_heavy, dimension=d, num_obs=N, batch_size=B)
+        res_w = fit_vi(t_sh, method="waives", chains=8, epochs=12.0, rank=8, seed=42)
+        res_iw = fit_vi(t_sh, method="iw_waives", chains=8, epochs=12.0, rank=8, seed=42)
+        res_sr_iw = fit_sr_vi(t_sh, method="waives", chains=8, epochs=12.0, rank=8, seed=42)
+
+        self.assertEqual(res_sr_iw.diagnostics["method"], "iw_waives")
+        z_w = float(np.sqrt(np.mean(((res_w.mean - true_mu_sh) / true_sd_sh) ** 2)))
+        z_iw = float(np.sqrt(np.mean(((res_iw.mean - true_mu_sh) / true_sd_sh) ** 2)))
+        z_sr_iw = float(np.sqrt(np.mean(((np.mean(res_sr_iw.draws, axis=0) - true_mu_sh) / true_sd_sh) ** 2)))
+        sd_w = float(np.mean(np.abs(res_w.marginal_scales - true_sd_sh) / true_sd_sh))
+        sd_iw = float(np.mean(np.abs(res_iw.marginal_scales - true_sd_sh) / true_sd_sh))
+        sd_sr_iw = float(np.mean(np.abs(np.std(res_sr_iw.draws, axis=0, ddof=1) - true_sd_sh) / true_sd_sh))
+
+        self.assertLess(z_iw, z_w)
+        self.assertLess(sd_iw, sd_w)
+        self.assertLess(z_sr_iw, 0.11)
+        self.assertLess(sd_sr_iw, 0.16)
+        self.assertLess(float(np.mean(res_iw.mean[:10])), -0.08)
+        self.assertGreater(float(np.mean(res_iw.marginal_scales[10:20])), 1.30)
+
+        # 3) Pure streaming mode (no full-dataset passes)
+        def stream_fn(x: np.ndarray, stream_rng: np.random.Generator) -> tuple[float, np.ndarray]:
+            idx = stream_rng.integers(0, N, size=B)
+            return mb_skew_heavy(x, idx)
+
+        t_stream = MiniBatchTarget(stream_fn, dimension=d, batch_size=B, streaming=True)
+        res_st_iw = fit_vi(t_stream, method="iw_waives", chains=8, epochs=12.0, rank=8, seed=42)
+        self.assertEqual(res_st_iw.diagnostics["full_pass_calls"], 0)
+        self.assertLess(float(np.mean(res_st_iw.mean[:10])), -0.15)
+        self.assertGreater(float(np.mean(res_st_iw.marginal_scales[10:20])), 1.45)
+
+    def test_domain_exception_resilience_collinear_unscaled_mb_and_high_d_sir_guard(self):
+        # 1) Unscaled intercept (|beta_0| ~ 25,000) + collinear covariate + domain RuntimeError on log_sigma < -15
+        rng = np.random.default_rng(202612)
+        N = 600
+        height = rng.normal(loc=66.0, scale=3.8, size=N)
+        X = np.column_stack([np.ones(N), height])
+        beta_true = np.array([-25000.0, 620.0])
+        sigma_true = 1200.0
+        y = X @ beta_true + sigma_true * rng.normal(size=N)
+
+        def mb_unscaled(q: np.ndarray, idx: np.ndarray) -> tuple[float, np.ndarray]:
+            log_sig = float(q[2])
+            if log_sig < -12.0 or log_sig > 25.0:
+                raise RuntimeError("normal_lpdf: Scale parameter out of float domain")
+            sig = math.exp(log_sig)
+            inv_s2 = 1.0 / (sig * sig)
+            scale = float(N) / float(len(idx))
+            Xb = X[idx]
+            res = y[idx] - Xb @ q[:2]
+            rss = float(np.sum(res * res))
+            lp = -scale * float(len(idx)) * log_sig - 0.5 * scale * inv_s2 * rss + log_sig
+            g = np.empty(3, dtype=np.float64)
+            g[:2] = scale * inv_s2 * (Xb.T @ res)
+            g[2] = -scale * float(len(idx)) + scale * inv_s2 * rss + 1.0
+            return lp, g
+
+        def full_unscaled(q: np.ndarray) -> tuple[float, np.ndarray]:
+            return mb_unscaled(q, np.arange(N, dtype=np.int64))
+
+        mb_tgt = MiniBatchTarget(
+            mb_unscaled,
+            dimension=3,
+            num_obs=N,
+            batch_size=30,
+            full_logp_grad=full_unscaled,
+        )
+        # Verify explicit boundary call returns (-inf, NaNs) instead of crashing
+        lp_bad, g_bad = mb_tgt.eval_full(np.array([0.0, 0.0, -20.0]))
+        self.assertEqual(lp_bad, -float("inf"))
+        self.assertTrue(np.all(np.isnan(g_bad)))
+
+        res_mb = fit_sr_vi(mb_tgt, draws=2000, epochs=16.0, method="waives", chains=8, seed=911, warn_unreliable=False)
+        # Exact OLS posterior analytical reference for y = X beta + eps
+        XtX_inv = np.linalg.inv(X.T @ X)
+        beta_ols = XtX_inv @ (X.T @ y)
+        s2_hat = float(np.sum((y - X @ beta_ols) ** 2)) / float(N - 2)
+        se_beta = np.sqrt(np.diag(XtX_inv) * s2_hat)
+
+        est_m = np.mean(res_mb.draws, axis=0)
+        est_s = np.std(res_mb.draws, axis=0, ddof=1)
+        z_beta = np.abs(est_m[:2] - beta_ols) / se_beta
+        sd_err_beta = np.abs(est_s[:2] - se_beta) / se_beta
+        self.assertTrue(np.all(z_beta < 0.08), f"z_beta={z_beta}")
+        self.assertTrue(np.all(sd_err_beta < 0.05), f"sd_err_beta={sd_err_beta}")
+
 
 if __name__ == "__main__":
     unittest.main()

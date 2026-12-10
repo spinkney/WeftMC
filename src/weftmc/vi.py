@@ -1163,7 +1163,11 @@ def _fit_latent_nc_proposal(z_pool: np.ndarray, lw_pool: np.ndarray, seed64: int
         k_est = 0.85
 
     # Heavier defensive Student-t base tail only when raw_neff >= 80 and k_hat > 0.50 in low dimension.
-    if d <= 16 and raw_neff >= 80.0 and k_est > 0.50:
+    if d <= 8 and raw_neff >= 80.0 and k_est > 0.55:
+        t_weight = 0.25
+        t_df = 3.0
+        t_scale = 1.30
+    elif d <= 16 and raw_neff >= 80.0 and k_est > 0.50:
         t_weight = 0.22
         t_df = 3.5
         t_scale = 1.25
@@ -1207,7 +1211,7 @@ def _fit_latent_nc_proposal(z_pool: np.ndarray, lw_pool: np.ndarray, seed64: int
     eig_mults: np.ndarray | None = None
 
     allow_rotation = (not high_dim_low_ess) or (raw_neff >= 64.0)
-    max_rank = min(d, 20 if d <= 64 else 32, max(0, int(neff // 8))) if allow_rotation else 0
+    max_rank = min(d, 20 if d <= 80 else 32, max(0, int(neff // 8))) if allow_rotation else 0
 
     if allow_rotation and max_rank > 0:
         if len(u) > 2048:
@@ -1229,7 +1233,7 @@ def _fit_latent_nc_proposal(z_pool: np.ndarray, lw_pool: np.ndarray, seed64: int
             min_em = 0.96 if k_est > 0.40 else 0.25
             eig_mults = np.ascontiguousarray(np.clip(1.02 * np.sqrt(shrunk), min_em, 5.5), dtype=np.float64)
             Q_full = np.ascontiguousarray(evecs, dtype=np.float64)
-        elif d <= 64:
+        elif d <= 80:
             cov = x_w.T @ x_w
             cov = 0.5 * (cov + cov.T)
             evals, evecs = np.linalg.eigh(cov)
@@ -1265,7 +1269,7 @@ def _fit_latent_nc_proposal(z_pool: np.ndarray, lw_pool: np.ndarray, seed64: int
     sas_g = np.zeros(d, dtype=np.float64)
     sas_tau = np.zeros(d, dtype=np.float64)
     sas_mean = np.zeros(d, dtype=np.float64)
-    allow_sas = (raw_neff >= 64.0) and (d <= 64 or raw_neff >= max(160.0, 2.0 * float(d)))
+    allow_sas = (raw_neff >= 64.0) and (d <= 80 or raw_neff >= max(160.0, 2.0 * float(d)))
     if allow_sas:
         if Q_full is not None and eig_mults is not None:
             w_white = (u @ Q_full) / eig_mults[None, :]
@@ -1303,8 +1307,9 @@ def _fit_latent_nc_proposal(z_pool: np.ndarray, lw_pool: np.ndarray, seed64: int
         )
 
         min_tail = 0.96 if k_est > 0.38 else 0.90
-        tail_pos = np.clip(1.0 + gamma * (0.28 * (rms_pos - 1.0) + 0.30 * slope_pos), min_tail, 1.62)
-        tail_neg = np.clip(1.0 + gamma * (0.28 * (rms_neg - 1.0) + 0.30 * slope_neg), min_tail, 1.62)
+        max_tail = 1.75 if (d <= 8 and k_est > 0.55) else 1.62
+        tail_pos = np.clip(1.0 + gamma * (0.28 * (rms_pos - 1.0) + 0.30 * slope_pos), min_tail, max_tail)
+        tail_neg = np.clip(1.0 + gamma * (0.28 * (rms_neg - 1.0) + 0.30 * slope_neg), min_tail, max_tail)
         tail_pos = np.where(np.abs(tail_pos - 1.0) > 0.025, tail_pos, 1.0)
         tail_neg = np.where(np.abs(tail_neg - 1.0) > 0.025, tail_neg, 1.0)
 
@@ -1478,7 +1483,8 @@ def _run_zero_grad_ais_polish(
         return best_q_pool, sm_best, best_lw_pool, best_psis, {"enabled": True, "rounds": len(rounds_records), "history": rounds_records}
 
     # Single-chart latent Split-Tail Normal-Crossing + eigen/low-rank + diagonal AIS with DMIS balance pooling.
-    max_cap_rounds = max(max_rounds, 3 if dim <= 48 else max_rounds)
+    sens_heavy = bool(is_stan and backend.sensitivity_density)
+    max_cap_rounds = max(max_rounds, 3 if (dim <= 64 and not sens_heavy) else max_rounds)
     extra_seeds = ais_seq.spawn(max_cap_rounds * 2 + 2)
     proposals: list[_LatentNCProposal] = [_LatentNCProposal.identity(dim)]
     counts_per_prop: list[int] = [n0]
@@ -1490,22 +1496,19 @@ def _run_zero_grad_ais_polish(
 
     cur_z_pool = z_init
     cur_lw_pool = lw_init
-    last_eval_dt = 0.0
 
     for r_idx in range(max_cap_rounds):
         if r_idx >= max_rounds:
-            # Allow a 3rd cheap round only on fast low-d targets (d <= 48, <50ms/batch) with residual tail mismatch.
+            # Deterministic 3rd round on low/medium-d targets (d <= 64) when residual tail mismatch persists.
             cur_k = float(best_psis.get("k_hat", float("inf")))
-            if not (dim <= 48 and last_eval_dt < 0.050 and 0.35 < cur_k < 1.15):
+            if not (dim <= 64 and 0.35 < cur_k < 1.15):
                 break
 
         s_fit = _seed64(extra_seeds[2 * r_idx])
         s_draw = _seed64(extra_seeds[2 * r_idx + 1])
         prop_r = _fit_latent_nc_proposal(cur_z_pool, cur_lw_pool, s_fit)
         z_r = prop_r.sample(s_draw, batch_draws)
-        t_ev0 = time.perf_counter()
         q_r, lp_r = _evaluate_latent_mt(kernel_lib, backend, is_stan, best_plan, z_r, threads)
-        last_eval_dt = time.perf_counter() - t_ev0
 
         for s_prev in range(len(proposals)):
             log_g_rows[s_prev] = np.concatenate([log_g_rows[s_prev], proposals[s_prev].logpdf(z_r)])
@@ -1571,9 +1574,9 @@ def _run_zero_grad_ais_polish(
         ):
             break
 
-    # Zero-cost undiluted adapted-only DMIS check (dim <= 48, >= 2 adapted rounds => >= 4,096 adapted draws):
-    # Only drop Round 0 when adapted rounds genuinely achieve high ESS (>= 250) and well-controlled tails (k <= 0.45).
-    if dim <= 48 and len(proposals) >= 3:
+    # Zero-cost undiluted adapted-only DMIS check (dim <= 64, >= 2 adapted rounds => >= 4,096 adapted draws):
+    # Drops unadapted Round-0 draws whenever adapted proposals have higher per-draw ESS efficiency or better tails.
+    if dim <= 64 and len(proposals) >= 3:
         q_adapt = np.vstack(q_chunks[1:])
         lp_adapt = np.concatenate(lp_chunks[1:])
         n_adapt = len(q_adapt)
@@ -1590,18 +1593,21 @@ def _run_zero_grad_ais_polish(
         ef_cur = float(best_psis.get("ess_fraction", 0.0))
         if np.isfinite(k_adapt) and ess_adapt >= 250.0 and (
             (k_adapt <= 0.48 and (ess_adapt > best_ess or (k_adapt < k_cur - 0.04 and ess_adapt >= 0.88 * min(best_ess, float(n_adapt)))))
-            or (k_adapt <= 0.55 and k_adapt < k_cur - 0.03 and ef_adapt > ef_cur + 0.08)
-            or (k_cur > 0.68 and k_adapt <= 0.65 and k_adapt < k_cur - 0.06 and ess_adapt >= 600.0)
+            or (ess_adapt >= 600.0 and k_adapt <= max(0.52, k_cur + 0.015) and ef_adapt > ef_cur + 0.025)
+            or (k_adapt <= 0.56 and k_adapt < k_cur - 0.03 and ef_adapt > ef_cur + 0.05)
+            or (k_cur > 0.65 and k_adapt <= 0.65 and k_adapt < k_cur - 0.05 and ess_adapt >= 500.0)
         ):
             best_q_pool = q_adapt
             best_lw_pool = lw_adapt
             best_psis = ps_adapt
             best_ess = ess_adapt
 
-    # Also check undiluted final adapted proposal alone on fast low-d targets if k_hat remains > 0.42:
-    if dim <= 48 and len(proposals) >= 2 and last_eval_dt < 0.050:
+    # Deterministic undiluted final adapted proposal check on low/medium-d targets (d <= 64) when
+    # early rounds diluted the DMIS denominator (either k_hat > 0.36 or ess_fraction < 0.42):
+    if dim <= 64 and len(proposals) >= 2 and not sens_heavy:
         k_cur = float(best_psis.get("k_hat", float("inf")))
-        if k_cur > 0.42:
+        ef_cur = float(best_psis.get("ess_fraction", 0.0))
+        if k_cur > 0.36 or ef_cur < 0.42:
             prop_last = proposals[-1]
             z_last = z_chunks[-1]
             q_last = q_chunks[-1]
@@ -1610,7 +1616,10 @@ def _run_zero_grad_ais_polish(
             _, ps_last1 = psis_smooth_weights(lw_last1)
             k_last1 = float(ps_last1.get("k_hat", float("inf")))
             ef_last1 = float(ps_last1.get("ess_fraction", 0.0))
-            if np.isfinite(k_last1) and k_last1 < k_cur - 0.06 and ef_last1 > 0.30:
+            if np.isfinite(k_last1) and ef_last1 >= 0.14 and (
+                (k_last1 < k_cur - 0.04 and ef_last1 >= max(0.18, ef_cur))
+                or (ef_last1 > ef_cur + 0.08 and k_last1 <= k_cur + 0.03)
+            ):
                 # Top up prop_last with one fresh QMC batch so the undiluted pool has >= 2 * batch_draws (~4,096) draws.
                 s_top = _seed64(extra_seeds[-1])
                 z_top = prop_last.sample(s_top, max(batch_draws, n0 - len(q_last)))
@@ -1622,10 +1631,12 @@ def _run_zero_grad_ais_polish(
                 _, ps_undil = psis_smooth_weights(lw_undil)
                 ess_undil = _psis_total_ess(ps_undil, len(lw_undil), lw_undil)
                 k_undil = float(ps_undil.get("k_hat", float("inf")))
+                ef_undil = float(ps_undil.get("ess_fraction", 0.0))
                 if np.isfinite(k_undil) and (
                     ess_undil > best_ess
-                    or (k_undil < k_cur - 0.05 and ess_undil >= 0.80 * min(best_ess, float(len(q_undil))))
-                    or (k_cur > 0.68 and k_undil <= 0.60 and ess_undil >= max(800.0, 0.35 * float(len(q_undil))))
+                    or (ef_undil > ef_cur + 0.05 and ess_undil >= 400.0 and k_undil <= max(0.52, k_cur + 0.02))
+                    or (k_undil < k_cur - 0.04 and ess_undil >= max(350.0, 0.78 * min(best_ess, float(len(q_undil)))))
+                    or (k_cur > 0.64 and k_undil <= 0.60 and ess_undil >= max(600.0, 0.30 * float(len(q_undil))))
                 ):
                     best_q_pool = q_undil
                     best_lw_pool = lw_undil
@@ -1637,7 +1648,7 @@ def _run_zero_grad_ais_polish(
                             "mode": "latent_nc_undiluted",
                             "draws": len(z_top),
                             "k_hat": k_undil,
-                            "ess_fraction": float(ps_undil.get("ess_fraction", 0.0)),
+                            "ess_fraction": ef_undil,
                             "total_ess": ess_undil,
                             "accepted": True,
                         }
@@ -1695,6 +1706,65 @@ def _find_default_start(backend, is_stan: bool, dim: int, init_seq: np.random.Se
     raise ValueError("Could not find a finite initial point in 300 attempts; pass start=...")
 
 
+def _draw_sir_for_vi(
+    sir_rng: np.random.Generator,
+    sir_s64: int,
+    q_sir_pool: np.ndarray,
+    lw_sir_pool: np.ndarray,
+    raw_lw_sir_pool: np.ndarray,
+    psis_info: Mapping,
+    *,
+    draws: int,
+    dim: int,
+    refine_mode: str,
+    plan: NativePlan,
+    atlas_weights: Sequence[float] | None = None,
+    pb_tgt: object | None = None,
+) -> np.ndarray:
+    """Produce posterior draws via PSIS-SIR, ESS-tempered SIR, or finite-MGF QMC chart fallback.
+
+    Preserves exact untempered PSIS diagnostics in ``result.psis`` while preventing degenerate
+    low-ESS importance weights (e.g. 1-particle collapse in d >= 32) from corrupting ``refine='never'`` draws.
+    """
+    if refine_mode != "never":
+        return _systematic_sir(sir_rng, q_sir_pool, lw_sir_pool, draws)
+
+    k_cur = float(psis_info.get("k_hat", float("inf")))
+    ess_cur = float(psis_info.get("ess", 0.0))
+    if np.isfinite(k_cur) and k_cur <= 0.52 and ess_cur >= 180.0:
+        return _systematic_sir(sir_rng, q_sir_pool, lw_sir_pool, draws)
+
+    inv_cnt = int(psis_info.get("invalid_draws", 0)) + int(psis_info.get("zero_density_draws", 0))
+    if dim >= 32 and (not np.isfinite(k_cur) or k_cur > 1.15) and ess_cur < 16.0 and inv_cnt == 0:
+        z_g = _qmc_antithetic_standard_normal(sir_s64 ^ 0x4348525453495201, draws, dim)
+        nc = plan.atlas_size
+        if nc > 1:
+            if atlas_weights is not None and len(atlas_weights) == nc:
+                wb = np.asarray(atlas_weights, dtype=np.float64)
+                wb = np.where(np.isfinite(wb) & (wb > 0.0), wb, 1.0 / nc)
+                wb /= float(np.sum(wb))
+            else:
+                wb = _compute_atlas_prior_weights(plan.atlas_elbos())
+            cids, _ = _allocate_chart_ids(sir_s64 ^ 0x9E3779B97F4A7C15, draws, wb)
+            q_g = plan.atlas_forward(z_g, cids)
+        else:
+            q_g = plan.forward(z_g)
+        if pb_tgt is not None:
+            q_g, _ = pb_tgt.forward_map(q_g)  # type: ignore[attr-defined]
+        if np.all(np.isfinite(q_g)):
+            return np.ascontiguousarray(q_g, dtype=np.float64)
+
+    n_fin = int(np.count_nonzero(np.isfinite(raw_lw_sir_pool)))
+    if ess_cur < 180.0 and n_fin >= 32:
+        target_neff = min(180.0, 0.30 * float(n_fin))
+        if ess_cur < target_neff:
+            w_temp, _ = _temper_weights_for_fit(raw_lw_sir_pool, min_neff=target_neff)
+            lw_temp = np.where(w_temp > 0.0, np.log(np.maximum(w_temp, 1e-300)), -np.inf)
+            return _systematic_sir(sir_rng, q_sir_pool, lw_temp, draws)
+
+    return _systematic_sir(sir_rng, q_sir_pool, lw_sir_pool, draws)
+
+
 def _fit_stein_plan(
     kernel_lib,
     backend,
@@ -1709,24 +1779,32 @@ def _fit_stein_plan(
     stein_passes: int,
     lbfgs_iterations: int | None = None,
     holdout_pairs: int = 32,
+    enable_hierarchical: bool | None = None,
 ) -> tuple[NativePlan, int]:
     dim = backend.dimension
     eff_lbfgs = (
         int(lbfgs_iterations)
         if lbfgs_iterations is not None
-        else (150 if dim <= 12 else (220 if dim < 64 else 300))
+        else (140 if dim <= 12 else (200 if dim < 128 else 180))
     )
-    eff_fit_budget = (
-        max(12000, min(36000, 450 * dim))
-        if dim < 30
-        else max(15000, min(48000, 360 * dim))
+    if dim <= 20:
+        eff_fit_budget = max(10000, min(16000, 800 * dim))
+    elif dim <= 128:
+        eff_fit_budget = max(10000, min(22000, 240 * dim))
+    else:
+        eff_fit_budget = 8500
+    eff_passes = min(int(stein_passes), 4) if dim >= 256 else int(stein_passes)
+    hier_flag = (
+        int(bool(enable_hierarchical))
+        if enable_hierarchical is not None
+        else (1 if transport_mode in (2, 3) else 0)
     )
     cfg = WeftSteinViConfig(
         seed=seed64,
         rank=rank,
         lbfgs_iterations=eff_lbfgs,
         lbfgs_history=min(max(dim, 8), 24),
-        stein_passes=stein_passes,
+        stein_passes=eff_passes,
         holdout_pairs=int(holdout_pairs),
         direction_pairs=min(32, max(8, int(holdout_pairs))),
         fit_budget=eff_fit_budget,
@@ -1734,10 +1812,10 @@ def _fit_stein_plan(
         transport_mode=transport_mode,
         transport_rank=8,
         transport_steps=4,
-        transport_iterations=30,
+        transport_iterations=26,
         objective_pairs=16,
         tau=0.5,
-        enable_hierarchical=1 if transport_mode in (2, 3) else 0,
+        enable_hierarchical=hier_flag,
     )
     plan_ptr = ct.c_void_p()
     counts = WeftEvalCounts()
@@ -1887,16 +1965,24 @@ def _refinement_needs_diagonal_frame(plan_diagnostics: Mapping, dim: int) -> boo
         return False
     kind = plan_diagnostics.get("selected_kind", "affine")
     gauss_audit = plan_diagnostics.get("gaussian_holdout")
+    thresh = max(1.45, 0.071 * float(np.sqrt(dim)))
     if kind != "affine" and isinstance(gauss_audit, Mapping) and gauss_audit:
         audit = gauss_audit
     else:
         audit = plan_diagnostics.get("selected_audit") or {}
+        if kind == "affine" and isinstance(gauss_audit, Mapping) and gauss_audit:
+            if audit.get("invalid") or gauss_audit.get("invalid"):
+                return True
+            asd = audit.get("log_ratio_sd")
+            gsd = gauss_audit.get("log_ratio_sd")
+            if asd is not None and gsd is not None and np.isfinite(asd) and np.isfinite(gsd):
+                return max(float(asd), float(gsd)) > thresh
     if audit.get("invalid"):
         return True
     log_ratio_sd = audit.get("log_ratio_sd")
     if log_ratio_sd is None or not np.isfinite(log_ratio_sd):
         return True
-    return float(log_ratio_sd) > max(1.45, 0.071 * float(np.sqrt(dim)))
+    return float(log_ratio_sd) > thresh
 
 
 def _stein_chart_nuts_refine(
@@ -2278,50 +2364,61 @@ def fit_vi(
 
         stein_grads = int(backend.score_calls - grad0)
 
-        # Triggered zero-gradient (score=False) latent Normal-Crossing + low-rank + diagonal AIS polish
-        # when refine="never" and initial chart/atlas PSIS does not already satisfy k_hat <= 0.35 & ESS >= 0.40.
         q_sir_pool = q_all
         lw_sir_pool = smoothed_lw_all
         raw_lw_sir_pool = lw_all
         ais_info: dict = {"enabled": False, "rounds": 0}
-        skip_ais = (
-            bool(psis_info.get("valid", False))
-            and float(psis_info.get("k_hat", float("inf"))) <= 0.35
-            and float(psis_info.get("ess_fraction", 0.0)) >= 0.40
-        )
-        if refine_mode == "never" and transport not in ("none", "affine") and not skip_ais:
-            ais_batch = min(2048, max(512, draws))
-            q_sir_pool, lw_sir_pool, raw_lw_sir_pool, psis_info, ais_info = _run_zero_grad_ais_polish(
-                kernel_lib,
-                backend,
-                is_stan,
-                best_plan,
-                z_init=z_all,
-                q_init=q_all,
-                lp_init=lp_all_latent,
-                lw_init=lw_all,
-                psis_init=psis_info,
-                chart_ids_init=chart_ids_all,
-                phys_lp_init=phys_lp_all,
-                chart_log_q_init=chart_log_q_all,
-                threads=threads,
-                ais_seq=ais_seq,
-                batch_draws=ais_batch,
-                max_rounds=2,
-            )
+        ais_batch = min(2048, max(512, draws))
 
-        sir_rng = np.random.default_rng(_seed64(sir_seq))
-        sir_draws = _systematic_sir(sir_rng, q_sir_pool, lw_sir_pool, draws)
+        def _maybe_run_base_ais() -> None:
+            nonlocal q_sir_pool, lw_sir_pool, raw_lw_sir_pool, psis_info, ais_info
+            if ais_info.get("enabled"):
+                return
+            k_b = float(psis_info.get("k_hat", float("inf")))
+            ef_b = float(psis_info.get("ess_fraction", 0.0))
+            ess_b = float(psis_info.get("ess", 0.0))
+            skip_base = (
+                (bool(psis_info.get("valid", False)) and k_b <= 0.35 and ef_b >= 0.40)
+                or (dim >= 128 and (not np.isfinite(k_b) or k_b > 1.35) and ess_b < 24.0)
+            )
+            if refine_mode == "never" and transport not in ("none", "affine") and not skip_base:
+                q_sir_pool, lw_sir_pool, raw_lw_sir_pool, psis_info, ais_info = _run_zero_grad_ais_polish(
+                    kernel_lib,
+                    backend,
+                    is_stan,
+                    best_plan,
+                    z_init=z_all,
+                    q_init=q_all,
+                    lp_init=lp_all_latent,
+                    lw_init=lw_all,
+                    psis_init=psis_info,
+                    chart_ids_init=chart_ids_all,
+                    phys_lp_init=phys_lp_all,
+                    chart_log_q_init=chart_log_q_all,
+                    threads=threads,
+                    ais_seq=ais_seq,
+                    batch_draws=ais_batch,
+                    max_rounds=2,
+                )
 
         base_q_prop = q_prop
         base_rw_fin = raw_lw[np.isfinite(raw_lw)]
         base_chart_elbo = float(np.mean(base_rw_fin)) if len(base_rw_fin) > 0 else -float("inf")
-        k_val = float(psis_info.get("k_hat", float("inf")))
-        ess_frac_val = float(psis_info.get("ess_fraction", 0.0) or 0.0)
+        k_init_val = float(psis_info.get("k_hat", float("inf")))
+        ess_init_frac = float(psis_info.get("ess_fraction", 0.0) or 0.0)
         no_cpp_blowup = str(best_plan.diagnostics.get("selected_kind", "affine")) not in (
             "projective_blowup",
             "composed",
         )
+
+        # If initial base chart has moderate tail (k <= 0.85), run base AIS first so k_val reflects
+        # polished base tails; if severe funnel collapse (k > 0.85), probe multi-parent blowup BEFORE
+        # wasting 4,096+ AIS evaluations on an unpulled-back funnel neck.
+        if np.isfinite(k_init_val) and k_init_val <= 0.85:
+            _maybe_run_base_ais()
+
+        k_val = float(psis_info.get("k_hat", float("inf")))
+        ess_frac_val = float(psis_info.get("ess_fraction", 0.0) or 0.0)
 
         blowup_diag: dict | None = None
         saved_blowup_plan: NativePlan | None = None
@@ -2329,10 +2426,11 @@ def fit_vi(
         saved_blowup_atlas_weights: list[float] | None = None
         pb_refine_ctx: dict | None = None
         extra_parent_couplings: list[dict] = []
+        sir_draws: np.ndarray | None = None
 
         if (
             transport == "auto"
-            and (time.perf_counter() - t0) <= 12.0
+            and dim <= 600
             and (
                 not bool(psis_info.get("valid", False))
                 or not np.isfinite(k_val)
@@ -2436,6 +2534,7 @@ def fit_vi(
                             stein_passes=int(stein_passes),
                             lbfgs_iterations=lbfgs_iterations,
                             holdout_pairs=int(holdout_pairs),
+                            enable_hierarchical=False,
                         )
                         pb_plans.append(plan_pb)
                         if pb_best_plan is None:
@@ -2489,10 +2588,12 @@ def fit_vi(
                     pb_lw_sir_pool = pb_sm_lw_all
                     pb_raw_lw_sir_pool = pb_lw_all
                     pb_ais_info: dict = {"enabled": False, "rounds": 0}
+                    k_pb0 = float(pb_psis_info.get("k_hat", float("inf")))
+                    ef_pb0 = float(pb_psis_info.get("ess_fraction", 0.0))
+                    ess_pb0 = float(pb_psis_info.get("ess", 0.0))
                     pb_skip_ais = (
-                        bool(pb_psis_info.get("valid", False))
-                        and float(pb_psis_info.get("k_hat", float("inf"))) <= 0.35
-                        and float(pb_psis_info.get("ess_fraction", 0.0)) >= 0.40
+                        (bool(pb_psis_info.get("valid", False)) and k_pb0 <= 0.35 and ef_pb0 >= 0.40)
+                        or (dim >= 128 and (not np.isfinite(k_pb0) or k_pb0 > 1.35) and ess_pb0 < 24.0)
                     )
                     if not pb_skip_ais and (
                         refine_mode == "never"
@@ -2501,7 +2602,6 @@ def fit_vi(
                             and float(pb_psis_info.get("k_hat", float("inf"))) > float(refine_k_threshold)
                         )
                     ):
-                        ais_batch = min(2048, max(512, draws))
                         (
                             xi_sir_pool,
                             pb_lw_sir_pool,
@@ -2527,10 +2627,16 @@ def fit_vi(
                             max_rounds=2,
                         )
 
-                    elbo_base = _trimmed_elbo(raw_lw_sir_pool)
-                    elbo_pb = _trimmed_elbo(pb_raw_lw_sir_pool)
                     k_pb = float(pb_psis_info.get("k_hat", float("inf")))
                     ess_frac_pb = float(pb_psis_info.get("ess_fraction", 0.0) or 0.0)
+                    if not ais_info.get("enabled") and (
+                        not np.isfinite(k_pb) or k_pb > 0.60 or ess_frac_pb < 0.05
+                    ):
+                        _maybe_run_base_ais()
+                        k_val = float(psis_info.get("k_hat", float("inf")))
+                        ess_frac_val = float(psis_info.get("ess_fraction", 0.0) or 0.0)
+                    elbo_base = _trimmed_elbo(raw_lw_sir_pool)
+                    elbo_pb = _trimmed_elbo(pb_raw_lw_sir_pool)
                     xi_prop = np.ascontiguousarray(xi_all[:draws], dtype=np.float64)
                     q_pb_prop, _ = pb_tgt.forward_map(xi_prop)
                     q_pb_sir_pool, _ = pb_tgt.forward_map(xi_sir_pool)
@@ -2545,12 +2651,22 @@ def fit_vi(
                         not base_moderate_tail
                         or (k_pb <= k_val + 0.045 and ess_frac_pb >= 0.80 * ess_frac_val)
                     )
+                    pb_k_acceptable = (
+                        k_pb <= 0.75
+                        or (
+                            refine_mode == "never"
+                            and (not np.isfinite(k_val) or k_val > 1.0)
+                            and k_pb <= min(1.05, (k_val - 0.25) if np.isfinite(k_val) else 1.05)
+                            and np.isfinite(elbo_base)
+                            and elbo_pb > elbo_base + 2.0
+                        )
+                    )
 
                     accept_pb = (
                         bool(pb_psis_info.get("valid", False))
                         and np.isfinite(elbo_pb)
                         and np.isfinite(k_pb)
-                        and k_pb <= 0.75
+                        and pb_k_acceptable
                         and pb_tail_nondegraded
                         and (
                             not np.isfinite(elbo_base)
@@ -2600,10 +2716,27 @@ def fit_vi(
                         raw_lw_sir_pool = pb_raw_lw_sir_pool
                         psis_info = pb_psis_info
                         ais_info = pb_ais_info
-                        pb_sir_rng = np.random.default_rng(_seed64(pb_sir_seq))
-                        xi_sir_draws = _systematic_sir(pb_sir_rng, xi_sir_pool, pb_lw_sir_pool, draws)
-                        q_sir_mapped, _ = pb_tgt.forward_map(xi_sir_draws)
-                        sir_draws = np.ascontiguousarray(q_sir_mapped, dtype=np.float64)
+                        pb_sir_s64 = _seed64(pb_sir_seq)
+                        pb_sir_rng = np.random.default_rng(pb_sir_s64)
+                        xi_sir_draws = _systematic_sir(np.random.default_rng(pb_sir_s64), xi_sir_pool, pb_lw_sir_pool, draws)
+                        if refine_mode == "never":
+                            sir_draws = _draw_sir_for_vi(
+                                pb_sir_rng,
+                                pb_sir_s64,
+                                q_sir_pool,
+                                pb_lw_sir_pool,
+                                pb_raw_lw_sir_pool,
+                                pb_psis_info,
+                                draws=draws,
+                                dim=dim,
+                                refine_mode=refine_mode,
+                                plan=pb_best_plan,
+                                atlas_weights=pb_atlas_weights,
+                                pb_tgt=pb_tgt,
+                            )
+                        else:
+                            q_sir_mapped, _ = pb_tgt.forward_map(xi_sir_draws)
+                            sir_draws = np.ascontiguousarray(q_sir_mapped, dtype=np.float64)
                         k_val = k_pb
                         saved_blowup_plan = pb_best_plan.clone()
                         saved_blowup_target = pb_tgt
@@ -2627,6 +2760,26 @@ def fit_vi(
                         backend.invalid_pilot += pb_adapter.invalid_pilot
                     for p_pb in pb_plans:
                         p_pb.close()
+
+        if sir_draws is None:
+            _maybe_run_base_ais()
+            k_val = float(psis_info.get("k_hat", float("inf")))
+            sir_s64 = _seed64(sir_seq)
+            sir_rng = np.random.default_rng(sir_s64)
+            sir_draws = _draw_sir_for_vi(
+                sir_rng,
+                sir_s64,
+                q_sir_pool,
+                lw_sir_pool,
+                raw_lw_sir_pool,
+                psis_info,
+                draws=draws,
+                dim=dim,
+                refine_mode=refine_mode,
+                plan=best_plan,
+                atlas_weights=atlas_prior_weights,
+                pb_tgt=None,
+            )
 
         need_refine = refine_mode == "always" or (
             refine_mode == "auto" and (not bool(psis_info.get("valid", False)) or not np.isfinite(k_val) or k_val > float(refine_k_threshold))
