@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from weftmc import fit_sr_vi
+from weftmc import fit_sr_vi, fit_vi
 from weftmc.blowup import MultiParentPulledBackTarget
 from weftmc.bridge import PackedBlowupSpec, load_kernel
 from weftmc.ebl import discover_ebl_structure
@@ -414,6 +414,16 @@ class TestNativeBlowupAndEbl(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(res.draws)))
         self.assertEqual(res.draws.shape, (2000, tgt.dimension))
         self.assertLess(float(res.psis["k_hat"]), 0.70)
+
+        # fit_vi(refine="auto") runs EBL before NUTS fallback: base k_hat > 0.5 drops below 0.5 via EBL,
+        # skipping NUTS refinement cleanly.
+        res_auto = fit_vi(tgt, draws=2000, refine="auto", seed=911, warn_unreliable=False)
+        self.assertEqual(res_auto.diagnostics["selected_kind"], "ebl_dense_gp_laplace")
+        self.assertTrue(bool((res_auto.diagnostics.get("ebl") or {}).get("accepted")))
+        self.assertGreater(float(res_auto.diagnostics["ebl"]["base_k_hat"]), 0.50)
+        self.assertLessEqual(float(res_auto.psis["k_hat"]), 0.50)
+        self.assertFalse(bool(res_auto.diagnostics["ensemble_refinement"].get("enabled")))
+        self.assertTrue(np.all(np.isfinite(res_auto.draws)))
 
     def test_stan_native_blowup_and_ebl_thread_determinism(self) -> None:
         funnel_so = compiled_fixture("funnel")

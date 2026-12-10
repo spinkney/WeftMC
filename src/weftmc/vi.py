@@ -3157,16 +3157,17 @@ def fit_vi(
         ebl_accepted_kind: str | None = None
         sym_diag: dict | None = None
 
-        if refine_mode == "never" and transport == "auto" and 4 <= dim <= 1500:
+        if refine_mode in ("never", "auto") and transport == "auto" and 4 <= dim <= 1500:
             k_pre_ebl = float(psis_info.get("k_hat", float("inf")))
             ef_pre_ebl = float(psis_info.get("ess_fraction", 0.0) or 0.0)
             valid_pre_ebl = bool(psis_info.get("valid", False))
             pre_ebl_has_blowup = (not no_cpp_blowup) or bool(blowup_diag is not None and blowup_diag.get("accepted"))
+            ebl_k_thresh = float(refine_k_threshold) if refine_mode == "auto" else 0.50
             if (
                 not valid_pre_ebl
                 or not np.isfinite(k_pre_ebl)
-                or k_pre_ebl > 0.50
-                or (not pre_ebl_has_blowup and ef_pre_ebl < 0.15)
+                or k_pre_ebl > ebl_k_thresh
+                or (refine_mode == "never" and not pre_ebl_has_blowup and ef_pre_ebl < 0.15)
             ):
                 from .blowup import _trimmed_elbo as _ebl_trimmed_elbo
                 from .ebl import fit_ebl_vi
@@ -3252,6 +3253,17 @@ def fit_vi(
                         ):
                             accept_ebl = True
 
+                    # In refine="auto", if a multi-parent blow-up pullback context is active for NUTS
+                    # refinement and EBL did not clear the refinement k_hat gate, keep the pullback space
+                    # for NUTS rather than discarding it for physical-space draws that still need NUTS.
+                    ebl_clears_refine = (
+                        bool(ebl_ps.get("valid", False))
+                        and np.isfinite(k_ebl)
+                        and k_ebl <= float(refine_k_threshold)
+                    )
+                    if refine_mode == "auto" and pb_refine_ctx is not None and not ebl_clears_refine:
+                        accept_ebl = False
+
                     ebl_dg["accepted"] = bool(accept_ebl)
                     ebl_dg["base_k_hat"] = k_pre_ebl
                     ebl_dg["base_elbo"] = elbo_cur
@@ -3268,6 +3280,7 @@ def fit_vi(
                         psis_info = dict(ebl_ps)
                         k_val = k_ebl
                         ebl_accepted_kind = str(ebl_res["ebl_kind"])
+                        pb_refine_ctx = None
 
         if refine_mode == "never" and transport == "auto":
             unc_sym = (
